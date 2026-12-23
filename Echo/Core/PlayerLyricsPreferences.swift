@@ -9,6 +9,15 @@ enum EchoPlayerStorageKeys {
     static let toolbarPosition = "echo.player.toolbarPosition"
     static let keepScreenOn = "echo.player.keepScreenOn"
     static let lyricsHapticsEnabled = "echo.lyrics.hapticsEnabled"
+    // 071
+    static let mixWithOthers = "echo.player.mixWithOthers"
+    // 047
+    static let skipDisliked = "echo.player.skipDisliked"
+
+    static var isSkipDislikedEnabled: Bool {
+        if UserDefaults.standard.object(forKey: skipDisliked) == nil { return true }
+        return UserDefaults.standard.bool(forKey: skipDisliked)
+    }
 
     // 135
     static let moodWaveEnabled = "echo.player.moodWaveEnabled"

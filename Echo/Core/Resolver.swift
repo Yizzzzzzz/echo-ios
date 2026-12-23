@@ -29,6 +29,70 @@ enum ScriptLane {
     }
 }
 
+enum FixedAudioSource: String, CaseIterable, Identifiable, Sendable {
+    case auto
+    case direct
+    case kugou
+    case kuwo
+    case netease
+    case migu
+    case qq
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .auto: return "自动竞速"
+        case .direct: return "本平台直链"
+        case .kugou: return "酷狗"
+        case .kuwo: return "酷我"
+        case .netease: return "网易云"
+        case .migu: return "咪咕"
+        case .qq: return "QQ音乐"
+        }
+    }
+
+    var targetPlatform: Platform? {
+        switch self {
+        case .kugou: return .kugou
+        case .kuwo: return .kuwo
+        case .netease: return .netease
+        case .migu: return .migu
+        case .qq: return .qq
+        case .auto, .direct: return nil
+        }
+    }
+
+    static let sheetOrder: [FixedAudioSource] = [.direct, .kugou, .kuwo, .netease, .migu, .qq, .auto]
+}
+
+enum FixedAudioSourceStore {
+    private static let keyPrefix = "echo.resolver.fixedSource."
+
+    static func identityKey(for song: Song) -> String {
+        let title = song.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let artist = song.artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return "\(title)|\(artist)"
+    }
+
+    static func source(for song: Song) -> FixedAudioSource {
+        guard let raw = UserDefaults.standard.string(forKey: keyPrefix + identityKey(for: song)),
+              let parsed = FixedAudioSource(rawValue: raw) else {
+            return .auto
+        }
+        return parsed
+    }
+
+    static func set(_ source: FixedAudioSource, for song: Song) {
+        let key = keyPrefix + identityKey(for: song)
+        if source == .auto {
+            UserDefaults.standard.removeObject(forKey: key)
+        } else {
+            UserDefaults.standard.set(source.rawValue, forKey: key)
+        }
+    }
+}
+
 private enum Event: Sendable {
     case timer, candidates([Song]), script(ResolvedAudio?), direct(ResolvedAudio?), gd(ResolvedAudio?)
 }
@@ -49,6 +113,19 @@ struct Resolver: Sendable {
                     throw URLError(.timedOut)
                 }
                 group.addTask {
+                    let fixed = FixedAudioSourceStore.source(for: song)
+                    if fixed == .direct {
+                        guard let audio = try await direct(song, quality: quality) else {
+                            throw URLError(.resourceUnavailable)
+                        }
+                        return audio
+                    }
+                    if let targetPlatform = fixed.targetPlatform {
+                        if let audio = await resolveFixedPlatformWithTimeout(song, platform: targetPlatform, quality: quality) {
+                            return audio
+                        }
+                        try Task.checkCancellation()
+                    }
                     if song.platform == .bilibili {
                         guard let audio = try await direct(song, quality: quality) else { throw URLError(.resourceUnavailable) }
                         return audio
@@ -80,6 +157,50 @@ struct Resolver: Sendable {
             }
             throw error
         }
+    }
+
+    private func resolveFixedPlatformWithTimeout(_ song: Song, platform: Platform, quality: String) async -> ResolvedAudio? {
+        await withTaskGroup(of: ResolvedAudio?.self) { group in
+            group.addTask {
+                await resolveFixedPlatform(song, platform: platform, quality: quality)
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(8))
+                return nil
+            }
+            defer { group.cancelAll() }
+            if let first = await group.next() {
+                return first
+            }
+            return nil
+        }
+    }
+
+    private func resolveFixedPlatform(_ song: Song, platform: Platform, quality: String) async -> ResolvedAudio? {
+        if song.platform == platform, let audio = try? await direct(song, quality: quality) {
+            return audio
+        }
+        let keyword = song.title + " " + song.artist
+        let results = (try? await search.search(platform: platform, keyword: keyword, includeCovers: false)) ?? []
+        let ranked = Array(Self.rank(song, results).prefix(2))
+        for candidate in ranked {
+            if Task.isCancelled { return nil }
+            if let audio = try? await direct(candidate, quality: quality) {
+                return audio
+            }
+        }
+        let scripts = Array(await engine.scripts.filter(\.enabled).prefix(3))
+        if !scripts.isEmpty {
+            for candidate in ranked {
+                for script in scripts {
+                    if Task.isCancelled { return nil }
+                    if let audio = await LxScriptEngine.run(script, candidate, quality) {
+                        return audio
+                    }
+                }
+            }
+        }
+        return nil
     }
 
     private func race(_ song: Song, _ quality: String) async -> ResolvedAudio? {

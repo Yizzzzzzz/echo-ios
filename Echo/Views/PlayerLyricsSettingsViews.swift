@@ -4,11 +4,16 @@ import SwiftUI
 
 @MainActor
 struct PlayerPageSettingsView: View {
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var library: LibraryStore
     @AppStorage(EchoPlayerStorageKeys.controlSize) private var controlSizeRaw = PlayerControlSize.medium.rawValue
     @AppStorage(EchoPlayerStorageKeys.toolbarPosition) private var toolbarPositionRaw = PlayerToolbarPosition.bottom.rawValue
     @AppStorage(EchoPlayerStorageKeys.keepScreenOn) private var keepScreenOn = false
     @AppStorage(EchoPlayerStorageKeys.moodWaveEnabled) private var moodWaveEnabled = true
     @AppStorage(EchoPlayerStorageKeys.lyricsHapticsEnabled) private var hapticsEnabled = true
+    @AppStorage(EchoPlayerStorageKeys.mixWithOthers) private var mixWithOthers = false
+    @AppStorage(EchoPlayerStorageKeys.skipDisliked) private var skipDisliked = true
+    @State private var confirmClearDislikes = false
 
     var body: some View {
         List {
@@ -42,10 +47,37 @@ struct PlayerPageSettingsView: View {
             } footer: {
                 Text("拖动进度条或歌词逐行跨越时提供轻触觉反馈。")
             }
+
+            Section {
+                Toggle("允许与其他应用混音", isOn: $mixWithOthers)
+                    .onChange(of: mixWithOthers) { _, _ in
+                        player.applyAudioSessionOptions()
+                    }
+            } footer: {
+                Text("开启后，播放音乐时不会打断其他应用的音频输出（如游戏或播客）。注意：开启混音后，系统锁屏和控制中心可能不会显示播放控制信息。")
+            }
+
+            Section {
+                Toggle("播放时自动跳过不喜欢", isOn: $skipDisliked)
+                LabeledContent("不喜欢歌曲数", value: "\(library.dislikes.count) 首")
+                Button("清空不喜欢", role: .destructive) {
+                    confirmClearDislikes = true
+                }
+                .disabled(library.dislikes.isEmpty)
+            } header: {
+                Text("不喜欢")
+            } footer: {
+                Text("开启后，切歌与自动连播将跳过已标记为不喜欢的歌曲。")
+            }
         }
         .listStyle(.insetGrouped)
         .navigationTitle("播放页")
         .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog("清空全部不喜欢歌曲？", isPresented: $confirmClearDislikes) {
+            Button("清空不喜欢", role: .destructive) {
+                library.clearDislikes()
+            }
+        }
     }
 }
 

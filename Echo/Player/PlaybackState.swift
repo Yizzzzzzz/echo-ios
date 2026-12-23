@@ -3,6 +3,7 @@ import Foundation
 enum SleepTimer: Equatable {
     case deadline(Date)
     case tracks(Int)
+    case endOfQueue
 
     func volume(at now: Date) -> Float {
         guard case .deadline(let end) = self else { return 1 }

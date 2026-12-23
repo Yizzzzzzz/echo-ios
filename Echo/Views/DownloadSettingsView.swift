@@ -6,6 +6,8 @@ struct DownloadSettingsView: View {
     @AppStorage(DownloadNamingSettings.templateKey) private var template = DownloadNamingSettings.defaultTemplate
     @AppStorage(DownloadNamingSettings.sidecarLyricsKey) private var sidecarLyrics = true
     @AppStorage(DownloadNamingSettings.embedLyricsKey) private var embedLyrics = false
+    @AppStorage(DownloadStore.wifiOnlyKey) private var wifiOnly = false
+    @AppStorage(DownloadStore.notifyEnabledKey) private var notifyEnabled = false
 
     private let sampleSong = Song(
         platform: .netease,
@@ -68,6 +70,19 @@ struct DownloadSettingsView: View {
                 Text("歌词下载")
             } footer: {
                 Text("开启旁挂歌词时，下载完成后将通过歌词接口获取并写入同名 .lrc 文件到下载目录。iOS 原生无通用 ID3/FLAC 标签写入器，开启「嵌入歌词」时将自动降级为写入同名 .lrc 旁挂文件，不会假装嵌入成功。")
+            }
+            Section {
+                Toggle("仅在 Wi-Fi 下下载", isOn: $wifiOnly)
+                Toggle("下载完成或失败时发送通知", isOn: $notifyEnabled)
+                    .onChange(of: notifyEnabled) { _, enabled in
+                        if enabled {
+                            DownloadStore.requestNotificationPermissionIfNeeded()
+                        }
+                    }
+            } header: {
+                Text("网络与通知")
+            } footer: {
+                Text("开启「仅在 Wi-Fi 下下载」后，蜂窝网络下新开始的下载任务会自动暂停并提示。")
             }
         }
         .listStyle(.insetGrouped)

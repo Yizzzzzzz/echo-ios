@@ -10,6 +10,9 @@ struct EchoApp: App {
     @StateObject private var downloadStore = DownloadStore()
     @StateObject private var localMusicStore = LocalMusicStore()
     @ObservedObject private var safeModeManager = CrashAndSafeModeManager.shared
+    @Environment(\.openURL) private var openURL
+    @State private var didRunAutoUpdateCheck = false
+    @State private var availableUpdate: UpdateReleaseInfo?
 
     var body: some Scene {
         WindowGroup {
@@ -35,10 +38,66 @@ struct EchoApp: App {
                 if !safeModeManager.shouldEnterSafeMode {
                     safeModeManager.markLaunchHealthy()
                     LogStore.shared.log("Echo 启动完成", level: .info, category: "App")
+                    runAutoUpdateCheckIfNeeded()
                 }
             }
             .onOpenURL { url in
-                AppDeepLinkRouter.shared.handleOpenURL(url)
+                if url.isFileURL {
+                    Task {
+                        let report = await localMusicStore.importFiles([url])
+                        if report.imported > 0, let first = localMusicStore.tracks.first {
+                            LogStore.shared.log("已导入外部音频：\(first.song.title)", level: .info, category: "LocalMusic")
+                            playerManager.play(song: first.song, in: localMusicStore.songs)
+                        } else if report.duplicates > 0 {
+                            LogStore.shared.log("外部音频已存在，跳过重复导入：\(url.lastPathComponent)", level: .info, category: "LocalMusic")
+                        } else {
+                            LogStore.shared.log("导入外部音频失败：\(url.lastPathComponent)", level: .error, category: "LocalMusic")
+                        }
+                    }
+                } else {
+                    AppDeepLinkRouter.shared.handleOpenURL(url)
+                }
+            }
+            .alert(
+                "发现新版本",
+                isPresented: Binding(
+                    get: { availableUpdate != nil },
+                    set: { if !$0 { availableUpdate = nil } }
+                ),
+                presenting: availableUpdate
+            ) { info in
+                if let urlStr = info.url, let url = URL(string: urlStr) {
+                    Button("前往下载") {
+                        openURL(url)
+                        availableUpdate = nil
+                    }
+                }
+                Button("稍后", role: .cancel) {
+                    availableUpdate = nil
+                }
+            } message: { info in
+                Text("v\(info.version)\n\(info.notes)")
+            }
+        }
+    }
+
+    /// 158 启动时按配置自动检查更新（仅在开启开关且已配置更新源 URL 时执行）
+    private func runAutoUpdateCheckIfNeeded() {
+        guard !didRunAutoUpdateCheck else { return }
+        didRunAutoUpdateCheck = true
+        guard UserDefaults.standard.bool(forKey: UpdateCheckService.autoCheckKey) else { return }
+        let feedURL = (UserDefaults.standard.string(forKey: UpdateCheckService.feedURLKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !feedURL.isEmpty else { return }
+        Task {
+            do {
+                let info = try await UpdateCheckService().fetchRelease(from: feedURL)
+                if SemanticVersion.isUpdateAvailable(current: UpdateCheckService.currentAppVersion, latest: info.version) {
+                    availableUpdate = info
+                    LogStore.shared.log("启动自动检查发现新版本：v\(info.version)", level: .info, category: "Update")
+                }
+            } catch {
+                LogStore.shared.log("启动自动检查更新失败：\(error.localizedDescription)", level: .warning, category: "Update")
             }
         }
     }

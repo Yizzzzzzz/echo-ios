@@ -180,13 +180,19 @@ final class AudioPlayerManager: ObservableObject {
 
     func setSleepTimer(_ timer: SleepTimer?) {
         timerObservation = nil
+        endOfQueueRemainingInShuffle = nil
         sleepTimer = timer
         player.volume = 1
         if case .deadline? = timer {
             timerObservation = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
                 .sink { [weak self] now in self?.checkDeadline(now) }
+        } else if case .endOfQueue? = timer, playMode == .shuffle {
+            let excluded = excludedDislikedIds
+            endOfQueueRemainingInShuffle = max(1, queue.filter { !excluded.contains($0.id) }.count)
         }
     }
+
+    private var endOfQueueRemainingInShuffle: Int?
 
     @discardableResult
     private func checkDeadline(_ now: Date = Date()) -> Bool {
@@ -296,7 +302,7 @@ final class AudioPlayerManager: ObservableObject {
         }
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default)
+            try session.setCategory(.playback, mode: .default, options: audioSessionCategoryOptions())
             try session.setActive(true)
             player.play()
             player.rate = playbackRate
@@ -306,13 +312,37 @@ final class AudioPlayerManager: ObservableObject {
         }
     }
 
+    /// 071 根据设置应用 AVAudioSession 混音选项
+    func applyAudioSessionOptions() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default, options: audioSessionCategoryOptions())
+        if wantsPlayback {
+            try? session.setActive(true)
+        }
+    }
+
+    private func audioSessionCategoryOptions() -> AVAudioSession.CategoryOptions {
+        UserDefaults.standard.bool(forKey: EchoPlayerStorageKeys.mixWithOthers) ? [.mixWithOthers] : []
+    }
+
+    private var excludedDislikedIds: Set<String> {
+        guard EchoPlayerStorageKeys.isSkipDislikedEnabled else { return [] }
+        return Set(libraryStore?.dislikes.map(\.id) ?? [])
+    }
+
+    func replayCurrentSong(bypassCache: Bool = true, preservePosition: Bool = false) {
+        guard currentSong != nil else { return }
+        let targetPosition = preservePosition ? max(0, currentTime) : 0
+        startCurrentSong(autoplay: true, position: targetPosition, bypassCache: bypassCache)
+    }
+
     func next() {
         advance(natural: false)
     }
 
     private func advance(natural: Bool) {
         guard let current = currentIndex, let song = currentSong else { return }
-        let excluded = Set(libraryStore?.dislikes.map(\.id) ?? [])
+        let excluded = excludedDislikedIds
         let mode: PlayMode = !natural && playMode == .sequence ? .repeatAll : playMode
         guard let index = playbackSuccessor(in: queue, current: current, mode: mode, excluding: excluded) else {
             if natural { finishPaused() }
@@ -330,7 +360,7 @@ final class AudioPlayerManager: ObservableObject {
 
     func previous() {
         guard let current = currentIndex, let song = currentSong else { return }
-        let excluded = Set(libraryStore?.dislikes.map(\.id) ?? [])
+        let excluded = excludedDislikedIds
         if playMode == .shuffle, let index = history.previous(in: queue, current: song.id, excluding: excluded) {
             currentIndex = index
             startCurrentSong()
@@ -377,7 +407,7 @@ final class AudioPlayerManager: ObservableObject {
         } else {
             let old = currentIndex ?? 0
             let start = min(old - offsets.filter { $0 < old }.count, queue.count - 1)
-            let excluded = Set(libraryStore?.dislikes.map(\.id) ?? [])
+            let excluded = excludedDislikedIds
             guard let index = nextPlayableIndex(queue: queue, after: start - 1, excluding: excluded) else {
                 stop()
                 return
@@ -423,7 +453,7 @@ final class AudioPlayerManager: ObservableObject {
 
     // MARK: - Internal Loading
 
-    private func startCurrentSong(autoplay: Bool = true, position: Double = 0) {
+    private func startCurrentSong(autoplay: Bool = true, position: Double = 0, bypassCache: Bool = false) {
         guard let song = currentSong else { return }
         resetItem()
         wantsPlayback = autoplay
@@ -453,19 +483,20 @@ final class AudioPlayerManager: ObservableObject {
         let localURL = localMusicStore?.localFileURL(for: song)
         let playQuality = QualitySettings.playQuality.rawValue
 
+        let effectiveBypassCache = bypassCache || FixedAudioSourceStore.source(for: song) != .auto
         loadTask = Task { [weak self, resolver] in
             do {
                 let resolved: ResolvedAudio
                 var shouldCacheRemote = false
-                if let downloadedURL {
+                if let downloadedURL, !effectiveBypassCache {
                     resolved = ResolvedAudio(url: downloadedURL, sourceName: "已下载")
                 } else if let localURL {
                     resolved = ResolvedAudio(url: localURL, sourceName: "本地音乐")
-                } else if let cachedURL = await CacheStore.shared.cachedFileURL(for: song.id) {
+                } else if !effectiveBypassCache, let cachedURL = await CacheStore.shared.cachedFileURL(for: song.id) {
                     resolved = ResolvedAudio(url: cachedURL, sourceName: "本地缓存")
                 } else {
                     resolved = try await resolver.resolve(song, quality: playQuality)
-                    shouldCacheRemote = true
+                    shouldCacheRemote = !effectiveBypassCache
                 }
                 guard !Task.isCancelled, let self else { return }
                 self.loadTask = nil
@@ -685,14 +716,40 @@ final class AudioPlayerManager: ObservableObject {
                 guard let self, let item, self.player.currentItem === item,
                       self.wantsPlayback, !self.interrupted else { return }
                 guard !self.checkDeadline() else { self.seek(to: 0); return }
-                if let timer = self.sleepTimer, case .tracks = timer {
-                    self.sleepTimer = timer.afterNaturalEnd
-                    if self.sleepTimer == nil {
-                        self.finishPaused()
-                        return
+                if let timer = self.sleepTimer {
+                    switch timer {
+                    case .tracks:
+                        self.sleepTimer = timer.afterNaturalEnd
+                        if self.sleepTimer == nil {
+                            self.finishPaused()
+                            return
+                        }
+                    case .endOfQueue:
+                        let excluded = self.excludedDislikedIds
+                        if self.playMode == .shuffle {
+                            let remaining = (self.endOfQueueRemainingInShuffle ?? max(1, self.queue.filter { !excluded.contains($0.id) }.count)) - 1
+                            if remaining <= 0 {
+                                self.setSleepTimer(nil)
+                                self.finishPaused()
+                                return
+                            }
+                            self.endOfQueueRemainingInShuffle = remaining
+                        } else {
+                            let hasNextInQueue = self.currentIndex.flatMap { current in
+                                playbackSuccessor(in: self.queue, current: current, mode: .sequence, excluding: excluded)
+                            } != nil
+                            if !hasNextInQueue {
+                                self.setSleepTimer(nil)
+                                self.finishPaused()
+                                return
+                            }
+                        }
+                    case .deadline:
+                        break
                     }
                 }
-                if self.playMode == .repeatOne, let song = self.currentSong, self.libraryStore?.isDisliked(song) != true {
+                if self.playMode == .repeatOne, let song = self.currentSong,
+                   (!EchoPlayerStorageKeys.isSkipDislikedEnabled || self.libraryStore?.isDisliked(song) != true) {
                     self.player.seek(to: .zero) { [weak self, weak item] finished in
                         Task { @MainActor in
                             guard finished, let self, let item, self.player.currentItem === item,

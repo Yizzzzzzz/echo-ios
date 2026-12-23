@@ -97,6 +97,12 @@ final class LibraryStore: ObservableObject {
         save()
     }
 
+    func clearDislikes() {
+        guard !dislikes.isEmpty else { return }
+        dislikes.removeAll()
+        save()
+    }
+
     private var recents: [RecentPlay] {
         recentlyPlayed.map { RecentPlay(song: $0, playedAt: playedAt[$0.id] ?? .distantPast) }
     }

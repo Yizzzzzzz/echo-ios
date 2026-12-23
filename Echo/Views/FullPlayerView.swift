@@ -1,3 +1,4 @@
+import AVKit
 import SwiftUI
 import UIKit
 
@@ -19,6 +20,7 @@ struct FullPlayerView: View {
     @State private var showLyricsOnly = false
     @State private var showQueueSheet = false
     @State private var showQualitySheet = false
+    @State private var showSourceSwitchSheet = false
     @State private var showLyricsEditor = false
     @State private var showArtworkPreview = false
     @State private var editing: Song?
@@ -81,6 +83,7 @@ struct FullPlayerView: View {
         .sheet(item: $editing) { TrackEditor(song: $0) }
         .sheet(isPresented: $showQueueSheet) { PlayQueueSheet() }
         .sheet(isPresented: $showQualitySheet) { QualityQuickSheet() }
+        .sheet(isPresented: $showSourceSwitchSheet) { SourceSwitchSheet() }
         .sheet(isPresented: $showLyricsEditor) { LyricsEditorSheet() }
         .sheet(isPresented: $together) { NavigationStack { ListenTogetherView(fromPlayer: true) } }
         .onAppear {
@@ -216,6 +219,9 @@ struct FullPlayerView: View {
                 Menu {
                     SongActions(onEdit: { editing = song }, song: song)
                     Divider()
+                    Button { showSourceSwitchSheet = true } label: {
+                        Label("切换音源", systemImage: "arrow.triangle.2.circlepath")
+                    }
                     Button { showArtworkPreview = true } label: {
                         Label("查看封面原图", systemImage: "photo")
                     }
@@ -434,6 +440,14 @@ struct FullPlayerView: View {
                 }
                 .accessibilityLabel("编辑歌词")
 
+                AudioRoutePickerButton(
+                    tintColor: UIColor(playerForeground),
+                    activeTintColor: UIColor(playerAccent)
+                )
+                .frame(width: btnSize, height: btnSize)
+                .echoGlassCapsule()
+                .accessibilityLabel("投屏与音频输出")
+
                 Menu {
                     ForEach(library.playlists) { list in
                         Button(list.name) {
@@ -517,5 +531,82 @@ struct PlayQueueSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+    }
+}
+
+/// 052 手动/固定音源切换弹窗
+@MainActor
+private struct SourceSwitchSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var theme: ThemeManager
+
+    private var currentFixed: FixedAudioSource {
+        guard let song = player.currentSong else { return .auto }
+        return FixedAudioSourceStore.source(for: song)
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("当前音源状态") {
+                    LabeledContent("当前解析音源", value: player.resolvedSourceName ?? "未解析")
+                    LabeledContent("固定音源设置", value: currentFixed.displayName)
+                }
+
+                Section {
+                    ForEach(FixedAudioSource.sheetOrder) { source in
+                        Button {
+                            guard let song = player.currentSong else { return }
+                            FixedAudioSourceStore.set(source, for: song)
+                            player.replayCurrentSong(bypassCache: true, preservePosition: true)
+                            dismiss()
+                        } label: {
+                            HStack {
+                                Text(source.displayName)
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                if currentFixed == source {
+                                    Image(systemName: "checkmark")
+                                        .foregroundStyle(theme.current.accentColor)
+                                }
+                            }
+                        }
+                    }
+                } header: {
+                    Text("选择音源")
+                } footer: {
+                    Text("按歌名与歌手记住固定音源；“本平台直链”仅尝试原平台直链，指定其他平台解析失败时将自动回退至常规竞速。选择“自动竞速”可清除固定设置。")
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("切换音源")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+
+/// 069 系统音频输出路由选择器（AirPlay / 蓝牙设备）
+private struct AudioRoutePickerButton: UIViewRepresentable {
+    var tintColor: UIColor
+    var activeTintColor: UIColor
+
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let view = AVRoutePickerView()
+        view.prioritizesVideoDevices = false
+        view.tintColor = tintColor
+        view.activeTintColor = activeTintColor
+        return view
+    }
+
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {
+        uiView.tintColor = tintColor
+        uiView.activeTintColor = activeTintColor
     }
 }

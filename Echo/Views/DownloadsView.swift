@@ -8,6 +8,9 @@ struct DownloadsView: View {
     @EnvironmentObject private var theme: ThemeManager
     @State private var query = ""
     @State private var clearing = false
+    @State private var isSelecting = false
+    @State private var selectedIds: Set<String> = []
+    @State private var confirmingBatchDelete = false
 
     private var filteredDownloaded: [DownloadItem] {
         let all = downloads.downloadedItems
@@ -19,6 +22,10 @@ struct DownloadsView: View {
                 || display.artist.localizedCaseInsensitiveContains(q)
                 || (display.album?.localizedCaseInsensitiveContains(q) ?? false)
         }
+    }
+
+    private var visibleSelectedIds: Set<String> {
+        selectedIds.intersection(filteredDownloaded.map(\.id))
     }
 
     private var canPauseAll: Bool {
@@ -57,12 +64,37 @@ struct DownloadsView: View {
                 }
                 let songs = filteredDownloaded.map(\.song)
                 ForEach(filteredDownloaded) { item in
-                    SongRowView(song: item.song, isCurrent: player.currentSong?.id == item.song.id) {
-                        player.play(song: item.song, in: songs)
-                    }
-                    .swipeActions {
-                        Button("删除", role: .destructive) {
-                            downloads.deleteDownloaded(songId: item.id)
+                    if isSelecting {
+                        Button {
+                            toggleSelection(item.id)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: selectedIds.contains(item.id) ? "checkmark.circle.fill" : "circle")
+                                    .font(.title3)
+                                    .foregroundStyle(selectedIds.contains(item.id) ? theme.current.accentColor : .secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(library.displaySong(item.song).title)
+                                        .font(.body)
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text(library.displaySong(item.song).artist)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        SongRowView(song: item.song, isCurrent: player.currentSong?.id == item.song.id) {
+                            player.play(song: item.song, in: songs)
+                        }
+                        .swipeActions {
+                            Button("删除", role: .destructive) {
+                                downloads.deleteDownloaded(songId: item.id)
+                            }
                         }
                     }
                 }
@@ -73,7 +105,29 @@ struct DownloadsView: View {
         .navigationTitle("下载管理")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if hasBatchActions {
+            if isSelecting {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("取消") {
+                        isSelecting = false
+                        selectedIds.removeAll()
+                    }
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    let allVisibleIds = Set(filteredDownloaded.map(\.id))
+                    let allSelected = !allVisibleIds.isEmpty && allVisibleIds.isSubset(of: selectedIds)
+                    Button(allSelected ? "取消全选" : "全选") {
+                        if allSelected {
+                            selectedIds.subtract(allVisibleIds)
+                        } else {
+                            selectedIds.formUnion(allVisibleIds)
+                        }
+                    }
+                    Button("删除(\(visibleSelectedIds.count))", role: .destructive) {
+                        confirmingBatchDelete = true
+                    }
+                    .disabled(visibleSelectedIds.isEmpty)
+                }
+            } else if hasBatchActions {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
                         if canPauseAll {
@@ -91,6 +145,12 @@ struct DownloadsView: View {
                             }
                         }
                         if !downloads.downloadedItems.isEmpty {
+                            Button {
+                                selectedIds.removeAll()
+                                isSelecting = true
+                            } label: {
+                                Label("多选删除", systemImage: "checkmark.circle")
+                            }
                             Button(role: .destructive) {
                                 clearing = true
                             } label: {
@@ -106,6 +166,23 @@ struct DownloadsView: View {
         }
         .confirmationDialog("删除全部已完成下载？", isPresented: $clearing) {
             Button("删除已完成", role: .destructive) { downloads.clearAllDownloaded() }
+        }
+        .confirmationDialog("删除选中的 \(visibleSelectedIds.count) 首已下载歌曲？", isPresented: $confirmingBatchDelete) {
+            Button("删除选中", role: .destructive) {
+                for id in visibleSelectedIds {
+                    downloads.deleteDownloaded(songId: id)
+                }
+                selectedIds.removeAll()
+                isSelecting = false
+            }
+        }
+    }
+
+    private func toggleSelection(_ id: String) {
+        if selectedIds.contains(id) {
+            selectedIds.remove(id)
+        } else {
+            selectedIds.insert(id)
         }
     }
 

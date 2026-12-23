@@ -13,7 +13,9 @@ struct SleepTimerLabel: View {
                     .font(.subheadline.monospacedDigit())
             }
         case .tracks(let count):
-            Text("剩 \(count) 首").font(.subheadline)
+            Text(count == 1 ? "播完本首" : "剩 \(count) 首").font(.subheadline)
+        case .endOfQueue:
+            Text("列表末").font(.subheadline)
         case nil:
             Image(systemName: "timer").accessibilityLabel("睡眠定时器")
         }
@@ -46,7 +48,15 @@ struct SleepTimerSheet: View {
                     Stepper("自定义 \(minutes) 分钟", value: $minutes, in: 1...720)
                     Button("\(minutes) 分钟后暂停") { start(minutes) }
                 }
-                Section {
+                Section("按曲目") {
+                    Button("播完当前歌曲") {
+                        player.setSleepTimer(.tracks(1))
+                        dismiss()
+                    }
+                    Button("列表末停止") {
+                        player.setSleepTimer(.endOfQueue)
+                        dismiss()
+                    }
                     Stepper("播放完 \(tracks) 首", value: $tracks, in: 1...100)
                     Button("播放完 \(tracks) 首后暂停") {
                         player.setSleepTimer(.tracks(tracks))

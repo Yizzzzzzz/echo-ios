@@ -1,6 +1,8 @@
 import Foundation
 import Combine
 import CryptoKit
+import Network
+import UserNotifications
 
 enum DownloadStatus: String, Codable, Equatable, Sendable {
     case queued
@@ -71,6 +73,11 @@ private final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegat
 @MainActor
 final class DownloadStore: ObservableObject {
     static let maxConcurrent = 3
+    /// 098 下载完成/失败本地通知开关
+    static let notifyEnabledKey = "echo.download.notifyEnabled"
+    /// 123 仅 Wi-Fi 下载开关
+    static let wifiOnlyKey = "echo.download.wifiOnly"
+    private static let wifiBlockedErrorMessage = "当前为蜂窝网络，已开启仅 Wi-Fi 下载"
 
     @Published private(set) var items: [DownloadItem] = []
 
@@ -79,11 +86,23 @@ final class DownloadStore: ObservableObject {
     private let indexURL: URL
     private let resolver = Resolver()
     private let delegate = DownloadSessionDelegate()
-    private lazy var session: URLSession = {
+    private let pathMonitor = NWPathMonitor()
+    private var isCellularWithoutWifi = false
+    private lazy var defaultSession: URLSession = {
         let config = URLSessionConfiguration.default
         config.waitsForConnectivity = true
+        config.allowsCellularAccess = true
         return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
     }()
+    private lazy var wifiOnlySession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.waitsForConnectivity = true
+        config.allowsCellularAccess = false
+        return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+    }()
+    private var activeSession: URLSession {
+        UserDefaults.standard.bool(forKey: Self.wifiOnlyKey) ? wifiOnlySession : defaultSession
+    }
 
     private var activeTasks: [String: URLSessionDownloadTask] = [:]
     private var taskIdToSongId: [Int: String] = [:]
@@ -115,7 +134,46 @@ final class DownloadStore: ObservableObject {
             }
         }
 
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let cellularOnly = path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi)
+            let onWifi = path.status == .satisfied && path.usesInterfaceType(.wifi)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isCellularWithoutWifi = cellularOnly
+                if onWifi {
+                    self.resumeWifiBlockedItems()
+                }
+            }
+        }
+        pathMonitor.start(queue: DispatchQueue(label: "echo.download.network"))
+
         restore()
+    }
+
+    deinit {
+        pathMonitor.cancel()
+    }
+
+    static func requestNotificationPermissionIfNeeded() {
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { settings in
+            guard settings.authorizationStatus == .notDetermined else { return }
+            center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        }
+    }
+
+    private func postDownloadNotification(title: String, body: String, songId: String) {
+        guard UserDefaults.standard.bool(forKey: Self.notifyEnabledKey) else { return }
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        let request = UNNotificationRequest(
+            identifier: "echo.download.\(songId).\(UUID().uuidString)",
+            content: content,
+            trigger: nil
+        )
+        UNUserNotificationCenter.current().add(request)
     }
 
     var downloadedItems: [DownloadItem] {
@@ -148,6 +206,9 @@ final class DownloadStore: ObservableObject {
     }
 
     func enqueue(_ song: Song, quality: AudioQuality = QualitySettings.downloadQuality) {
+        if UserDefaults.standard.bool(forKey: Self.notifyEnabledKey) {
+            Self.requestNotificationPermissionIfNeeded()
+        }
         if let existing = items.first(where: { $0.id == song.id }) {
             if existing.status == .failed || existing.status == .paused {
                 resume(songId: song.id)
@@ -171,6 +232,9 @@ final class DownloadStore: ObservableObject {
     }
 
     func enqueueBatch(_ songs: [Song], quality: AudioQuality = QualitySettings.downloadQuality) {
+        if UserDefaults.standard.bool(forKey: Self.notifyEnabledKey) {
+            Self.requestNotificationPermissionIfNeeded()
+        }
         var added = false
         for song in songs {
             if items.contains(where: { $0.id == song.id }) { continue }
@@ -294,14 +358,34 @@ final class DownloadStore: ObservableObject {
         }
     }
 
+    private func resumeWifiBlockedItems() {
+        var changed = false
+        for idx in items.indices where items[idx].status == .paused && items[idx].errorMessage == Self.wifiBlockedErrorMessage {
+            items[idx].status = .queued
+            items[idx].errorMessage = nil
+            changed = true
+        }
+        if changed {
+            persist()
+            pumpQueue()
+        }
+    }
+
     private func startDownload(songId: String) {
         guard let idx = items.firstIndex(where: { $0.id == songId }) else { return }
+
+        if UserDefaults.standard.bool(forKey: Self.wifiOnlyKey) && isCellularWithoutWifi {
+            items[idx].status = .paused
+            items[idx].errorMessage = Self.wifiBlockedErrorMessage
+            persist()
+            return
+        }
 
         // If resume data exists, resume directly without re-resolving.
         let rURL = resumeURL(for: songId)
         if let resumeData = try? Data(contentsOf: rURL), !resumeData.isEmpty {
             try? FileManager.default.removeItem(at: rURL)
-            let task = session.downloadTask(withResumeData: resumeData)
+            let task = activeSession.downloadTask(withResumeData: resumeData)
             items[idx].status = .downloading
             activeTasks[songId] = task
             taskIdToSongId[task.taskIdentifier] = songId
@@ -322,7 +406,7 @@ final class DownloadStore: ObservableObject {
                 self.resolveTasks.removeValue(forKey: songId)
                 guard let i = self.items.firstIndex(where: { $0.id == songId }),
                       self.items[i].status == .resolving else { return }
-                let task = self.session.downloadTask(with: resolved.url)
+                let task = self.activeSession.downloadTask(with: resolved.url)
                 self.items[i].status = .downloading
                 self.activeTasks[songId] = task
                 self.taskIdToSongId[task.taskIdentifier] = songId
@@ -334,6 +418,11 @@ final class DownloadStore: ObservableObject {
                 if let i = self.items.firstIndex(where: { $0.id == songId }) {
                     self.items[i].status = .failed
                     self.items[i].errorMessage = error.localizedDescription
+                    self.postDownloadNotification(
+                        title: "下载失败",
+                        body: "\(self.items[i].song.title)：\(error.localizedDescription)",
+                        songId: songId
+                    )
                     self.persist()
                     self.pumpQueue()
                 }
@@ -364,7 +453,13 @@ final class DownloadStore: ObservableObject {
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             try? FileManager.default.removeItem(at: tempURL)
             items[idx].status = .failed
-            items[idx].errorMessage = "下载失败（HTTP \(http.statusCode)）"
+            let msg = "下载失败（HTTP \(http.statusCode)）"
+            items[idx].errorMessage = msg
+            postDownloadNotification(
+                title: "下载失败",
+                body: "\(items[idx].song.title)：\(msg)",
+                songId: songId
+            )
             persist()
             pumpQueue()
             return
@@ -390,6 +485,11 @@ final class DownloadStore: ObservableObject {
             items[idx].filename = filename
             items[idx].completedAt = Date()
             items[idx].errorMessage = nil
+            postDownloadNotification(
+                title: "下载完成",
+                body: "\(items[idx].song.title) - \(items[idx].song.artist)",
+                songId: songId
+            )
             // 125 旁挂歌词（嵌入歌词开关在无标签写入器时降级为旁挂 .lrc）
             if DownloadNamingSettings.saveSidecarLyrics || DownloadNamingSettings.embedLyrics {
                 let completedSong = items[idx].song
@@ -406,6 +506,11 @@ final class DownloadStore: ObservableObject {
             try? fm.removeItem(at: tempURL)
             items[idx].status = .failed
             items[idx].errorMessage = error.localizedDescription
+            postDownloadNotification(
+                title: "下载失败",
+                body: "\(items[idx].song.title)：\(error.localizedDescription)",
+                songId: songId
+            )
         }
         persist()
         pumpQueue()
@@ -422,6 +527,11 @@ final class DownloadStore: ObservableObject {
         if let idx = items.firstIndex(where: { $0.id == songId }) {
             items[idx].status = .failed
             items[idx].errorMessage = error.localizedDescription
+            postDownloadNotification(
+                title: "下载失败",
+                body: "\(items[idx].song.title)：\(error.localizedDescription)",
+                songId: songId
+            )
             persist()
             pumpQueue()
         }
