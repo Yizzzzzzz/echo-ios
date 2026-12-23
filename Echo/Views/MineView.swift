@@ -14,6 +14,8 @@ private enum MineRoute: Hashable {
     case localMusic
     case playlist(UUID)
     case deleted
+    case biliFavFolder(BiliFavFolder)
+    case biliToView
 }
 
 @MainActor
@@ -26,6 +28,8 @@ struct MineView: View {
 
     @AppStorage(EchoAppStorageKeys.profileNickname) private var nickname = "我的音乐库"
     @AppStorage(EchoAppStorageKeys.profilePlatform) private var profilePlatform = "自动"
+    @AppStorage(BiliProfileStorage.nicknameKey) private var biliNickname = ""
+    @AppStorage(BiliProfileStorage.avatarKey) private var biliAvatar = ""
 
     @State private var route: MineRoute?
     @State private var category = "本地"
@@ -36,6 +40,11 @@ struct MineView: View {
     @State private var newPlaylistName = ""
     @State private var selectingPlatform = false
     @State private var searchQuery = ""
+    @State private var biliFolders: [BiliFavFolder] = []
+    @State private var biliLoading = false
+    @State private var biliError: String?
+    @State private var biliLoadedOnce = false
+    @State private var biliLoadGeneration = 0
 
     private let categories = ["本地", "收藏", "QQ音乐", "网易云", "哔哩哔哩", "酷狗"]
     private let autoPlatformOrder: [CredentialPlatform] = [.qq, .netease, .bilibili, .kugou]
@@ -72,6 +81,16 @@ struct MineView: View {
         }
 
         if let activePlatform {
+            if activePlatform == .bilibili {
+                let biliTrimmed = biliNickname.trimmingCharacters(in: .whitespacesAndNewlines)
+                let fallbackTrimmed = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedName = !biliTrimmed.isEmpty ? biliTrimmed : (fallbackTrimmed.isEmpty ? "我的音乐库" : fallbackTrimmed)
+                return ResolvedProfile(
+                    platform: activePlatform,
+                    nickname: resolvedName,
+                    avatarURL: BiliProfileStorage.avatarURL
+                )
+            }
             let trimmed = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
             return ResolvedProfile(
                 platform: activePlatform,
@@ -272,9 +291,28 @@ struct MineView: View {
             }
             .onAppear {
                 reconcileProfilePlatform()
+                if category == "哔哩哔哩" && isPlatformLoggedIn(.bilibili) && !biliLoadedOnce {
+                    Task { await loadBiliFolders(force: false) }
+                }
             }
             .onChange(of: credentials.metadata) { _, _ in
                 reconcileProfilePlatform()
+                if isPlatformLoggedIn(.bilibili) {
+                    if category == "哔哩哔哩" {
+                        Task { await loadBiliFolders(force: true) }
+                    }
+                } else {
+                    biliLoadGeneration += 1
+                    biliLoading = false
+                    biliFolders = []
+                    biliError = nil
+                    biliLoadedOnce = false
+                }
+            }
+            .onChange(of: category) { _, newValue in
+                if newValue == "哔哩哔哩" && isPlatformLoggedIn(.bilibili) && !biliLoadedOnce {
+                    Task { await loadBiliFolders(force: false) }
+                }
             }
         }
     }
@@ -315,6 +353,10 @@ struct MineView: View {
             .listStyle(.insetGrouped)
             .navigationTitle("已删除的歌单")
             .navigationBarTitleDisplayMode(.inline)
+        case .biliFavFolder(let folder):
+            BiliFavSongsView(title: folder.title, mediaId: folder.id, totalCount: folder.mediaCount)
+        case .biliToView:
+            BiliFavSongsView(title: "稍后再看", mediaId: nil, totalCount: nil)
         }
     }
 
@@ -686,16 +728,124 @@ struct MineView: View {
         let loggedIn = isPlatformLoggedIn(.bilibili)
         return plainCard {
             actionRow(title: "稍后再看", systemImage: "clock") {
-                route = .platformAccounts
+                if loggedIn {
+                    route = .biliToView
+                } else {
+                    route = .platformAccounts
+                }
             }
             Divider().padding(.leading, 52)
             if loggedIn {
-                emptyInfoRow("已登录哔哩哔哩，暂未同步收藏夹")
+                if biliLoading {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("正在加载哔哩哔哩收藏夹…")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 14)
+                } else if let biliError {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(biliError)
+                            .font(.subheadline)
+                            .foregroundStyle(.red)
+                        Button("重试") {
+                            Task { await loadBiliFolders(force: true) }
+                        }
+                        .font(.subheadline.weight(.medium))
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 14)
+                } else if biliFolders.isEmpty {
+                    HStack {
+                        Text("暂无创建的收藏夹")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("刷新") {
+                            Task { await loadBiliFolders(force: true) }
+                        }
+                        .font(.caption.weight(.medium))
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 14)
+                } else {
+                    ForEach(Array(biliFolders.enumerated()), id: \.element.id) { index, folder in
+                        if index > 0 {
+                            Divider().padding(.leading, 52)
+                        }
+                        Button {
+                            route = .biliFavFolder(folder)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "folder.fill")
+                                    .font(.body)
+                                    .foregroundStyle(theme.current.accentColor)
+                                    .frame(width: 24, alignment: .center)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(folder.title)
+                                        .font(.body)
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text("\(folder.mediaCount) 个内容")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 11)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
             } else {
                 actionRow(title: "登录哔哩哔哩账号以同步收藏夹", systemImage: "person.crop.circle") {
                     route = .platformAccounts
                 }
             }
+        }
+    }
+
+    private func loadBiliFolders(force: Bool) async {
+        if !force && (biliLoading || biliLoadedOnce) { return }
+        guard let cookie = credentials.loadCredentialIfEnabled(for: .bilibili) else {
+            biliLoadGeneration += 1
+            biliLoading = false
+            biliFolders = []
+            biliError = nil
+            biliLoadedOnce = false
+            return
+        }
+        biliLoadGeneration += 1
+        let generation = biliLoadGeneration
+        biliLoading = true
+        biliError = nil
+        defer {
+            if generation == biliLoadGeneration {
+                biliLoading = false
+            }
+        }
+
+        do {
+            var mid = BiliProfileStorage.mid
+            if mid <= 0 {
+                let profile = try await BiliAccountAPI.fetchNavProfile(cookie: cookie)
+                guard generation == biliLoadGeneration else { return }
+                BiliProfileStorage.save(profile)
+                mid = profile.mid
+            }
+            let folders = try await BiliAccountAPI.fetchCreatedFavFolders(mid: mid, cookie: cookie)
+            guard generation == biliLoadGeneration else { return }
+            biliFolders = folders
+            biliLoadedOnce = true
+        } catch {
+            guard generation == biliLoadGeneration else { return }
+            biliError = "加载收藏夹失败：\(error.localizedDescription)"
         }
     }
 
@@ -1050,6 +1200,143 @@ private struct LibrarySongs: View {
         }
         .confirmationDialog("清空最近播放？", isPresented: $clearing) {
             Button("清空最近播放", role: .destructive) { library.clearRecents() }
+        }
+    }
+}
+
+@MainActor
+private struct BiliFavSongsView: View {
+    let title: String
+    let mediaId: Int64?
+    let totalCount: Int?
+
+    @EnvironmentObject private var player: AudioPlayerManager
+    @State private var songs: [Song] = []
+    @State private var isLoading = false
+    @State private var isLoadingMore = false
+    @State private var currentPage = 0
+    @State private var loadedRawCount = 0
+    @State private var hasMore = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        List {
+            if isLoading && songs.isEmpty {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在加载…")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 8)
+            } else if let errorMessage, songs.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(errorMessage)
+                        .font(.subheadline)
+                        .foregroundStyle(.red)
+                    Button("重试") {
+                        Task { await load() }
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(.vertical, 8)
+            } else if songs.isEmpty {
+                ContentUnavailableView(
+                    "暂无内容",
+                    systemImage: "play.tv",
+                    description: Text("该列表中没有可播放的视频")
+                )
+            } else {
+                ForEach(songs) { song in
+                    SongRowView(song: song, isCurrent: player.currentSong?.id == song.id) {
+                        player.play(song: song, in: songs)
+                    }
+                }
+
+                if mediaId != nil && hasMore {
+                    HStack {
+                        Spacer()
+                        if isLoadingMore {
+                            ProgressView()
+                        } else {
+                            Button("加载更多") {
+                                Task { await loadMore() }
+                            }
+                            .font(.subheadline.weight(.medium))
+                        }
+                        Spacer()
+                    }
+                    .padding(.vertical, 8)
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+        .refreshable {
+            await load()
+        }
+        .task {
+            if songs.isEmpty {
+                await load()
+            }
+        }
+    }
+
+    private func load() async {
+        guard let cookie = PlatformCredentialStore.shared.loadCredentialIfEnabled(for: .bilibili) else {
+            errorMessage = "未找到已启用的哔哩哔哩凭据，请先登录。"
+            return
+        }
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+
+        do {
+            if let mediaId {
+                let pageResult = try await BiliAccountAPI.fetchFavFolderSongsPage(
+                    mediaId: mediaId,
+                    page: 1,
+                    pageSize: 20,
+                    cookie: cookie
+                )
+                songs = pageResult.songs
+                currentPage = 1
+                loadedRawCount = pageResult.rawCount
+                hasMore = pageResult.hasMore && pageResult.rawCount > 0 && (totalCount.map { loadedRawCount < $0 } ?? true)
+            } else {
+                songs = try await BiliAccountAPI.fetchToViewSongs(cookie: cookie)
+                currentPage = 1
+                loadedRawCount = songs.count
+                hasMore = false
+            }
+        } catch {
+            errorMessage = "加载失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func loadMore() async {
+        guard let mediaId, hasMore, !isLoading, !isLoadingMore else { return }
+        guard let cookie = PlatformCredentialStore.shared.loadCredentialIfEnabled(for: .bilibili) else { return }
+        isLoadingMore = true
+        defer { isLoadingMore = false }
+
+        do {
+            let nextPage = currentPage + 1
+            let pageResult = try await BiliAccountAPI.fetchFavFolderSongsPage(
+                mediaId: mediaId,
+                page: nextPage,
+                pageSize: 20,
+                cookie: cookie
+            )
+            var existingIds = Set(songs.map(\.id))
+            let newSongs = pageResult.songs.filter { existingIds.insert($0.id).inserted }
+            songs.append(contentsOf: newSongs)
+            currentPage = nextPage
+            loadedRawCount += pageResult.rawCount
+            hasMore = pageResult.hasMore && pageResult.rawCount > 0 && (totalCount.map { loadedRawCount < $0 } ?? true)
+        } catch {
+            errorMessage = "加载更多失败：\(error.localizedDescription)"
         }
     }
 }

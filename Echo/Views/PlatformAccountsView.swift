@@ -9,6 +9,8 @@ struct PlatformAccountsView: View {
     @State private var draftCookie = ""
     @State private var logoutTarget: CredentialPlatform?
     @State private var noticeMessage: String?
+    @State private var pendingNoticeMessage: String?
+    @State private var showingBiliQrLogin = false
 
     var body: some View {
         List {
@@ -30,9 +32,15 @@ struct PlatformAccountsView: View {
                             Text(platform.displayName)
                                 .font(.headline)
                             if meta.length > 0 {
-                                Text("已保存 · \(meta.length) 字符 · 未验证")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                if platform == .bilibili, let biliName = BiliProfileStorage.nickname {
+                                    Text("已登录 · \(biliName)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    Text("已保存 · \(meta.length) 字符 · 未验证")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
                                 if let savedAt = meta.savedAt {
                                     Text("保存于 \(savedAt.formatted(date: .abbreviated, time: .shortened))")
                                         .font(.caption2)
@@ -50,6 +58,14 @@ struct PlatformAccountsView: View {
                             editingPlatform = platform
                         }
                         .buttonStyle(.bordered)
+                    }
+
+                    if platform == .bilibili {
+                        Button {
+                            showingBiliQrLogin = true
+                        } label: {
+                            Label("扫码登录", systemImage: "qrcode.viewfinder")
+                        }
                     }
 
                     if meta.length > 0 {
@@ -90,6 +106,9 @@ struct PlatformAccountsView: View {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("保存") {
                             if store.saveCredential(draftCookie, for: platform) {
+                                if platform == .bilibili {
+                                    BiliProfileStorage.clear()
+                                }
                                 noticeMessage = "已将 \(platform.displayName) 凭据保存至 Keychain（状态：未验证）。"
                             } else {
                                 noticeMessage = "保存失败，请确认内容非空。"
@@ -114,6 +133,9 @@ struct PlatformAccountsView: View {
                 Button("删除 \(target.displayName) 凭据与网页缓存", role: .destructive) {
                     Task {
                         await store.logout(platform: target)
+                        if target == .bilibili {
+                            BiliProfileStorage.clear()
+                        }
                         noticeMessage = "已清理 \(target.displayName) 的 Keychain 凭据与对应域名网页数据。"
                     }
                     logoutTarget = nil
@@ -131,5 +153,215 @@ struct PlatformAccountsView: View {
         } message: {
             Text(noticeMessage ?? "")
         }
+        .sheet(isPresented: $showingBiliQrLogin, onDismiss: {
+            if let pending = pendingNoticeMessage {
+                pendingNoticeMessage = nil
+                noticeMessage = pending
+            }
+        }) {
+            BiliQrLoginSheet { message in
+                pendingNoticeMessage = message
+            }
+        }
+    }
+}
+
+// MARK: - Bilibili QR Login Sheet
+
+@MainActor
+private struct BiliQrLoginSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let onComplete: (String) -> Void
+
+    @State private var client = BiliQrLoginClient()
+    @State private var qrImage: UIImage?
+    @State private var statusText = "正在获取二维码…"
+    @State private var errorMessage: String?
+    @State private var isExpired = false
+    @State private var isLoading = false
+    @State private var pollTask: Task<Void, Never>?
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 20) {
+                Spacer(minLength: 12)
+
+                ZStack {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(Color(.secondarySystemGroupedBackground))
+                        .frame(width: 228, height: 228)
+
+                    if let qrImage {
+                        Image(uiImage: qrImage)
+                            .interpolation(.none)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 196, height: 196)
+                            .opacity(isExpired ? 0.25 : 1.0)
+                    } else if isLoading {
+                        ProgressView()
+                    } else {
+                        Image(systemName: "qrcode")
+                            .font(.system(size: 56))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if isExpired {
+                        Button {
+                            startQrFlow()
+                        } label: {
+                            Label("刷新二维码", systemImage: "arrow.clockwise")
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+
+                VStack(spacing: 6) {
+                    Text(statusText)
+                        .font(.subheadline.weight(.medium))
+                        .multilineTextAlignment(.center)
+                    if let errorMessage {
+                        Text(errorMessage)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .multilineTextAlignment(.center)
+                    }
+                }
+                .padding(.horizontal, 24)
+
+                Button {
+                    startQrFlow()
+                } label: {
+                    Label("重新获取二维码", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+                .disabled(isLoading)
+
+                Spacer()
+            }
+            .padding()
+            .navigationTitle("哔哩哔哩扫码登录")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+            .onAppear {
+                startQrFlow()
+            }
+            .onDisappear {
+                pollTask?.cancel()
+                pollTask = nil
+            }
+        }
+    }
+
+    private func startQrFlow() {
+        pollTask?.cancel()
+        isLoading = true
+        isExpired = false
+        errorMessage = nil
+        qrImage = nil
+        statusText = "正在获取二维码…"
+
+        pollTask = Task {
+            await client.reset()
+            let session: BiliQrLoginSession
+            do {
+                session = try await client.createSession()
+            } catch {
+                guard !Task.isCancelled else { return }
+                isLoading = false
+                statusText = "获取二维码失败"
+                errorMessage = error.localizedDescription
+                return
+            }
+
+            guard !Task.isCancelled else { return }
+            qrImage = BiliQrCodeGenerator.image(from: session.qrContent)
+            isLoading = false
+            statusText = "请使用哔哩哔哩 App 扫描二维码"
+
+            let deadline = Date().addingTimeInterval(180)
+            var consecutiveErrors = 0
+            let maxConsecutiveErrors = 5
+
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled else { return }
+
+                if Date() >= deadline {
+                    statusText = "二维码已过期，请刷新"
+                    errorMessage = nil
+                    isExpired = true
+                    return
+                }
+
+                do {
+                    let result = try await client.checkLogin(session: session)
+                    guard !Task.isCancelled else { return }
+                    consecutiveErrors = 0
+
+                    switch result.code {
+                    case 86101:
+                        statusText = "请使用哔哩哔哩 App 扫描二维码"
+                        errorMessage = nil
+                    case 86090:
+                        statusText = "已扫码，请在手机上确认登录"
+                        errorMessage = nil
+                    case 86038:
+                        statusText = "二维码已过期，请刷新"
+                        isExpired = true
+                        return
+                    case 0:
+                        statusText = "登录成功，正在保存凭据并获取资料…"
+                        await handleLoginSuccess(cookieHeader: result.cookieHeader)
+                        return
+                    default:
+                        statusText = result.message.isEmpty ? "登录状态异常 (code=\(result.code))" : result.message
+                        errorMessage = nil
+                    }
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    consecutiveErrors += 1
+                    if consecutiveErrors >= maxConsecutiveErrors {
+                        statusText = "轮询多次失败，请刷新二维码重试"
+                        errorMessage = error.localizedDescription
+                        isExpired = true
+                        return
+                    }
+                    errorMessage = "轮询失败：\(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    private func handleLoginSuccess(cookieHeader: String) async {
+        guard !cookieHeader.isEmpty else {
+            errorMessage = "未获取到有效的哔哩哔哩 Cookie，请刷新二维码重试。"
+            statusText = "登录未完成"
+            isExpired = true
+            return
+        }
+        guard PlatformCredentialStore.shared.saveCredential(cookieHeader, for: .bilibili) else {
+            errorMessage = "保存哔哩哔哩凭据至 Keychain 失败。"
+            statusText = "保存失败"
+            return
+        }
+        BiliProfileStorage.clear()
+
+        do {
+            let profile = try await BiliAccountAPI.fetchNavProfile(cookie: cookieHeader)
+            BiliProfileStorage.save(profile)
+            onComplete("已登录哔哩哔哩（\(profile.uname)），凭据已保存至 Keychain。")
+        } catch {
+            onComplete("已保存哔哩哔哩凭据，但获取账号资料失败：\(error.localizedDescription)")
+        }
+        dismiss()
     }
 }
