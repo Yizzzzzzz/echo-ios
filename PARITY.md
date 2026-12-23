@@ -1,6 +1,6 @@
-# Echo iOS 与 Android 0.4.17 页面规格
+# Echo iOS 与 Android 0.4.18 页面规格
 
-基线为 echo-neriplayer `538ca39b0`，以下 Kotlin 路径相对 `app/src/main/java/moe/ouom/neriplayer/ui/`。中文取自 `app/src/main/res/values/strings_navigation.xml`、同目录其他 strings 文件和 `modules/common/src/main/res/values/strings_*.xml`。以下描述手机竖屏默认布局，实施差距另列。
+基线为 echo-neriplayer `e7b419b83`（0.4.18），以下 Kotlin 路径相对 `app/src/main/java/moe/ouom/neriplayer/ui/`。中文取自 `app/src/main/res/values/strings_navigation.xml`、同目录其他 strings 文件和 `modules/common/src/main/res/values/strings_*.xml`。以下描述手机竖屏默认布局，实施差距另列。
 
 ## 导航和页面
 
@@ -17,7 +17,7 @@
 
 ## 进度条
 
-未播段保持默认轨道原色，仅已播段低饱和渐变，无浮点。安卓下一版的鼓起未播带色仅记录，本轮不做情绪条。
+安卓 0.4.18 起：高潮鼓起段未播放也显情绪色（全强度 alpha，待真机目测），非高潮未播段保持原轨道色，覆盖手机/车机/歌词/平板迷你播放器全部表面；分析管线移植上游全音频分析，高潮段为实测起止与峰值（ChorusSpan，首项主高潮），整曲情绪为 top-3 占比重归一化并带 BPM，entry/apex/exit 按占比顺序着色；旧缓存无实测段/占比时回退 starts±halfSpan 与分段探针。已知差距：分析上限 600 秒（上游 900 秒）、占比为 top-3 重归一化、歌词情绪词库有界、统计未与占比融合。iOS 本轮仍不做情绪条，未播段保持默认轨道原色，仅已播段低饱和渐变，无浮点；以上仅记录待移植。
 
 ## 玻璃效果
 - **Default ON** when the device supports it (`iOS 26+` uses native `GlassEffectContainer` / `.glassEffect`; `iOS 17–25` uses `.ultraThinMaterial` blur fallback).
