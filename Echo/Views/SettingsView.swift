@@ -191,14 +191,12 @@ private struct PlaybackRateSettingsView: View {
 @MainActor
 private struct GeneralSettingsView: View {
     @AppStorage(EchoAppStorageKeys.recordSearchHistory) private var recordSearchHistory = true
-    @AppStorage(EchoAppStorageKeys.searchAutoFocus) private var searchAutoFocus = true
     @AppStorage(CrashAndSafeModeManager.developerModeKey) private var developerMode = false
 
     var body: some View {
         List {
             Section("搜索") {
                 Toggle("记录搜索历史", isOn: $recordSearchHistory)
-                Toggle("打开搜索页时自动聚焦键盘", isOn: $searchAutoFocus)
             }
             Section("我的页面") {
                 NavigationLink("置顶快捷入口") {

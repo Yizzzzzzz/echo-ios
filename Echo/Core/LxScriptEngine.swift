@@ -22,15 +22,29 @@ private func digest(_ algorithm: String, _ input: String) -> String {
 private func encrypt(_ text: String, _ mode: String, _ key: String, _ iv: String) -> String {
     let keyBytes = Array(key.utf8), input = Array(text.utf8), vector = Array(iv.utf8)
     let ecb = mode.lowercased().hasSuffix("ecb")
-    guard [16,24,32].contains(keyBytes.count),
+    guard [16, 24, 32].contains(keyBytes.count),
           ecb || (mode.lowercased().hasSuffix("cbc") && vector.count == 16) else { return "" }
     let capacity = input.count + kCCBlockSizeAES128
     var output = [UInt8](repeating: 0, count: capacity)
     var count = 0
     let options = CCOptions(kCCOptionPKCS7Padding | (ecb ? kCCOptionECBMode : 0))
-    let status = vector.withUnsafeBytes { ivBytes in
-        CCCrypt(CCOperation(kCCEncrypt), CCAlgorithm(kCCAlgorithmAES), options,
-                keyBytes, keyBytes.count, ecb ? nil : ivBytes.baseAddress, input, input.count, &output, capacity, &count)
+    let status: CCCryptorStatus = keyBytes.withUnsafeBytes { keyBuf in
+        vector.withUnsafeBytes { ivBuf in
+            input.withUnsafeBytes { inBuf in
+                output.withUnsafeMutableBytes { outBuf in
+                    guard let keyPtr = keyBuf.baseAddress, let outPtr = outBuf.baseAddress else {
+                        return CCCryptorStatus(kCCParamError)
+                    }
+                    let ivPtr: UnsafeRawPointer? = ecb ? nil : ivBuf.baseAddress
+                    if !ecb && ivPtr == nil { return CCCryptorStatus(kCCParamError) }
+                    let inPtr: UnsafeRawPointer? = input.isEmpty ? nil : inBuf.baseAddress
+                    return CCCrypt(
+                        CCOperation(kCCEncrypt), CCAlgorithm(kCCAlgorithmAES), options,
+                        keyPtr, keyBytes.count, ivPtr, inPtr, input.count, outPtr, capacity, &count
+                    )
+                }
+            }
+        }
     }
     return status == kCCSuccess ? Data(output.prefix(count)).base64EncodedString() : ""
 }
@@ -132,6 +146,10 @@ struct LxScriptEngine: Sendable {
     }
 
     static func run(_ script: LxScript, _ song: Song, _ quality: String) async -> ResolvedAudio? {
+        if ScriptExecutionGuard.shared.isStuck(script.id) {
+            lxLog("跳过仍在阻塞中的 LX 脚本 [\(script.name)]", level: .warning)
+            return nil
+        }
         let runtime = ScriptRuntime()
         let value = await withTaskCancellationHandler {
             await withCheckedContinuation { runtime.start(script, song, quality, $0) }
@@ -179,7 +197,7 @@ extension Song {
             "albumName": album ?? "", "albumId": raw["albumId"] ?? "", "types": types, "typeUrl": JSONObject(),
             "_types": Dictionary(uniqueKeysWithValues: types.map { ($0["type"] ?? "", $0) }),
             "interval": seconds > 0 ? String(format: "%ld:%02ld", seconds/60, seconds%60) : ""]
-        info["img"] = coverURL?.absoluteString as Any? ?? NSNull()
+        info["img"] = coverURL?.absoluteString ?? ""
         for key in ["hash","copyrightId","contentId"] {
             if let value = raw[key], !value.isEmpty { info[key] = value }
         }
@@ -187,69 +205,142 @@ extension Song {
     }
 }
 
+private func lxLog(_ message: String, level: AppLogLevel = .warning) {
+    Task { @MainActor in
+        LogStore.shared.log(message, level: level, category: "LX")
+    }
+}
+
+private final class ScriptExecutionGuard: @unchecked Sendable {
+    static let shared = ScriptExecutionGuard()
+    private let lock = NSLock()
+    private var stuckScripts = Set<UUID>()
+
+    func isStuck(_ id: UUID) -> Bool {
+        lock.withLock { stuckScripts.contains(id) }
+    }
+
+    func markStuck(_ id: UUID) {
+        lock.withLock { _ = stuckScripts.insert(id) }
+    }
+
+    func clearStuck(_ id: UUID) {
+        lock.withLock { _ = stuckScripts.remove(id) }
+    }
+}
+
+private func jsString(_ value: JSValue?) -> String {
+    guard let value, !value.isUndefined, !value.isNull else { return "" }
+    return value.toString() ?? ""
+}
+
 // JSContext stays on queue. The lock protects only completion and HTTP cancellation,
 // so the caller can time out even while JavaScript is executing synchronously.
 private final class ScriptRuntime: @unchecked Sendable {
+    private static let maxScriptBytes = 2 * 1024 * 1024
+    private static let maxResponseBytes = 2 * 1024 * 1024
+
     private let queue = DispatchQueue(label: "echo.lx.javascript")
     private var context: JSContext?
     private let lock = NSLock()
     private var continuation: CheckedContinuation<String, Never>?
     private var stopped = false
+    private var evaluating = false
+    private var scriptID: UUID?
     private let session = URLSession(configuration: .ephemeral)
 
     func start(_ script: LxScript, _ song: Song, _ quality: String, _ reply: CheckedContinuation<String, Never>) {
         lock.lock()
         if stopped { lock.unlock(); reply.resume(returning: ""); return }
         continuation = reply
+        scriptID = script.id
         lock.unlock()
-        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { [weak self] in self?.finish("") }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { [weak self] in self?.finish("", timedOut: true) }
         queue.async { [self] in evaluate(script, song, quality) }
     }
 
-    func finish(_ value: String) {
+    func finish(_ value: String, timedOut: Bool = false) {
         lock.lock()
         if stopped { lock.unlock(); return }
         stopped = true
+        let wasEvaluating = evaluating
+        let id = scriptID
         let reply = continuation
         continuation = nil
         lock.unlock()
+        if timedOut && wasEvaluating, let id {
+            ScriptExecutionGuard.shared.markStuck(id)
+        }
         session.invalidateAndCancel()
         queue.async { [self] in context = nil }
         reply?.resume(returning: value)
     }
 
     private func evaluate(_ script: LxScript, _ song: Song, _ quality: String) {
+        guard script.text.utf8.count <= Self.maxScriptBytes else {
+            lxLog("LX 脚本过大，已跳过 [\(script.name)] (\(script.text.utf8.count) bytes)")
+            finish("")
+            return
+        }
         let newContext: JSContext? = JSContext()
         guard !lock.withLock({ stopped }), let js = newContext else { finish(""); return }
         context = js
-        let done: @convention(block) (String) -> Void = { [weak self] in self?.finish($0) }
-        let http: @convention(block) (String, Int32) -> Void = { [weak self] in self?.request($0, id: $1) }
-        let delay: @convention(block) (Int32, Double) -> Void = { [weak self] id, ms in
-            self?.queue.asyncAfter(deadline: .now() + min(2, max(0, ms/1000))) { [weak self] in
+        lock.withLock { evaluating = true }
+        defer {
+            lock.withLock { evaluating = false }
+            ScriptExecutionGuard.shared.clearStuck(script.id)
+        }
+        let scriptName = script.name
+        js.exceptionHandler = { [weak self] _, exception in
+            let message = exception?.toString() ?? "Unknown JS exception"
+            lxLog("LX 脚本异常 [\(scriptName)]: \(message)")
+            self?.finish("")
+        }
+        let done: @convention(block) (JSValue?) -> Void = { [weak self] value in
+            self?.finish(jsString(value))
+        }
+        let http: @convention(block) (JSValue?, JSValue?) -> Void = { [weak self] jsonVal, idVal in
+            let json = jsString(jsonVal)
+            let id = idVal?.toInt32() ?? 0
+            self?.request(json, id: id)
+        }
+        let delay: @convention(block) (JSValue?, JSValue?) -> Void = { [weak self] idVal, msVal in
+            let id = idVal?.toInt32() ?? 0
+            let rawMs = msVal?.toDouble() ?? 0
+            let seconds = rawMs.isFinite ? min(2, max(0, rawMs / 1000)) : 0
+            self?.queue.asyncAfter(deadline: .now() + seconds) { [weak self] in
                 self?.deliver(id, "", true)
             }
         }
-        let hash: @convention(block) (String, String) -> String = { digest($0, $1) }
-        let aes: @convention(block) (String, String, String, String) -> String = { encrypt($0, $1, $2, $3) }
+        let hash: @convention(block) (JSValue?, JSValue?) -> String = { algVal, inputVal in
+            digest(jsString(algVal), jsString(inputVal))
+        }
+        let aes: @convention(block) (JSValue?, JSValue?, JSValue?, JSValue?) -> String = { textVal, modeVal, keyVal, ivVal in
+            encrypt(jsString(textVal), jsString(modeVal), jsString(keyVal), jsString(ivVal))
+        }
         js.setObject(done, forKeyedSubscript: "__done" as NSString)
         js.setObject(http, forKeyedSubscript: "__http" as NSString)
         js.setObject(delay, forKeyedSubscript: "__delay" as NSString)
         js.setObject(hash, forKeyedSubscript: "__hash" as NSString)
         js.setObject(aes, forKeyedSubscript: "__aes" as NSString)
-        js.setObject(["name":script.name, "author":script.metadata("author"), "version":script.metadata("version"),
-                      "rawScript":script.text], forKeyedSubscript: "__lxScriptInfo" as NSString)
+        js.setObject(["name": script.name, "author": script.metadata("author"), "version": script.metadata("version"),
+                      "rawScript": script.text], forKeyedSubscript: "__lxScriptInfo" as NSString)
         js.evaluateScript(Self.shim)
+        guard !lock.withLock({ stopped }), js.exception == nil else { finish(""); return }
         js.evaluateScript(script.text)
-        guard js.exception == nil else { finish(""); return }
+        guard !lock.withLock({ stopped }), js.exception == nil else { finish(""); return }
         js.objectForKeyedSubscript("__start")?.call(withArguments: [song.musicInfo, quality])
         if js.exception != nil { finish("") }
     }
 
     private func deliver(_ id: Int32, _ body: String, _ ok: Bool) {
-        context?.objectForKeyedSubscript("__deliver")?.call(withArguments: [id, body, ok])
+        guard !lock.withLock({ stopped }), let js = context else { return }
+        js.objectForKeyedSubscript("__deliver")?.call(withArguments: [id, body, ok])
+        if js.exception != nil { finish("") }
     }
 
     private func request(_ json: String, id: Int32) {
+        guard !lock.withLock({ stopped }) else { return }
         guard let input = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? JSONObject,
               let url = URL(string: input.string("url")), ["http","https"].contains(url.scheme?.lowercased() ?? "") else {
             queue.async { [weak self] in self?.deliver(id, "Invalid URL", false) }
@@ -275,15 +366,24 @@ private final class ScriptRuntime: @unchecked Sendable {
             }
         }
         session.dataTask(with: request) { [weak self] data, response, error in
+            guard let self, !self.lock.withLock({ self.stopped }) else { return }
             var message = error?.localizedDescription ?? "HTTP failure"
+            var ok = false
             if let http = response as? HTTPURLResponse, let data {
-                var headers = [String:String]()
-                for (key, value) in http.allHeaderFields { headers[String(describing: key).lowercased()] = String(describing: value) }
-                let object: JSONObject = ["statusCode":http.statusCode, "headers":headers, "body":String(decoding:data, as:UTF8.self)]
-                if let bytes = try? JSONSerialization.data(withJSONObject: object) { message = String(decoding:bytes, as:UTF8.self) }
+                if data.count > Self.maxResponseBytes {
+                    message = "Response too large"
+                    ok = false
+                } else {
+                    var headers = [String:String]()
+                    for (key, value) in http.allHeaderFields { headers[String(describing: key).lowercased()] = String(describing: value) }
+                    let object: JSONObject = ["statusCode":http.statusCode, "headers":headers, "body":String(decoding:data, as:UTF8.self)]
+                    if let bytes = try? JSONSerialization.data(withJSONObject: object) {
+                        message = String(decoding:bytes, as:UTF8.self)
+                        ok = error == nil
+                    }
+                }
             }
-            let ok = error == nil && response is HTTPURLResponse && data != nil
-            self?.queue.async { [weak self, message, ok] in self?.deliver(id, message, ok) }
+            self.queue.async { [weak self, message, ok] in self?.deliver(id, message, ok) }
         }.resume()
     }
 
@@ -293,35 +393,74 @@ private final class ScriptRuntime: @unchecked Sendable {
   function noop() {}
   globalThis.console = { log: noop, info: noop, warn: noop, error: noop, debug: noop, trace: noop };
   if (typeof globalThis.window === 'undefined') globalThis.window = globalThis;
-  var handler = null, sources = {}, pending = {}, serial = 0;
-  function __lxOnInited(json) { sources = JSON.parse(json).sources || {}; }
+  var handler = null, sources = {}, pending = {}, serial = 0, startRetries = 0;
+  function safeDone(val) {
+    try { __done(val == null ? '' : String(val)); } catch (e) {}
+  }
+  function safeHttp(json, id) {
+    try { __http(json == null ? '' : String(json), Number(id) || 0); } catch (e) {
+      globalThis.__deliver(id, String(e && e.message || e || 'HTTP bridge error'), false);
+    }
+  }
+  function safeDelay(id, ms) {
+    try {
+      var n = Number(ms);
+      __delay(Number(id) || 0, isFinite(n) ? n : 0);
+    } catch (e) {
+      globalThis.__deliver(id, '', true);
+    }
+  }
+  function safeHash(alg, input) {
+    try { return String(__hash(String(alg), input == null ? '' : String(input))); } catch (e) { return ''; }
+  }
+  function safeAes(data, mode, key, iv) {
+    try { return String(__aes(data == null ? '' : String(data), String(mode), key == null ? '' : String(key), iv == null ? '' : String(iv))); } catch (e) { return ''; }
+  }
+  function __lxOnInited(json) {
+    try { sources = (JSON.parse(json) || {}).sources || {}; } catch (e) { sources = {}; }
+  }
   function __lxOnUpdateAlert() {}
   function bridge(send) {
     return new Promise((resolve,reject) => {
       const id = ++serial;
       pending[id] = [resolve,reject];
-      send(id);
+      try { send(id); } catch (e) {
+        delete pending[id];
+        reject(e);
+      }
     });
   }
-  function __lxHttp(json) { return bridge(id => __http(json,id)); }
-  function __lxDelay(timer,ms) { return bridge(id => __delay(id,ms)); }
+  function __lxHttp(json) { return bridge(id => safeHttp(json, id)); }
+  function __lxDelay(timer,ms) { return bridge(id => safeDelay(id, ms)); }
   globalThis.__deliver = (id,body,ok) => {
     const pair = pending[id];
     delete pending[id];
-    if (pair) pair[ok ? 0 : 1](body);
+    if (pair) {
+      try { pair[ok ? 0 : 1](body); } catch (e) {}
+    }
   };
   globalThis.__start = (musicInfo,quality) => {
-    const source = musicInfo.source;
-    if (!handler && Object.keys(pending).length) {
-      globalThis.setTimeout(() => __start(musicInfo,quality), 20);
-      return;
+    try {
+      const source = musicInfo && musicInfo.source;
+      if (!source) return safeDone('');
+      if (!handler && Object.keys(pending).length) {
+        if (++startRetries > 50) return safeDone('');
+        globalThis.setTimeout(() => __start(musicInfo,quality), 20);
+        return;
+      }
+      if (!handler) return safeDone('');
+      if (Object.keys(sources).length && !sources[source]) return safeDone('');
+      let types = (sources[source] || {}).qualitys;
+      if (!Array.isArray(types) || !types.length) types = ['128k','320k','flac'];
+      const type = types.includes(quality) ? quality : types[types.length-1];
+      __lxResolve(JSON.stringify({source,action:'musicUrl',info:{type,musicInfo}}))
+        .then(json => {
+          try { safeDone((JSON.parse(json) || {}).url || ''); } catch (e) { safeDone(''); }
+        })
+        .catch(() => safeDone(''));
+    } catch (e) {
+      safeDone('');
     }
-    if (Object.keys(sources).length && !sources[source]) return __done('');
-    let types = (sources[source] || {}).qualitys;
-    if (!Array.isArray(types) || !types.length) types = ['128k','320k','flac'];
-    const type = types.includes(quality) ? quality : types[types.length-1];
-    __lxResolve(JSON.stringify({source,action:'musicUrl',info:{type,musicInfo}}))
-      .then(json => __done(JSON.parse(json).url || '')).catch(() => __done(''));
   };
   function tryParse(text) {
     if (typeof text !== 'string') return text;
@@ -407,20 +546,37 @@ private final class ScriptRuntime: @unchecked Sendable {
     currentScriptInfo: globalThis.__lxScriptInfo || {},
     on: function (event, fn) { if (event === 'request') handler = fn; },
     send: function (event, data) {
-      if (event === 'inited') __lxOnInited(JSON.stringify(data || {}));
-      else if (event === 'updateAlert') __lxOnUpdateAlert(JSON.stringify(data || {}));
+      try {
+        if (event === 'inited') __lxOnInited(JSON.stringify(data || {}));
+        else if (event === 'updateAlert') __lxOnUpdateAlert(JSON.stringify(data || {}));
+      } catch (e) {}
     },
     request: function (url, options, callback) {
       if (typeof options === 'function') { callback = options; options = {}; }
       options = options || {};
-      __lxHttp(JSON.stringify({ url: url, options: options }))
+      var payload;
+      try { payload = JSON.stringify({ url: url == null ? '' : String(url), options: options }); }
+      catch (e) {
+        if (typeof callback === 'function') {
+          try { callback(e, null, null); } catch (ce) {}
+        }
+        return function () {};
+      }
+      __lxHttp(payload)
         .then(function (respJson) {
-          var resp = JSON.parse(respJson);
+          var resp = tryParse(respJson);
+          if (!resp || typeof resp !== 'object') resp = { statusCode: 0, headers: {}, body: '' };
           var body = tryParse(resp.body);
-          callback(null, { statusCode: resp.statusCode, headers: resp.headers || {}, body: body }, body);
+          if (typeof callback === 'function') {
+            try { callback(null, { statusCode: resp.statusCode, headers: resp.headers || {}, body: body }, body); }
+            catch (ce) {}
+          }
         })
         .catch(function (err) {
-          callback(err && err.message ? err : new Error(String(err)), null, null);
+          if (typeof callback === 'function') {
+            try { callback(err && err.message ? err : new Error(String(err)), null, null); }
+            catch (ce) {}
+          }
         });
       return function () {};
     },
@@ -431,19 +587,19 @@ private final class ScriptRuntime: @unchecked Sendable {
           return String(str);
         },
         bufToString: function (buf, encoding) {
-          if (encoding === 'base64') return buf.base64 || b64encode(buf);
+          if (encoding === 'base64') return (buf && buf.base64) || b64encode(buf);
           if (encoding === 'hex') return Array.from(String(buf), c => (c.charCodeAt(0) & 0xff).toString(16).padStart(2,'0')).join('');
           return String(buf);
         }
       },
       crypto: {
-        md5: s => __hash('md5',String(s)),
-        sha1: s => __hash('sha1',String(s)),
-        sha256: s => __hash('sha256',String(s)),
-        sha384: s => __hash('sha384',String(s)),
-        sha512: s => __hash('sha512',String(s)),
+        md5: s => safeHash('md5', s),
+        sha1: s => safeHash('sha1', s),
+        sha256: s => safeHash('sha256', s),
+        sha384: s => safeHash('sha384', s),
+        sha512: s => safeHash('sha512', s),
         aesEncrypt: function(data, mode, key, iv) {
-          const encoded = __aes(String(data), String(mode), String(key), iv || '');
+          const encoded = safeAes(data, mode, key, iv);
           if (!encoded) throw Error('Invalid AES parameters');
           return {base64:encoded, toString:()=>atob(encoded)};
         },
@@ -458,7 +614,9 @@ private final class ScriptRuntime: @unchecked Sendable {
   globalThis.lx = lx;
   globalThis.__lxResolve = function (payloadJson) {
     if (!handler) return Promise.reject(new Error('源脚本未注册 request 处理器'));
-    var payload = JSON.parse(payloadJson);
+    var payload;
+    try { payload = JSON.parse(payloadJson); }
+    catch (e) { return Promise.reject(e); }
     return Promise.resolve()
       .then(function () { return handler(payload); })
       .then(function (result) {

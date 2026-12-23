@@ -41,6 +41,7 @@ enum EchoAppStorageKeys {
     static let recordSearchHistory = "echo.search.recordHistory"
     static let searchAutoFocus = "echo.search.autoFocus"
     static let profileNickname = "echo.profile.nickname"
+    static let profilePlatform = "echo.profile.platform"
     static let pinnedShortcuts = "echo.mine.pinnedShortcuts"
 }
 

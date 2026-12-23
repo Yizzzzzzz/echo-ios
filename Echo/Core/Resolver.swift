@@ -39,28 +39,46 @@ struct Resolver: Sendable {
     var gd = GdMusic.shared
 
     func resolve(_ song: Song, quality: String = "320k") async throws -> ResolvedAudio {
-        try await withThrowingTaskGroup(of: ResolvedAudio.self) { group in
-            group.addTask {
-                try await Task.sleep(for: .seconds(25))
-                throw URLError(.timedOut)
-            }
-            group.addTask {
-                if song.platform == .bilibili {
-                    guard let audio = try await direct(song, quality: quality) else { throw URLError(.resourceUnavailable) }
+        Task { @MainActor in
+            LogStore.shared.log("开始解析音源: \(song.title) (\(song.platform.displayName))", level: .info, category: "Resolver")
+        }
+        do {
+            let resolved = try await withThrowingTaskGroup(of: ResolvedAudio.self) { group in
+                group.addTask {
+                    try await Task.sleep(for: .seconds(25))
+                    throw URLError(.timedOut)
+                }
+                group.addTask {
+                    if song.platform == .bilibili {
+                        guard let audio = try await direct(song, quality: quality) else { throw URLError(.resourceUnavailable) }
+                        return audio
+                    }
+                    if let audio = try? await direct(song, quality: quality) { return audio }
+                    try Task.checkCancellation()
+                    guard let audio = await race(song, quality) else {
+                        try Task.checkCancellation()
+                        throw URLError(.resourceUnavailable)
+                    }
                     return audio
                 }
-                if let audio = try? await direct(song, quality: quality) { return audio }
+                defer { group.cancelAll() }
+                guard let first = try await group.next() else { throw CancellationError() }
                 try Task.checkCancellation()
-                guard let audio = await race(song, quality) else {
-                    try Task.checkCancellation()
-                    throw URLError(.resourceUnavailable)
-                }
-                return audio
+                return first
             }
-            defer { group.cancelAll() }
-            guard let first = try await group.next() else { throw CancellationError() }
-            try Task.checkCancellation()
-            return first
+            let host = resolved.url.host ?? "unknown"
+            Task { @MainActor in
+                LogStore.shared.log("音源解析成功: \(resolved.sourceName) [host=\(host)]", level: .info, category: "Resolver")
+            }
+            return resolved
+        } catch {
+            if !(error is CancellationError) {
+                let desc = error.localizedDescription
+                Task { @MainActor in
+                    LogStore.shared.log("音源解析失败: \(song.title) (\(song.platform.displayName)) - \(desc)", level: .warning, category: "Resolver")
+                }
+            }
+            throw error
         }
     }
 

@@ -8,7 +8,6 @@ struct SearchView: View {
     @EnvironmentObject private var theme: ThemeManager
 
     @AppStorage(EchoAppStorageKeys.recordSearchHistory) private var recordHistory = true
-    @AppStorage(EchoAppStorageKeys.searchAutoFocus) private var autoFocus = true
 
     @State private var keyword: String = ""
     @State private var selectedPlatform: Platform = Platform.searchOrder.first ?? .kugou
@@ -88,15 +87,9 @@ struct SearchView: View {
             .background(Color(.systemGroupedBackground))
             .navigationTitle("搜索")
             .navigationBarTitleDisplayMode(.large)
-            .onAppear {
-                if isActive && autoFocus && submittedQuery.isEmpty {
-                    focused = true
-                }
-            }
+            // 进入搜索页不自动弹出输入法，仅点击搜索框时聚焦（用户 2026-12-23 要求）
             .onChange(of: isActive) { _, active in
-                if active && autoFocus && submittedQuery.isEmpty {
-                    focused = true
-                } else if !active {
+                if !active {
                     focused = false
                 }
             }
