@@ -22,16 +22,22 @@ enum EchoStartTab: String, CaseIterable, Identifiable {
     static let lastTabKey = "echo.lastTab"
 
     static func resolveInitialTab() -> Int {
+        let hideHome = UserDefaults.standard.bool(forKey: EchoAppStorageKeys.hideHomeTab)
         let raw = UserDefaults.standard.string(forKey: storageKey) ?? EchoStartTab.discover.rawValue
         let pref = EchoStartTab(rawValue: raw) ?? .discover
+        let resolved: Int
         switch pref {
-        case .discover: return 0
-        case .search: return 1
-        case .mine: return 2
+        case .discover: resolved = 0
+        case .search: resolved = 1
+        case .mine: resolved = 2
         case .lastVisited:
             let saved = UserDefaults.standard.integer(forKey: lastTabKey)
-            return (0...2).contains(saved) ? saved : 0
+            resolved = (0...2).contains(saved) ? saved : 0
         }
+        if hideHome && resolved == 0 {
+            return 1
+        }
+        return resolved
     }
 }
 
@@ -43,6 +49,29 @@ enum EchoAppStorageKeys {
     static let profileNickname = "echo.profile.nickname"
     static let profilePlatform = "echo.profile.platform"
     static let pinnedShortcuts = "echo.mine.pinnedShortcuts"
+    static let hideHomeTab = "echo.nav.hideHomeTab"
+    static let mineCategoryOrder = "echo.mine.categoryOrder"
+}
+
+enum MineCategoryOrder {
+    static let defaultOrder = ["本地", "收藏", "QQ音乐", "网易云", "哔哩哔哩", "酷狗"]
+
+    static func decode(from raw: String) -> [String] {
+        guard !raw.isEmpty else { return defaultOrder }
+        let known = Set(defaultOrder)
+        var seen = Set<String>()
+        var result = raw.split(separator: ",")
+            .map(String.init)
+            .filter { known.contains($0) && seen.insert($0).inserted }
+        for item in defaultOrder where seen.insert(item).inserted {
+            result.append(item)
+        }
+        return result
+    }
+
+    static func encode(_ items: [String]) -> String {
+        items.joined(separator: ",")
+    }
 }
 
 struct HomeSectionConfig: Identifiable, Codable, Equatable {

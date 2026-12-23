@@ -11,6 +11,7 @@ struct EchoApp: App {
     @StateObject private var localMusicStore = LocalMusicStore()
     @ObservedObject private var safeModeManager = CrashAndSafeModeManager.shared
     @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
     @State private var didRunAutoUpdateCheck = false
     @State private var availableUpdate: UpdateReleaseInfo?
 
@@ -39,6 +40,12 @@ struct EchoApp: App {
                     safeModeManager.markLaunchHealthy()
                     LogStore.shared.log("Echo 启动完成", level: .info, category: "App")
                     runAutoUpdateCheckIfNeeded()
+                    CloudSyncAutoSync.shared.syncIfConfigured(library: libraryStore)
+                }
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active && !safeModeManager.shouldEnterSafeMode {
+                    CloudSyncAutoSync.shared.syncIfConfigured(library: libraryStore)
                 }
             }
             .onOpenURL { url in
@@ -120,6 +127,7 @@ private struct MainTabView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @AppStorage(EchoAppStorageKeys.onboardingCompleted) private var onboardingCompleted = false
+    @AppStorage(EchoAppStorageKeys.hideHomeTab) private var hideHomeTab = false
     @State private var selectedTab: Int = EchoStartTab.resolveInitialTab()
     @State private var showFullPlayer: Bool = false
 
@@ -128,6 +136,10 @@ private struct MainTabView: View {
         TabItemSpec(index: 1, title: "搜索", icon: "magnifyingglass", activeIcon: "magnifyingglass"),
         TabItemSpec(index: 2, title: "我的", icon: "person.crop.circle", activeIcon: "person.crop.circle.fill")
     ]
+
+    private var visibleTabs: [TabItemSpec] {
+        hideHomeTab ? tabs.filter { $0.index != 0 } : tabs
+    }
 
     var body: some View {
         GeometryReader { geometry in
@@ -154,7 +166,15 @@ private struct MainTabView: View {
             }
         }
         .onAppear {
+            if hideHomeTab && selectedTab == 0 {
+                selectedTab = 1
+            }
             consumePendingShortcut()
+        }
+        .onChange(of: hideHomeTab) { _, hidden in
+            if hidden && selectedTab == 0 {
+                selectedTab = 1
+            }
         }
         .onChange(of: router.pendingShortcut) { _, _ in
             consumePendingShortcut()
@@ -245,7 +265,7 @@ private struct MainTabView: View {
         let selectedForeground: Color = colorScheme == .dark ? .black : .white
 
         return HStack(spacing: 4) {
-            ForEach(tabs, id: \.index) { item in
+            ForEach(visibleTabs, id: \.index) { item in
                 let active = selectedTab == item.index
                 Button {
                     withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
@@ -287,7 +307,7 @@ private struct MainTabView: View {
                 .padding(.top, 16)
                 .padding(.bottom, 8)
 
-            ForEach(tabs, id: \.index) { item in
+            ForEach(visibleTabs, id: \.index) { item in
                 let active = selectedTab == item.index
                 Button {
                     withAnimation(.easeOut(duration: 0.2)) {

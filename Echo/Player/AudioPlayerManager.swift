@@ -543,7 +543,7 @@ final class AudioPlayerManager: ObservableObject {
     private func fetchLyrics(for song: Song) {
         lyricsTask?.cancel()
         if let overrideText = LyricsOverrideStore.overrideText(for: song.id) {
-            lyrics = LyricsClient.parseDualLRC(overrideText)
+            lyrics = LyricsClient.filterCreditLines(LyricsClient.parseDualLRC(overrideText))
             updateCurrentLyricIndex(for: currentTime)
             return
         }
@@ -551,7 +551,7 @@ final class AudioPlayerManager: ObservableObject {
         let embedded = localMusicStore?.embeddedLyrics(for: song)
         if isLocal {
             if let embedded, !embedded.isEmpty {
-                lyrics = LocalMusicStore.parseEmbeddedLyrics(embedded)
+                lyrics = LyricsClient.filterCreditLines(LocalMusicStore.parseEmbeddedLyrics(embedded))
                 updateCurrentLyricIndex(for: currentTime)
             } else {
                 lyrics = []
@@ -564,9 +564,9 @@ final class AudioPlayerManager: ObservableObject {
                 let lines = try await lyricsClient.lyrics(song, preferWords: preferWordLyrics)
                 guard !Task.isCancelled, let self else { return }
                 if !lines.isEmpty {
-                    self.lyrics = lines
+                    self.lyrics = LyricsClient.filterCreditLines(lines)
                 } else if let embedded, !embedded.isEmpty {
-                    self.lyrics = LocalMusicStore.parseEmbeddedLyrics(embedded)
+                    self.lyrics = LyricsClient.filterCreditLines(LocalMusicStore.parseEmbeddedLyrics(embedded))
                 } else {
                     self.lyrics = []
                 }
@@ -574,7 +574,7 @@ final class AudioPlayerManager: ObservableObject {
             } catch {
                 if Task.isCancelled { return }
                 if let embedded, !embedded.isEmpty, let self {
-                    self.lyrics = LocalMusicStore.parseEmbeddedLyrics(embedded)
+                    self.lyrics = LyricsClient.filterCreditLines(LocalMusicStore.parseEmbeddedLyrics(embedded))
                     self.updateCurrentLyricIndex(for: self.currentTime)
                 } else {
                     self?.lyrics = []

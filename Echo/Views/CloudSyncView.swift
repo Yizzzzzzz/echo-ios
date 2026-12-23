@@ -13,6 +13,7 @@ struct CloudSyncView: View {
 
     @AppStorage("echo.sync.dav.url") private var davURL = ""
     @AppStorage("echo.sync.dav.user") private var davUser = ""
+    @AppStorage(CloudSyncAutoSync.autoSyncKey) private var autoSyncEnabled = true
     @State private var davPassword = ""
 
     @State private var syncing = false
@@ -26,6 +27,12 @@ struct CloudSyncView: View {
             Section("本地文件备份") {
                 NavigationLink("导入 / 导出 JSON 备份") { BackupView() }
                 NavigationLink("配置加密导出 / 导入（.echo-config）") { ConfigTransferView() }
+            }
+
+            Section {
+                Toggle("启动与回到前台时自动同步", isOn: $autoSyncEnabled)
+            } footer: {
+                Text("仅在下方已配置有效的 GitHub 或 WebDAV 同步信息时执行，未配置时不会发起任何网络请求。")
             }
 
             Section {

@@ -86,7 +86,7 @@ struct LocalMusicView: View {
                     Text(statusMessage).font(.caption).foregroundStyle(.secondary)
                 }
             } footer: {
-                Text("支持 MP3、M4A、FLAC、WAV、AAC，支持单文件或文件夹递归导入，自动按文件内容与歌曲信息去重，并读取内嵌封面与歌词。")
+                Text("支持 MP3、M4A、FLAC、WAV、AAC，支持单文件或文件夹递归导入，自动按文件内容与歌曲信息去重，并读取内嵌或同名 .lrc 歌词与封面图片。")
             }
 
             if !localMusic.tracks.isEmpty {

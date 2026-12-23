@@ -88,6 +88,7 @@ struct LyricsSettingsView: View {
     @EnvironmentObject private var player: AudioPlayerManager
 
     @AppStorage(EchoPlayerStorageKeys.lyricDisplayMode) private var displayModeRaw = LyricDisplayMode.bilingual.rawValue
+    @AppStorage(EchoPlayerStorageKeys.filterLyricCredits) private var filterLyricCredits = false
     @AppStorage(EchoPlayerStorageKeys.coverLyricFontSize) private var coverFontSize: Double = 16
     @AppStorage(EchoPlayerStorageKeys.pageLyricFontSize) private var pageFontSize: Double = 20
     @AppStorage(EchoPlayerStorageKeys.translationFontSize) private var translationFontSize: Double = 14
@@ -98,6 +99,10 @@ struct LyricsSettingsView: View {
         List {
             Section("歌词来源与语言") {
                 Toggle("优先逐字歌词", isOn: $player.preferWordLyrics)
+                Toggle("过滤作词 / 作曲等制作人员行", isOn: $filterLyricCredits)
+                    .onChange(of: filterLyricCredits) { _, _ in
+                        player.reloadLyrics()
+                    }
                 Picker("默认显示模式", selection: $displayModeRaw) {
                     ForEach(LyricDisplayMode.allCases) { mode in
                         Text(mode.displayName).tag(mode.rawValue)

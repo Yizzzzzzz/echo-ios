@@ -140,13 +140,24 @@ final class LocalMusicStore: ObservableObject {
 
         var artworkFilename: String?
         var coverURL: URL?
-        if let artworkData = meta.artworkData, !artworkData.isEmpty {
+        let sidecarCover = Self.loadSidecarArtwork(for: sourceURL)
+        let resolvedArtworkData = (meta.artworkData?.isEmpty == false) ? meta.artworkData : sidecarCover?.data
+        let resolvedArtworkExt = (meta.artworkData?.isEmpty == false) ? "jpg" : (sidecarCover?.ext ?? "jpg")
+
+        if let artworkData = resolvedArtworkData, !artworkData.isEmpty {
             try FileManager.default.createDirectory(at: artworkDir, withIntermediateDirectories: true)
-            let artName = "\(hash).jpg"
+            let artName = "\(hash).\(resolvedArtworkExt)"
             let artURL = artworkDir.appendingPathComponent(artName)
             try artworkData.write(to: artURL, options: .atomic)
             artworkFilename = artName
             coverURL = artURL
+        }
+
+        let resolvedLyrics: String?
+        if let embedded = meta.lyrics, !embedded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            resolvedLyrics = embedded
+        } else {
+            resolvedLyrics = Self.loadSidecarLyrics(for: sourceURL)
         }
 
         let song = Song(
@@ -165,7 +176,7 @@ final class LocalMusicStore: ObservableObject {
             filename: filename,
             artworkFilename: artworkFilename,
             fileSize: Int64(data.count),
-            embeddedLyrics: meta.lyrics,
+            embeddedLyrics: resolvedLyrics,
             importedAt: Date(),
             song: song
         )
@@ -318,6 +329,48 @@ final class LocalMusicStore: ObservableObject {
             artworkData: artworkData,
             lyrics: lyrics
         )
+    }
+
+    /// 130 读取同目录同名 .lrc 侧车歌词文件
+    nonisolated static func loadSidecarLyrics(for audioURL: URL) -> String? {
+        let dir = audioURL.deletingLastPathComponent()
+        let base = audioURL.deletingPathExtension().lastPathComponent
+        let fm = FileManager.default
+        for ext in ["lrc", "LRC"] {
+            let candidate = dir.appendingPathComponent("\(base).\(ext)")
+            guard fm.fileExists(atPath: candidate.path),
+                  let data = try? Data(contentsOf: candidate),
+                  !data.isEmpty else { continue }
+            if let text = String(data: data, encoding: .utf8),
+               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return text
+            }
+        }
+        return nil
+    }
+
+    /// 130 读取同目录同名封面（.jpg/.jpeg/.png）或同目录 cover.jpg/png
+    nonisolated static func loadSidecarArtwork(for audioURL: URL) -> (data: Data, ext: String)? {
+        let dir = audioURL.deletingLastPathComponent()
+        let base = audioURL.deletingPathExtension().lastPathComponent
+        let fm = FileManager.default
+        let candidates: [(String, String)] = [
+            ("\(base).jpg", "jpg"),
+            ("\(base).jpeg", "jpg"),
+            ("\(base).png", "png"),
+            ("\(base).JPG", "jpg"),
+            ("\(base).PNG", "png"),
+            ("cover.jpg", "jpg"),
+            ("cover.png", "png")
+        ]
+        for (name, ext) in candidates {
+            let candidate = dir.appendingPathComponent(name)
+            guard fm.fileExists(atPath: candidate.path),
+                  let data = try? Data(contentsOf: candidate),
+                  !data.isEmpty else { continue }
+            return (data, ext)
+        }
+        return nil
     }
 
     /// Parses embedded lyrics: LRC timestamps if present, otherwise plain lines.

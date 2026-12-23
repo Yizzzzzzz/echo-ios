@@ -7,6 +7,7 @@ struct AudioSourcesView: View {
     @State private var gd = GdMusic.isEnabled
     @State private var mode: SourceImport?
     @State private var deleting: LxScript?
+    @State private var inspecting: LxScript?
 
     var body: some View {
         List {
@@ -45,6 +46,8 @@ struct AudioSourcesView: View {
                             }
                         }
                         Menu {
+                            Button("查看详情") { inspecting = script }
+                            Divider()
                             Button("置顶音源") { store.move(id: script.id, to: 0) }.disabled(index == 0)
                             Button("前移") { store.move(id: script.id, to: index - 1) }.disabled(index == 0)
                             Button("后移") { store.move(id: script.id, to: index + 1) }.disabled(index + 1 >= store.scripts.count)
@@ -57,6 +60,7 @@ struct AudioSourcesView: View {
         .listStyle(.insetGrouped)
         .navigationTitle("自定义音源").navigationBarTitleDisplayMode(.inline)
         .sheet(item: $mode) { SourceImportSheet(mode: $0) }
+        .sheet(item: $inspecting) { ScriptDetailSheet(script: $0) }
         .alert("删除自定义音源", isPresented: Binding(
             get: { deleting != nil }, set: { if !$0 { deleting = nil } }
         ), presenting: deleting) { source in
@@ -154,5 +158,88 @@ private struct SourceImportSheet: View {
             }
             dismiss()
         } catch { message = "导入失败：\(error.localizedDescription)" }
+    }
+}
+
+@MainActor
+private struct ScriptDetailSheet: View {
+    let script: LxScript
+    @Environment(\.dismiss) private var dismiss
+    @State private var copied = false
+
+    private var author: String { script.metadata("author") }
+    private var version: String { script.metadata("version") }
+    private var scriptDescription: String { script.metadata("description") }
+    private var homepage: String { script.metadata("homepage") }
+
+    private var homepageURL: URL? {
+        guard let url = URL(string: homepage),
+              let scheme = url.scheme?.lowercased(),
+              ["http", "https"].contains(scheme) else { return nil }
+        return url
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("基本信息") {
+                    LabeledContent("名称", value: script.name)
+                    if !author.isEmpty {
+                        LabeledContent("作者", value: author)
+                    }
+                    if !version.isEmpty {
+                        LabeledContent("版本", value: version)
+                    }
+                    if !scriptDescription.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("描述")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(scriptDescription)
+                                .font(.subheadline)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    if !homepage.isEmpty {
+                        if let url = homepageURL {
+                            Link(destination: url) {
+                                LabeledContent("主页", value: homepage)
+                            }
+                        } else {
+                            LabeledContent("主页", value: homepage)
+                        }
+                    }
+                }
+
+                Section {
+                    ScrollView([.horizontal, .vertical]) {
+                        Text(script.text)
+                            .font(.system(.caption2, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(minHeight: 180, maxHeight: 340)
+                } header: {
+                    HStack {
+                        Text("原始脚本（JS）")
+                        Spacer()
+                        Button(copied ? "已复制" : "复制") {
+                            UIPasteboard.general.string = script.text
+                            copied = true
+                        }
+                        .font(.caption)
+                        .textCase(nil)
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("音源详情")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
     }
 }

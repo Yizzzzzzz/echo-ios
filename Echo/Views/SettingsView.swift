@@ -202,6 +202,9 @@ private struct GeneralSettingsView: View {
                 NavigationLink("置顶快捷入口") {
                     PinnedShortcutsSettingsView()
                 }
+                NavigationLink("分类标签顺序") {
+                    MineCategoryOrderSettingsView()
+                }
             }
             Section {
                 Toggle("开发与诊断模式", isOn: $developerMode)
@@ -223,6 +226,7 @@ private struct GeneralSettingsView: View {
 @MainActor
 private struct HomeAndStartupSettingsView: View {
     @AppStorage(EchoStartTab.storageKey) private var startTabRaw = EchoStartTab.discover.rawValue
+    @AppStorage(EchoAppStorageKeys.hideHomeTab) private var hideHomeTab = false
     @State private var showOnboarding = false
 
     var body: some View {
@@ -233,10 +237,11 @@ private struct HomeAndStartupSettingsView: View {
                         Text(tab.displayName).tag(tab.rawValue)
                     }
                 }
+                Toggle("隐藏首页标签", isOn: $hideHomeTab)
             } header: {
                 Text("启动")
             } footer: {
-                Text("选择「上次离开页」时，每次切换底部标签都会自动记忆。")
+                Text("选择「上次离开页」时，每次切换底部标签都会自动记忆。开启「隐藏首页标签」后，底部导航仅显示「搜索」与「我的」。")
             }
 
             Section("首页内容") {
@@ -310,6 +315,46 @@ private struct HomeSectionsSettingsView: View {
 
     private func persist() {
         sectionsJSON = HomeSectionConfig.encode(sections)
+    }
+}
+
+@MainActor
+private struct MineCategoryOrderSettingsView: View {
+    @AppStorage(EchoAppStorageKeys.mineCategoryOrder) private var orderRaw = ""
+    @State private var items: [String] = []
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(items, id: \.self) { item in
+                    Text(item)
+                }
+                .onMove { offsets, destination in
+                    items.move(fromOffsets: offsets, toOffset: destination)
+                    orderRaw = MineCategoryOrder.encode(items)
+                }
+            } header: {
+                Text("拖动调整顺序")
+            } footer: {
+                Text("点击右上角「编辑」可拖动调整「我的」页面分类标签顺序。")
+            }
+
+            Section {
+                Button("恢复默认顺序") {
+                    items = MineCategoryOrder.defaultOrder
+                    orderRaw = MineCategoryOrder.encode(items)
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("分类标签顺序")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            EditButton()
+        }
+        .onAppear {
+            items = MineCategoryOrder.decode(from: orderRaw)
+        }
     }
 }
 

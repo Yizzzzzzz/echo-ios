@@ -165,3 +165,81 @@ struct CloudSyncService: Sendable {
         }
     }
 }
+
+/// 145 启动与回到前台时按已有配置自动同步（未配置时不执行）
+@MainActor
+final class CloudSyncAutoSync {
+    static let shared = CloudSyncAutoSync()
+    static let autoSyncKey = "echo.sync.autoOnLaunch"
+
+    private var isSyncing = false
+    private var lastSyncAt: Date?
+    private let minInterval: TimeInterval = 60
+
+    static var isAutoSyncEnabled: Bool {
+        if UserDefaults.standard.object(forKey: autoSyncKey) == nil { return true }
+        return UserDefaults.standard.bool(forKey: autoSyncKey)
+    }
+
+    static func currentGitHubConfig() -> GitHubSyncConfig {
+        let defaults = UserDefaults.standard
+        return GitHubSyncConfig(
+            owner: defaults.string(forKey: "echo.sync.gh.owner") ?? "",
+            repo: defaults.string(forKey: "echo.sync.gh.repo") ?? "",
+            path: defaults.string(forKey: "echo.sync.gh.path") ?? "echo-library.json",
+            token: KeychainStore.load(account: "github.pat")
+        )
+    }
+
+    static func currentWebDAVConfig() -> WebDAVSyncConfig {
+        let defaults = UserDefaults.standard
+        return WebDAVSyncConfig(
+            urlString: defaults.string(forKey: "echo.sync.dav.url") ?? "",
+            username: defaults.string(forKey: "echo.sync.dav.user") ?? "",
+            password: KeychainStore.load(account: "webdav.password")
+        )
+    }
+
+    func syncIfConfigured(library: LibraryStore) {
+        guard Self.isAutoSyncEnabled, !isSyncing else { return }
+        if let last = lastSyncAt, Date().timeIntervalSince(last) < minInterval { return }
+
+        let gh = Self.currentGitHubConfig()
+        let dav = Self.currentWebDAVConfig()
+        guard gh.isValid || dav.isValid else { return }
+
+        isSyncing = true
+        lastSyncAt = Date()
+        let service = CloudSyncService()
+
+        Task { @MainActor in
+            defer { self.isSyncing = false }
+            if gh.isValid {
+                do {
+                    let remote = try await service.pullGitHub(gh)
+                    if let remoteData = remote.data {
+                        _ = try library.importData(remoteData)
+                    }
+                    let mergedData = try library.exportData()
+                    try await service.pushGitHub(gh, data: mergedData, sha: remote.sha)
+                    LogStore.shared.log("自动同步 GitHub 完成", level: .info, category: "CloudSync")
+                } catch {
+                    LogStore.shared.log("自动同步 GitHub 失败：\(error.localizedDescription)", level: .warning, category: "CloudSync")
+                }
+            }
+            if dav.isValid {
+                do {
+                    let remoteData = try await service.pullWebDAV(dav)
+                    if let remoteData {
+                        _ = try library.importData(remoteData)
+                    }
+                    let mergedData = try library.exportData()
+                    try await service.pushWebDAV(dav, data: mergedData)
+                    LogStore.shared.log("自动同步 WebDAV 完成", level: .info, category: "CloudSync")
+                } catch {
+                    LogStore.shared.log("自动同步 WebDAV 失败：\(error.localizedDescription)", level: .warning, category: "CloudSync")
+                }
+            }
+        }
+    }
+}

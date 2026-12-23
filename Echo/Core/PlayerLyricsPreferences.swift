@@ -24,6 +24,12 @@ enum EchoPlayerStorageKeys {
 
     // 079
     static let lyricDisplayMode = "echo.lyrics.displayMode"
+    // 078
+    static let filterLyricCredits = "echo.lyrics.filterCredits"
+
+    static var isFilterLyricCreditsEnabled: Bool {
+        UserDefaults.standard.bool(forKey: filterLyricCredits)
+    }
 
     // 084
     static let coverLyricFontSize = "echo.lyrics.coverFontSize"

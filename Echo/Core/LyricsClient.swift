@@ -105,6 +105,19 @@ struct LyricsClient: Sendable {
         }
     }
 
+    /// 078 判断是否为作词/作曲/编曲/制作人等制作人员信息行
+    static func isCreditLine(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let pattern = #"^(作词|作曲|编曲|制作人|词|曲|混音|母带|录音|监制|出品|和声|统筹|配唱|企划|人声编辑|OP|SP|Lyricist|Composer|Arranger|Producer)\s*[:：]"#
+        return trimmed.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    static func filterCreditLines(_ lines: [LyricLine], enabled: Bool = EchoPlayerStorageKeys.isFilterLyricCreditsEnabled) -> [LyricLine] {
+        guard enabled else { return lines }
+        return lines.filter { !isCreditLine($0.text) }
+    }
+
     /// Parses LRC text where lines sharing the same timestamp (within 0.1s) are treated as
     /// original + translation (+ optional romanization).
     static func parseDualLRC(_ text: String) -> [LyricLine] {

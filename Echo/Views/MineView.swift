@@ -30,6 +30,7 @@ struct MineView: View {
     @AppStorage(EchoAppStorageKeys.profilePlatform) private var profilePlatform = "自动"
     @AppStorage(BiliProfileStorage.nicknameKey) private var biliNickname = ""
     @AppStorage(BiliProfileStorage.avatarKey) private var biliAvatar = ""
+    @AppStorage(EchoAppStorageKeys.mineCategoryOrder) private var categoryOrderRaw = ""
 
     @State private var route: MineRoute?
     @State private var category = "本地"
@@ -46,7 +47,7 @@ struct MineView: View {
     @State private var biliLoadedOnce = false
     @State private var biliLoadGeneration = 0
 
-    private let categories = ["本地", "收藏", "QQ音乐", "网易云", "哔哩哔哩", "酷狗"]
+    private var categories: [String] { MineCategoryOrder.decode(from: categoryOrderRaw) }
     private let autoPlatformOrder: [CredentialPlatform] = [.qq, .netease, .bilibili, .kugou]
 
     private struct ResolvedProfile {
