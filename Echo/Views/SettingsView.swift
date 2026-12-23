@@ -46,33 +46,28 @@ struct SettingsView: View {
         var list: [[SettingsEntrySpec]] = [
             [
                 SettingsEntrySpec("第三方平台登录", icon: "person.crop.circle", keywords: ["账号", "网易云", "QQ", "酷狗", "B站", "登录", "Cookie"]),
-                SettingsEntrySpec("自定义音源", icon: "waveform", keywords: ["脚本", "LX", "音源", "探活", "GD"])
+                SettingsEntrySpec("自定义音源", icon: "waveform", keywords: ["脚本", "LX", "音源", "GD"])
             ],
             [
                 SettingsEntrySpec("通用", icon: "gearshape", keywords: ["搜索历史", "快捷入口", "开发模式", "安全模式"]),
                 SettingsEntrySpec("语言与内容", icon: "globe", keywords: ["语言", "简体中文", "跟随系统", "Locale"])
             ],
             [
-                SettingsEntrySpec("播放设置", icon: "play.circle", keywords: ["播放"]),
                 SettingsEntrySpec("音质设置", icon: "hifispeaker", keywords: ["无损", "FLAC", "320k", "128k", "试听", "下载音质"]),
-                SettingsEntrySpec("音效与倍速", icon: "slider.horizontal.3", keywords: ["倍速", "均衡器"])
+                SettingsEntrySpec("倍速设置", icon: "gauge.with.dots.needle.67percent", keywords: ["倍速", "播放速度"])
             ],
             [
-                SettingsEntrySpec("主题设置", icon: "paintpalette", keywords: ["外观", "深色", "浅色", "种子色", "颜色", "液态玻璃", "配色"]),
+                SettingsEntrySpec("主题设置", icon: "paintpalette", keywords: ["外观", "深色", "浅色", "种子色", "颜色", "封面取色", "配色"]),
                 SettingsEntrySpec("播放页", icon: "play.square", keywords: ["常亮", "工具栏", "按钮大小"]),
                 SettingsEntrySpec("背景", icon: "photo", keywords: ["壁纸", "背景图", "模糊", "封面背景", "动态背景"]),
-                SettingsEntrySpec("首页与启动", icon: "house", keywords: ["启动页", "首页分组", "引导"]),
-                SettingsEntrySpec("动效设置", icon: "sparkles", keywords: ["动画", "减弱动态效果"])
+                SettingsEntrySpec("首页与启动", icon: "house", keywords: ["启动页", "首页分组", "引导"])
             ],
             [
-                SettingsEntrySpec("歌词", icon: "text.quote", keywords: ["逐字", "翻译", "字号", "歌词"]),
-                SettingsEntrySpec("悬浮与外部歌词", icon: "rectangle.on.rectangle", keywords: ["悬浮歌词", "桌面歌词"])
+                SettingsEntrySpec("歌词", icon: "text.quote", keywords: ["逐字", "翻译", "字号", "歌词"])
             ],
             [
                 SettingsEntrySpec("下载管理", icon: "arrow.down.to.line", keywords: ["下载", "队列", "命名模板"]),
-                SettingsEntrySpec("存储与缓存", icon: "internaldrive", keywords: ["缓存", "清理", "LRU", "空间"]),
-                SettingsEntrySpec("网络设置", icon: "network", keywords: ["网络"]),
-                SettingsEntrySpec("流量管理", icon: "chart.bar", keywords: ["流量"])
+                SettingsEntrySpec("存储与缓存", icon: "internaldrive", keywords: ["缓存", "清理", "LRU", "空间"])
             ],
             [
                 SettingsEntrySpec("备份与恢复", icon: "arrow.triangle.2.circlepath", keywords: ["同步", "GitHub", "WebDAV", "加密", "密码", "echo-config", "封面映射"]),
@@ -124,6 +119,8 @@ struct SettingsView: View {
             NavigationLink { LanguageAndContentSettingsView() } label: { label }
         case "音质设置":
             NavigationLink { QualitySettingsView() } label: { label }
+        case "倍速设置":
+            NavigationLink { PlaybackRateSettingsView() } label: { label }
         case "主题设置":
             NavigationLink { ThemeSettings() } label: { label }
         case "播放页":
@@ -134,8 +131,6 @@ struct SettingsView: View {
             NavigationLink { HomeAndStartupSettingsView() } label: { label }
         case "歌词":
             NavigationLink { LyricsSettingsView() } label: { label }
-        case "悬浮与外部歌词":
-            NavigationLink { FloatingLyricsSettingsView() } label: { label }
         case "下载管理":
             NavigationLink { DownloadsView() } label: { label }
         case "存储与缓存":
@@ -155,13 +150,41 @@ struct SettingsView: View {
         case "安全模式":
             NavigationLink { SafeModeView() } label: { label }
         default:
-            HStack {
-                label
-                Spacer()
-                Text("敬请期待").font(.caption)
-            }
-            .foregroundStyle(.secondary)
+            EmptyView()
         }
+    }
+}
+
+@MainActor
+private struct PlaybackRateSettingsView: View {
+    @EnvironmentObject private var player: AudioPlayerManager
+
+    var body: some View {
+        List {
+            Section {
+                Picker("播放倍速", selection: $player.playbackRate) {
+                    ForEach(AudioPlayerManager.supportedPlaybackRates, id: \.self) { rate in
+                        Text(Self.formatRate(rate)).tag(rate)
+                    }
+                }
+                .pickerStyle(.inline)
+            } header: {
+                Text("原生倍速")
+            } footer: {
+                Text("使用系统原生播放器调节播放速度，切换歌曲或重新播放后保持当前倍速。")
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("倍速设置")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private static func formatRate(_ rate: Float) -> String {
+        if rate == 1.0 { return "1.0x（正常）" }
+        if rate == 0.5 || rate == 1.5 || rate == 2.0 {
+            return String(format: "%.1fx", rate)
+        }
+        return String(format: "%.2fx", rate)
     }
 }
 
@@ -319,7 +342,7 @@ private struct HomeSectionsSettingsView: View {
 @MainActor
 private struct ThemeSettings: View {
     @EnvironmentObject private var theme: ThemeManager
-    @AppStorage(EchoGlassSettings.storageKey) private var glass = EchoGlassSettings.deviceSupportsGlass
+    @ObservedObject private var coverColor = CoverColorStore.shared
 
     private var customColorBinding: Binding<Color> {
         Binding(
@@ -400,8 +423,29 @@ private struct ThemeSettings: View {
                 }
             }
 
-            Section("高级模糊效果") {
-                Toggle("液态玻璃", isOn: $glass)
+            Section {
+                Toggle("跟随歌曲封面颜色", isOn: $coverColor.isEnabled)
+                if coverColor.isEnabled, let palette = coverColor.palette {
+                    HStack(spacing: 12) {
+                        Text("当前封面取色")
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        HStack(spacing: 8) {
+                            Circle()
+                                .fill(palette.primary)
+                                .frame(width: 20, height: 20)
+                                .overlay(Circle().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
+                            Circle()
+                                .fill(palette.secondary)
+                                .frame(width: 20, height: 20)
+                                .overlay(Circle().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
+                        }
+                    }
+                }
+            } header: {
+                Text("封面取色")
+            } footer: {
+                Text("开启后，播放页背景渐变与强调色将自动跟随当前歌曲封面主色；关闭或无封面时回退至平台主题配色。")
             }
         }
         .listStyle(.insetGrouped)

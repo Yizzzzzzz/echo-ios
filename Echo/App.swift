@@ -32,7 +32,6 @@ struct EchoApp: App {
                 playerManager.attachLibraryStore(libraryStore)
                 playerManager.attachDownloadStore(downloadStore)
                 playerManager.attachLocalMusicStore(localMusicStore)
-                ListenTogetherManager.shared.attachPlayer(playerManager)
                 if !safeModeManager.shouldEnterSafeMode {
                     safeModeManager.markLaunchHealthy()
                     LogStore.shared.log("Echo 启动完成", level: .info, category: "App")
@@ -101,30 +100,18 @@ private struct MainTabView: View {
             consumePendingShortcut()
         }
         .alert(
-            "加入一起听房间？",
+            "一起听",
             isPresented: Binding(
                 get: { router.pendingInvite != nil },
                 set: { if !$0 { router.pendingInvite = nil } }
             ),
             presenting: router.pendingInvite
-        ) { invite in
-            Button("取消", role: .cancel) {
+        ) { _ in
+            Button("知道了", role: .cancel) {
                 router.pendingInvite = nil
             }
-            Button("加入房间") {
-                router.pendingInvite = nil
-                Task {
-                    await ListenTogetherManager.shared.joinRoom(
-                        roomId: invite.roomId,
-                        joinSecret: invite.joinSecret,
-                        overrideBaseUrl: invite.baseUrl
-                    )
-                }
-            }
-        } message: { invite in
-            let inviterText = invite.inviterNickname.map { "邀请人：\($0)\n" } ?? ""
-            let serverText = invite.baseUrl.map { "服务器：\($0)" } ?? "服务器：使用当前默认配置"
-            Text("\(inviterText)房间号：\(invite.roomId)\n\(serverText)")
+        } message: { _ in
+            Text("一起听功能以后再做，当前版本先保留入口。安卓端可正常使用一起听，iOS 端实现后将支持加入房间。")
         }
     }
 
@@ -192,7 +179,6 @@ private struct MainTabView: View {
             DiscoverView().tabVisibility(selectedTab == 0)
             SearchView(isActive: selectedTab == 1).tabVisibility(selectedTab == 1)
             MineView().tabVisibility(selectedTab == 2)
-            FloatingLyricsOverlay()
         }
     }
 

@@ -17,7 +17,6 @@ struct AudioSourcesView: View {
                     Button("粘贴脚本") { mode = .paste }
                     Button("链接导入") { mode = .url }
                     Button("批量导入链接") { mode = .batch }
-                    Button("一键探活") {}.disabled(true)
                 }.buttonStyle(.bordered)
             }
             Section {

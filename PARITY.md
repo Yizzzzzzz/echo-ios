@@ -21,7 +21,7 @@
 
 ## 玻璃效果
 - **Default ON** when the device supports it (`iOS 26+` uses native `GlassEffectContainer` / `.glassEffect`; `iOS 17–25` uses `.ultraThinMaterial` blur fallback).
-- **User control**: Settings toggle (`设置 → 主题设置 → 高级模糊效果 → 液态玻璃`, persisted via `echo.liquidGlass.enabled`) can turn it OFF (falling back to solid `secondarySystemBackground`), and system Reduce Transparency is respected.
+- **No manual toggle (151 excluded)**: 设置页不提供「液态玻璃」手动开关，`LiquidGlass.swift` 不再读取 `echo.liquidGlass.enabled` 存储值，支持时默认开启，仅尊重系统「降低透明度」（Reduce Transparency，开启时回退 `secondarySystemBackground`）。
 
 ## Core Audio Resolution & Engine Parity
 - **Race rules (`Resolver.swift`)**:
@@ -46,8 +46,8 @@
 
 ### 块 1-3 已落地模块（汇总）
 - **导航与首页/我的**：启动默认页（含上次离开页）、首页分组显隐与排序、启动引导、我的页昵称与置顶快捷入口、App Shortcuts / Deep Link 路由。
-- **播放与歌词**：完整播放页（横屏双栏、工具栏位置、控制大小、屏幕常亮）、歌词页、歌词编辑与分享卡片、悬浮歌词覆盖层、睡眠定时、音质策略与播放缓存（LRU + 孤儿文件清理）。
-- **下载、本地与同步**：下载队列与命名模板、本地音乐导入、第三方平台账号与音乐服务器（Subsonic）、远端歌单镜像、GitHub / WebDAV 云同步、一起听房间客户端。
+- **播放与歌词**：完整播放页（横屏双栏、工具栏位置、控制大小、屏幕常亮）、歌词页、歌词编辑与分享卡片、睡眠定时、音质策略、原生倍速（061）与播放缓存（LRU + 孤儿文件清理）。
+- **下载、本地与同步**：下载队列与命名模板、本地音乐导入、第三方平台账号凭据管理、远端歌单镜像、GitHub / WebDAV 云同步、一起听入口页（功能待后续实现）。
 
 ### 块 4 已落地模块
 - **133 统计看板 / 排行 / 日历热力**：新增 `PlayEventStore`（落盘 `play_events.json`，上限 5000 条）与 `PlayStatsAggregator`，`PlayStatsView` 接入我的页右上柱状图入口，提供总览、听歌洞察、Swift Charts 24h 节律、近 12 周日历热力与歌曲/歌手 Top 排行（注明详细统计起始日期并兼容合并历史 `playCounts`）。
@@ -56,14 +56,36 @@
 - **146 设置分组搜索与语言项**：`SettingsView` 支持标题 + 别名关键词搜索，补齐块 1-4 新页入口；新增「语言与内容」选项存储（跟随系统 / 简体中文），如实注明当前仅完成简体中文文案。
 - **147 主题种子色**：`ThemeManager` 扩展外观模式（跟随系统/浅色/深色 `preferredColorScheme`）与自定义种子色（预设色板 + `ColorPicker`），保留全部平台主题。
 - **149 背景图模糊**：`BackgroundSettingsStore` + `BackgroundSettingsView` 支持 `PhotosPicker` 选图降采样存 Documents、透明度/模糊半径/明暗滑杆、播放页封面模糊背景开关、动态缩放背景（尊重系统「减弱动态效果」）、恢复默认。
-- **155 日志与崩溃列表**：`LogStore`（环形缓冲 1000 条落盘 + `LogSanitizer` 脱敏）、`CrashAndSafeModeManager`（`NSSetUncaughtExceptionHandler` + POSIX 信号保守标记文件），开发模式开关开启后显示诊断入口。
+- **155 日志与崩溃列表**：`LogStore`（环形缓冲 1000 条落盘 + `LogSanitizer` 脱敏）、`CrashAndSafeModeManager`（仅保留 `NSSetUncaughtExceptionHandler` 与连续启动失败安全模式，164 原生信号崩溃捕获不做，由系统 `.ips` 负责），开发模式开关开启后显示诊断入口。
 - **157 安全模式与故障导出重置**：连续启动失败（>= 3 次）自动进入 `SafeModeView`，支持导出脱敏诊断包、分项重置（通用设置/音频缓存/歌词覆盖/默认主题背景）与正常启动，设置中提供手动入口。
 - **158 更新检查与 Markdown 日志**：`SemanticVersion` 纯函数版本比较、`UpdateCheckService`（默认留空不发起请求，用户配置 JSON 源后请求 `{version, notes, url}`）与 `AttributedString(markdown:)` 渲染（失败降级纯文本）。
 - **163 同步封面 URL 映射**：`CoverUrlMappingStore` 持久化 `songId -> coverURL`，随 `LibraryArchive` 备份与 `CloudSyncService` 同步包一起导出/合并，同步后优先使用映射封面，备份页可查看数量与清空。
 
 ### 未联调 / 降级说明（诚实记录）
 1. **无 macOS / Xcode 编译器环境**：所有 Swift / SwiftUI / Charts / CryptoKit / PhotosUI 代码均未在 Xcode 中实际编译运行，也未执行 `xcodebuild test`。
-2. **原生崩溃详情受 iOS 限制**：`CrashAndSafeModeManager` 仅保守记录未捕获 `NSException` 与常见 POSIX 信号标记，无法替代系统级 Mach/PLCrashReporter 完整符号化堆栈。
+2. **原生崩溃详情受 iOS 限制**：`CrashAndSafeModeManager` 仅保守记录未捕获 `NSException`（164 信号捕获不做），无法替代系统级 Mach/PLCrashReporter 完整符号化堆栈。
 3. **更新源未定**：iOS 独立版本发布源尚未确定，默认留空不编造地址，需配置自建 JSON 源后联调。
 4. **多语言未完成**：设置中的语言项仅持久化偏好，尚未提供英文或其他语言的 `.strings` / `.xcstrings` 资源。
-5. **设置中部分占位项**：播放设置、音效与倍速、动效设置、网络设置、流量管理仍保留「敬请期待」占位。
+5. **未真机验证**：所有范围调整、倍速控制与 148 封面取色均未在 macOS / Xcode 编译或真机运行，视觉观感与系统交互效果待真机实测确认。
+
+## 最终范围（2026-12-23 拍板）
+
+按 Antigravity 审核清单执行（59 项不做），并落实两项例外：
+- **一起听（107 / 111–118）**：仅保留入口，功能以后实现。`ListenTogetherView` 改为纯说明入口页（不调用 `ListenTogetherManager`）；`App.swift` 不再 `attachPlayer`，107 深度链接唤起仅弹窗提示「一起听功能以后再做」，不触发 `joinRoom`。
+- **148 封面取色（已实现）**：新增 `Echo/Core/CoverColorExtractor.swift`（RGBA 量化分桶 + HSB 钳制纯函数提取、`CoverColorStore` 异步下载/32×32 降采样/内存缓存/竞态保护，`echo.coverColor.enabled` 默认开启）；接入 `FullPlayerView`（背景渐变与 `playerAccent` 强调色，关闭或无封面时完全回退平台主题）及 `SettingsView` 主题设置开关与主/次色预览；新增 `Tests/CoverColorTests.swift` 纯函数单测。
+
+### 本次实际移除/调整入口（按编号）
+- **031 / 032 Subsonic**：移除 `MineView` 分类「音乐服务器」及对应 Section、移除 `PlatformAccountsView`「音乐服务器」Section。
+- **055 一键探活**：移除 `AudioSourcesView` 禁用的「一键探活」按钮及 `SettingsView` 自定义音源搜索关键词「探活」。
+- **060–067 音效 PCM 不做 / 061 保留原生倍速**：`SettingsView`「音效与倍速」改为「倍速设置」（0.5x–2.0x 原生倍速 Picker），`AudioPlayerManager` 新增持久化 `playbackRate` 并在播放/恢复/锁屏 Now Playing 同步真实倍速。
+- **070 音量滑杆**：移除 `FullPlayerView` 音量按钮、volume sheet、`SystemVolume(MPVolumeView)` 及无用 `import MediaPlayer`。
+- **088 / 089 悬浮歌词**：移除 `SettingsView`「悬浮与外部歌词」条目与路由，移除 `App.swift` 的 `FloatingLyricsOverlay()` 挂载。
+- **151 液态玻璃开关**：移除 `SettingsView`「高级模糊效果 / 液态玻璃」开关与关键词，`LiquidGlass.swift` 不再读取 `echo.liquidGlass.enabled`，支持时默认开启并仅尊重系统「降低透明度」。
+- **153 / 154 + 占位**：移除 `SettingsView`「网络设置」「流量管理」「播放设置」「动效设置」条目及 `default` 的「敬请期待」占位行，全仓 UI 不再出现「敬请期待」。
+- **164 原生信号崩溃捕获**：`DiagnosticsStore.swift` 移除 POSIX `signal` handler 注册与 `echoWriteSignalMarker`，保留 `NSSetUncaughtExceptionHandler` 与 155/157 安全模式。
+- **其余不做项**：经全仓排查（018 评论、020 备用登录、038/039、046 心动、048、076、086/087、090–095、099–105、109 剪贴板自动读、124 HLS、126 自选下载目录、127、136/138、141、150 音频响应、156 探针、159/160），代码中本无 UI 入口（仅保留手动复制按钮与保留项 149/152/155/157/158）。
+
+### Dormant 代码清单（无 UI 入口、未挂载）
+- 悬浮歌词：`Echo/Views/PlayerLyricsSettingsViews.swift`（`FloatingLyricsSettingsView`）、`Echo/Views/Components/PlayerWidgets.swift`（`FloatingLyricsOverlay`）
+- Subsonic：`Echo/Views/MusicServerView.swift`、`Echo/Core/SubsonicClient.swift`
+- 一起听底层：`Echo/Core/ListenTogetherClient.swift`、`Echo/Core/ListenTogetherModels.swift`、`Echo/Player/ListenTogetherManager.swift`

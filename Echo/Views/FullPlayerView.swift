@@ -1,5 +1,4 @@
 import SwiftUI
-import MediaPlayer
 import UIKit
 
 @MainActor
@@ -8,6 +7,7 @@ struct FullPlayerView: View {
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var theme: ThemeManager
+    @ObservedObject private var coverColor = CoverColorStore.shared
 
     @AppStorage(EchoPlayerStorageKeys.controlSize) private var controlSizeRaw = PlayerControlSize.medium.rawValue
     @AppStorage(EchoPlayerStorageKeys.toolbarPosition) private var toolbarPositionRaw = PlayerToolbarPosition.bottom.rawValue
@@ -23,10 +23,24 @@ struct FullPlayerView: View {
     @State private var showArtworkPreview = false
     @State private var editing: Song?
     @State private var together = false
-    @State private var volume = false
     @State private var showTimer = false
 
     private var colors: PlatformPalette { theme.activePalette }
+    private var playerAccent: Color {
+        if coverColor.isEnabled, let palette = coverColor.palette {
+            return palette.primary
+        }
+        return theme.current.accentColor
+    }
+    private var coverColorActive: Bool { coverColor.isEnabled && coverColor.palette != nil }
+    private var playerForeground: Color { coverColorActive ? .white : colors.onSurface }
+    private var playerSecondary: Color { coverColorActive ? Color.white.opacity(0.75) : colors.onSurfaceVariant }
+    private var playerBackgroundColors: [Color] {
+        if coverColor.isEnabled, let palette = coverColor.palette {
+            return palette.backgroundGradientColors
+        }
+        return [colors.container, colors.background]
+    }
     private var controlSize: PlayerControlSize { PlayerControlSize(rawValue: controlSizeRaw) ?? .medium }
     private var toolbarPosition: PlayerToolbarPosition { PlayerToolbarPosition(rawValue: toolbarPositionRaw) ?? .bottom }
 
@@ -36,7 +50,7 @@ struct FullPlayerView: View {
             ZStack {
                 PlayerCoverBackgroundLayer(
                     coverURL: player.currentSong?.coverURL,
-                    fallbackColors: [colors.container, colors.background]
+                    fallbackColors: playerBackgroundColors
                 )
 
                 if isImmersive {
@@ -47,7 +61,7 @@ struct FullPlayerView: View {
                     portraitLayout(size: geometry.size)
                 }
             }
-            .foregroundStyle(colors.onSurface)
+            .foregroundStyle(playerForeground)
             .gesture(
                 DragGesture(minimumDistance: 32).onEnded { gesture in
                     if gesture.translation.height > 90 && abs(gesture.translation.width) < 80 {
@@ -69,13 +83,14 @@ struct FullPlayerView: View {
         .sheet(isPresented: $showQualitySheet) { QualityQuickSheet() }
         .sheet(isPresented: $showLyricsEditor) { LyricsEditorSheet() }
         .sheet(isPresented: $together) { NavigationStack { ListenTogetherView(fromPlayer: true) } }
-        .sheet(isPresented: $volume) {
-            SystemVolume().frame(height: 44).padding().presentationDetents([.height(100)])
-        }
         .onAppear {
             if keepScreenOn {
                 UIApplication.shared.isIdleTimerDisabled = true
             }
+            coverColor.update(coverURL: player.currentSong?.coverURL)
+        }
+        .onChange(of: player.currentSong?.coverURL) { _, newURL in
+            coverColor.update(coverURL: newURL)
         }
         .onChange(of: keepScreenOn) { _, newValue in
             UIApplication.shared.isIdleTimerDisabled = newValue
@@ -148,7 +163,7 @@ struct FullPlayerView: View {
                 .padding(.horizontal, 28)
             Text("轻点任意处退出沉浸")
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(playerSecondary)
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -177,7 +192,7 @@ struct FullPlayerView: View {
             if let source = player.resolvedSourceName, !source.isEmpty {
                 Text(source)
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(colors.onSurfaceVariant)
+                    .foregroundStyle(playerSecondary)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
                     .echoGlassCapsule()
@@ -255,15 +270,15 @@ struct FullPlayerView: View {
                 HStack(spacing: 8) {
                     Text(player.currentSong.map { library.displaySong($0).artist } ?? "")
                         .font(.subheadline)
-                        .foregroundStyle(colors.onSurfaceVariant)
+                        .foregroundStyle(playerSecondary)
                         .lineLimit(1)
                     Button { showQualitySheet = true } label: {
                         Text(AudioQuality.from(raw: playQualityRaw).rawValue.uppercased())
                             .font(.caption2.weight(.bold))
-                            .foregroundStyle(theme.current.accentColor)
+                            .foregroundStyle(playerAccent)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(theme.current.accentColor.opacity(0.14), in: Capsule())
+                            .background(playerAccent.opacity(0.14), in: Capsule())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("切换音质")
@@ -290,7 +305,7 @@ struct FullPlayerView: View {
         Button { showLyricsOnly = true } label: {
             Text(currentLine)
                 .font(.system(size: coverLyricFontSize, weight: .medium))
-                .foregroundStyle(colors.onSurface.opacity(0.86))
+                .foregroundStyle(playerForeground.opacity(0.9))
                 .lineLimit(2)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: .infinity, minHeight: 38)
@@ -308,7 +323,7 @@ struct FullPlayerView: View {
                 currentTime: player.currentTime,
                 duration: player.duration,
                 canSeek: player.canSeek,
-                accentColor: theme.current.accentColor,
+                accentColor: playerAccent,
                 songId: player.currentSong?.id,
                 lyrics: player.lyrics,
                 lyricOffset: player.lyricOffset,
@@ -325,7 +340,7 @@ struct FullPlayerView: View {
             Button { player.playMode.cycle() } label: {
                 Image(systemName: player.playMode.iconName)
                     .font(.title3)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(playerSecondary)
                     .frame(width: 44, height: 44)
             }
             .buttonStyle(.plain)
@@ -346,9 +361,9 @@ struct FullPlayerView: View {
             Button { player.togglePlayPause() } label: {
                 ZStack {
                     Circle()
-                        .fill(theme.current.accentColor)
+                        .fill(playerAccent)
                         .frame(width: playSize, height: playSize)
-                        .shadow(color: theme.current.accentColor.opacity(0.32), radius: 10, y: 4)
+                        .shadow(color: playerAccent.opacity(0.32), radius: 10, y: 4)
                     if player.isLoading {
                         ProgressView().tint(colors.onPrimary)
                     } else {
@@ -376,7 +391,7 @@ struct FullPlayerView: View {
             Button { showQueueSheet = true } label: {
                 Image(systemName: "music.note.list")
                     .font(.title3)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(playerSecondary)
                     .frame(width: 44, height: 44)
             }
             .buttonStyle(.plain)
@@ -384,7 +399,7 @@ struct FullPlayerView: View {
         }
     }
 
-    /// 042 播放页玻璃圆按钮工具栏（保留定时/音量/添加到歌单/歌词/音质/编辑等入口）
+    /// 042 播放页玻璃圆按钮工具栏（保留定时/音质/歌词/编辑/添加到歌单入口）
     private var actionToolbar: some View {
         let btnSize = controlSize.toolbarButtonSize
         return EchoGlassContainer(spacing: 10) {
@@ -396,13 +411,6 @@ struct FullPlayerView: View {
                         .echoGlassCapsule()
                 }
                 .accessibilityLabel("定时关闭")
-
-                Button { volume = true } label: {
-                    Image(systemName: "speaker.wave.2")
-                        .frame(width: btnSize, height: btnSize)
-                        .echoGlassCapsule()
-                }
-                .accessibilityLabel("音量")
 
                 Button { showQualitySheet = true } label: {
                     Image(systemName: "hifispeaker")
@@ -509,9 +517,4 @@ struct PlayQueueSheet: View {
         }
         .presentationDetents([.medium, .large])
     }
-}
-
-private struct SystemVolume: UIViewRepresentable {
-    func makeUIView(context: Context) -> MPVolumeView { MPVolumeView(frame: .zero) }
-    func updateUIView(_ uiView: MPVolumeView, context: Context) {}
 }

@@ -64,14 +64,6 @@ struct PlatformAccountsView: View {
                     }
                 }
             }
-
-            Section("音乐服务器") {
-                NavigationLink {
-                    MusicServerView()
-                } label: {
-                    Label("管理 Navidrome / Subsonic 服务器", systemImage: "server.rack")
-                }
-            }
         }
         .listStyle(.insetGrouped)
         .navigationTitle("第三方平台登录")

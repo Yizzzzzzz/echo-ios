@@ -49,6 +49,27 @@ final class AudioPlayerManager: ObservableObject {
     @Published private(set) var duration: TimeInterval = 0
     @Published private(set) var resolvedSourceName: String?
     @Published private(set) var errorMessage: String?
+    static let playbackRateKey = "playback.rate"
+    static let supportedPlaybackRates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+
+    @Published var playbackRate: Float = {
+        let stored = UserDefaults.standard.float(forKey: "playback.rate")
+        return stored > 0 && stored.isFinite ? stored : 1.0
+    }() {
+        didSet {
+            let valid = playbackRate > 0 && playbackRate.isFinite ? playbackRate : 1.0
+            if valid != playbackRate {
+                playbackRate = valid
+                return
+            }
+            UserDefaults.standard.set(valid, forKey: Self.playbackRateKey)
+            if wantsPlayback && !interrupted && player.currentItem != nil && player.timeControlStatus == .playing {
+                player.rate = valid
+            }
+            updateNowPlayingPlaybackState()
+        }
+    }
+
     @Published var playMode = PlayMode(rawValue: UserDefaults.standard.string(forKey: "playback.mode") ?? "") ?? .sequence {
         didSet {
             UserDefaults.standard.set(playMode.rawValue, forKey: "playback.mode")
@@ -278,6 +299,7 @@ final class AudioPlayerManager: ObservableObject {
             try session.setCategory(.playback, mode: .default)
             try session.setActive(true)
             player.play()
+            player.rate = playbackRate
             syncPlayback()
         } catch {
             fail(error)
@@ -590,6 +612,9 @@ final class AudioPlayerManager: ObservableObject {
         isPlaying = wantsPlayback && !interrupted && player.timeControlStatus == .playing
         isLoading = wantsPlayback && !interrupted && !isPlaying
         if isPlaying {
+            if abs(player.rate - playbackRate) > 0.01 {
+                player.rate = playbackRate
+            }
             endBackgroundTime()
             if !recorded, let song = currentSong {
                 recorded = true
@@ -735,7 +760,7 @@ final class AudioPlayerManager: ObservableObject {
         }
         info[MPMediaItemPropertyPlaybackDuration] = duration
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentTime
-        info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
+        info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? Double(playbackRate) : 0.0
         if let cachedArtwork {
             info[MPMediaItemPropertyArtwork] = cachedArtwork
         }

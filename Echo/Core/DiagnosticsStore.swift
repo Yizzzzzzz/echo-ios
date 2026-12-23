@@ -102,20 +102,6 @@ final class LogStore: ObservableObject {
 
 private var echoCrashMarkerPathCString: UnsafeMutablePointer<CChar>?
 
-private func echoWriteSignalMarker(_ sig: Int32) {
-    guard let path = echoCrashMarkerPathCString else { return }
-    let fd = creat(path, 0o644)
-    if fd >= 0 {
-        let msg = "SIGNAL:\(sig)\n"
-        msg.withCString { ptr in
-            _ = write(fd, ptr, strlen(ptr))
-        }
-        close(fd)
-    }
-    signal(sig, SIG_DFL)
-    raise(sig)
-}
-
 @MainActor
 final class CrashAndSafeModeManager: ObservableObject {
     static let shared = CrashAndSafeModeManager()
@@ -161,16 +147,13 @@ final class CrashAndSafeModeManager: ObservableObject {
             echoCrashMarkerPathCString = strdup(markerURL.path)
         }
 
+        // 164 原生信号崩溃捕获不做，原生崩溃日志由系统 .ips 负责；此处仅保留 NSException 捕获与连续启动失败安全模式（155/157）。
         NSSetUncaughtExceptionHandler { exception in
             guard let path = echoCrashMarkerPathCString else { return }
             let fileURL = URL(fileURLWithPath: String(cString: path))
             let stack = exception.callStackSymbols.prefix(12).joined(separator: "\n")
             let content = "EXCEPTION:\(exception.name.rawValue)\nREASON:\(exception.reason ?? "unknown")\n\(stack)"
             try? content.data(using: .utf8)?.write(to: fileURL, options: .atomic)
-        }
-
-        for sig in [SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGFPE] {
-            signal(sig, echoWriteSignalMarker)
         }
     }
 

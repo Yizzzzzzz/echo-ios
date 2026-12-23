@@ -9,26 +9,18 @@ enum EchoGlassSettings {
         !UIAccessibility.isReduceTransparencyEnabled
     }
 
+    /// 151 液态玻璃开关不做：不再读取用户存储值，支持时默认开启，仅尊重系统「降低透明度」。
     static var isEnabled: Bool {
-        get {
-            if UserDefaults.standard.object(forKey: storageKey) == nil {
-                return deviceSupportsGlass
-            }
-            return UserDefaults.standard.bool(forKey: storageKey)
-        }
-        set {
-            UserDefaults.standard.set(newValue, forKey: storageKey)
-        }
+        deviceSupportsGlass
     }
 }
 
 /// Wraps iOS 26 `GlassEffectContainer` with a transparent fallback for iOS 17–25,
-/// and disables glass/blur when turned off in Settings or when Reduce Transparency is active.
+/// and disables glass/blur when Reduce Transparency is active.
 struct EchoGlassContainer<Content: View>: View {
     let spacing: CGFloat
     @ViewBuilder let content: () -> Content
 
-    @AppStorage(EchoGlassSettings.storageKey) private var glassEnabled = EchoGlassSettings.deviceSupportsGlass
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     init(spacing: CGFloat = 12, @ViewBuilder content: @escaping () -> Content) {
@@ -37,7 +29,7 @@ struct EchoGlassContainer<Content: View>: View {
     }
 
     var body: some View {
-        if glassEnabled && !reduceTransparency {
+        if !reduceTransparency {
             #if compiler(>=6.2)
             if #available(iOS 26, *) {
                 GlassEffectContainer(spacing: spacing) {
@@ -59,11 +51,10 @@ struct EchoGlassModifier: ViewModifier {
     let cornerRadius: CGFloat
     let isCapsule: Bool
 
-    @AppStorage(EchoGlassSettings.storageKey) private var glassEnabled = EchoGlassSettings.deviceSupportsGlass
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func body(content: Content) -> some View {
-        if glassEnabled && !reduceTransparency {
+        if !reduceTransparency {
             #if compiler(>=6.2)
             if #available(iOS 26, *) {
                 if isCapsule {

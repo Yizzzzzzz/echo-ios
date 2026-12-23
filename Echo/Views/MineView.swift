@@ -17,7 +17,7 @@ struct MineView: View {
     @State private var editingShortcuts = false
     @State private var searchQuery = ""
 
-    private let categories = ["本地", "收藏", "QQ音乐", "网易云", "哔哩哔哩", "酷狗", "音乐服务器"]
+    private let categories = ["本地", "收藏", "QQ音乐", "网易云", "哔哩哔哩", "酷狗"]
 
     private var pinnedShortcuts: [MineShortcut] {
         MineShortcut.decode(from: pinnedRaw)
@@ -329,14 +329,6 @@ struct MineView: View {
                     ArtistListView(title: "收藏歌手", songs: library.favorites)
                 } label: {
                     Label("收藏歌手", systemImage: "music.mic")
-                }
-            }
-        } else if category == "音乐服务器" {
-            Section {
-                NavigationLink {
-                    MusicServerView()
-                } label: {
-                    Label("Navidrome / Subsonic 服务器", systemImage: "server.rack")
                 }
             }
         } else {
