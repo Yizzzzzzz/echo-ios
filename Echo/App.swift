@@ -58,6 +58,7 @@ private struct MainTabView: View {
     @EnvironmentObject private var theme: ThemeManager
     @ObservedObject private var router = AppDeepLinkRouter.shared
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.colorScheme) private var colorScheme
 
     @AppStorage(EchoAppStorageKeys.onboardingCompleted) private var onboardingCompleted = false
     @State private var selectedTab: Int = EchoStartTab.resolveInitialTab()
@@ -144,15 +145,13 @@ private struct MainTabView: View {
     private var compactLayout: some View {
         tabContent
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                EchoGlassContainer(spacing: 8) {
-                    VStack(spacing: 8) {
-                        if player.currentSong != nil {
-                            MiniPlayerBar { showFullPlayer = true }
-                        }
-                        floatingCapsuleBar
+                VStack(spacing: 8) {
+                    if player.currentSong != nil {
+                        MiniPlayerBar { showFullPlayer = true }
                     }
-                    .padding(.bottom, 6)
+                    floatingCapsuleBar
                 }
+                .padding(.bottom, 6)
             }
     }
 
@@ -183,7 +182,10 @@ private struct MainTabView: View {
     }
 
     private var floatingCapsuleBar: some View {
-        HStack(spacing: 4) {
+        let selectedFill = colorScheme == .dark ? Color.white.opacity(0.9) : Color.black.opacity(0.85)
+        let selectedForeground: Color = colorScheme == .dark ? .black : .white
+
+        return HStack(spacing: 4) {
             ForEach(tabs, id: \.index) { item in
                 let active = selectedTab == item.index
                 Button {
@@ -197,11 +199,16 @@ private struct MainTabView: View {
                         Text(item.title)
                             .font(.caption2.weight(active ? .semibold : .medium))
                     }
-                    .foregroundStyle(active ? .primary : .secondary)
+                    .foregroundStyle(active ? selectedForeground : Color.secondary)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 8)
+                    .background {
+                        if active {
+                            Capsule()
+                                .fill(selectedFill)
+                        }
+                    }
                     .contentShape(Capsule())
-                    .echoGlassButtonCapsule(selected: active)
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(active ? .isSelected : [])

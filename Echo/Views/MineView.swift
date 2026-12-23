@@ -7,9 +7,11 @@ private enum MineRoute: Hashable {
     case platformAccounts
     case recentAll
     case artists
+    case artistDetail(ArtistGroup)
     case dislikes
     case backup
     case mirrors
+    case localMusic
     case playlist(UUID)
     case deleted
 }
@@ -20,18 +22,18 @@ struct MineView: View {
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var theme: ThemeManager
     @ObservedObject private var credentials = PlatformCredentialStore.shared
+    @ObservedObject private var eventStore = PlayEventStore.shared
 
     @AppStorage(EchoAppStorageKeys.profileNickname) private var nickname = "我的音乐库"
     @AppStorage(EchoAppStorageKeys.profilePlatform) private var profilePlatform = "自动"
-    @AppStorage(EchoAppStorageKeys.pinnedShortcuts) private var pinnedRaw = MineShortcut.encode(MineShortcut.defaultPinned)
 
     @State private var route: MineRoute?
     @State private var category = "本地"
+    @State private var localSubTab = "歌单"
+    @State private var favSubTab = "歌单"
+    @State private var neteaseSubTab = "歌单"
     @State private var creating = false
     @State private var newPlaylistName = ""
-    @State private var editingNickname = false
-    @State private var draftNickname = ""
-    @State private var editingShortcuts = false
     @State private var selectingPlatform = false
     @State private var searchQuery = ""
 
@@ -91,8 +93,41 @@ struct MineView: View {
         }
     }
 
-    private var pinnedShortcuts: [MineShortcut] {
-        MineShortcut.decode(from: pinnedRaw)
+    private var totalPlays: Int {
+        PlayStatsAggregator.totalPlays(events: eventStore.events, legacyPlayCounts: library.playCounts)
+    }
+
+    private var uniquePlayedSongs: Int {
+        PlayStatsAggregator.uniqueSongCount(events: eventStore.events, legacyPlayCounts: library.playCounts)
+    }
+
+    private func profileSubtitle(for profile: ResolvedProfile) -> String {
+        if totalPlays > 0 {
+            return "累计播放 \(totalPlays) 次 · \(uniquePlayedSongs) 首歌曲"
+        }
+        if let platform = profile.platform {
+            return "已登录 \(platformStorageKey(platform))"
+        }
+        return "登录平台账号以同步歌单"
+    }
+
+    private var allLibrarySongs: [Song] {
+        var seen = Set<String>()
+        var result: [Song] = []
+        for song in library.favorites + library.playlists.flatMap(\.songs) {
+            if seen.insert(song.id).inserted {
+                result.append(song)
+            }
+        }
+        return result
+    }
+
+    private var libraryArtistGroups: [ArtistGroup] {
+        ArtistGroup.group(allLibrarySongs, display: library.displaySong)
+    }
+
+    private var favoriteArtistGroups: [ArtistGroup] {
+        ArtistGroup.group(library.favorites, display: library.displaySong)
     }
 
     private var trimmedSearch: String {
@@ -123,30 +158,34 @@ struct MineView: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    if let message = library.saveError {
-                        saveErrorCard(message: message)
-                    }
-
-                    if !trimmedSearch.isEmpty {
-                        searchResultsSections
-                    } else {
-                        profileSection
-                        shortcutsSection
-                        if !library.recentlyPlayed.isEmpty {
-                            recentSection
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        if let message = library.saveError {
+                            saveErrorCard(message: message)
                         }
-                        categorySection
-                        playlistsSection
+
+                        if !trimmedSearch.isEmpty {
+                            searchResultsSections
+                        } else {
+                            profileSection
+                            shortcutsSection(scrollProxy: proxy)
+                            if !library.recentlyPlayed.isEmpty {
+                                recentSection
+                            }
+                            categorySection
+                                .id("mine_category_anchor")
+                            categoryContentSection
+                        }
                     }
+                    .padding(.top, 8)
+                    .padding(.bottom, 120)
                 }
-                .padding(.vertical, 12)
             }
             .background(Color(.systemGroupedBackground))
             .searchable(text: $searchQuery, prompt: "搜索歌单、收藏歌曲或歌手")
-            .navigationTitle("我的")
-            .navigationBarTitleDisplayMode(.large)
+            .navigationTitle("")
+            .navigationBarTitleDisplayMode(.inline)
             .navigationDestination(item: $route) { destination in
                 destinationView(for: destination)
             }
@@ -172,24 +211,6 @@ struct MineView: View {
                 Button("取消", role: .cancel) {}
                 Button("创建") { library.createPlaylist(name: newPlaylistName) }
                     .disabled(newPlaylistName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-            .alert("编辑昵称", isPresented: $editingNickname) {
-                TextField("输入昵称", text: $draftNickname)
-                Button("取消", role: .cancel) {}
-                Button("保存") {
-                    let trimmed = draftNickname.trimmingCharacters(in: .whitespacesAndNewlines)
-                    nickname = trimmed.isEmpty ? "我的音乐库" : trimmed
-                }
-            }
-            .sheet(isPresented: $editingShortcuts) {
-                NavigationStack {
-                    PinnedShortcutsSettingsView()
-                        .toolbar {
-                            ToolbarItem(placement: .confirmationAction) {
-                                Button("完成") { editingShortcuts = false }
-                            }
-                        }
-                }
             }
             .sheet(isPresented: $selectingPlatform) {
                 NavigationStack {
@@ -275,12 +296,16 @@ struct MineView: View {
             LibrarySongs(recent: true)
         case .artists:
             ArtistListView(title: "收藏歌手", songs: library.favorites)
+        case .artistDetail(let group):
+            ArtistDetailView(group: group)
         case .dislikes:
             LibrarySongs(recent: false, disliked: true)
         case .backup:
             BackupView()
         case .mirrors:
             RemotePlaylistMirrorsView()
+        case .localMusic:
+            LocalMusicView()
         case .playlist(let id):
             PlaylistDetailView(playlistId: id)
         case .deleted:
@@ -312,11 +337,11 @@ struct MineView: View {
         .padding(.horizontal, 16)
     }
 
-    // MARK: - Profile & Shortcuts
+    // MARK: - Profile & Quick Entries
 
     private var profileSection: some View {
         let profile = resolvedProfile
-        return HStack(spacing: 14) {
+        return HStack(spacing: 12) {
             Button {
                 if profile.platform != nil {
                     selectingPlatform = true
@@ -329,54 +354,29 @@ struct MineView: View {
             .buttonStyle(.plain)
             .accessibilityLabel(profile.platform != nil ? "选择资料来源平台，当前为\(profilePlatform)" : "登录平台账号")
 
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 6) {
-                    Text(profile.nickname)
-                        .font(.title3.weight(.semibold))
-                        .lineLimit(1)
-                    if profile.platform != nil {
-                        Button {
-                            draftNickname = nickname
-                            editingNickname = true
-                        } label: {
-                            Image(systemName: "pencil")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("编辑昵称")
-                    }
-                }
-                if profile.platform == nil {
-                    Button {
-                        route = .platformAccounts
-                    } label: {
-                        Text("登录平台账号同步歌单")
-                            .font(.caption)
-                            .foregroundStyle(theme.current.accentColor)
-                    }
-                    .buttonStyle(.plain)
-                }
-                Text("收藏\(library.favorites.count)·歌单\(library.playlists.count)·最近\(library.recentlyPlayed.count)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer(minLength: 8)
-
             Button {
-                route = .platformAccounts
+                if profile.platform != nil {
+                    route = .stats
+                } else {
+                    route = .platformAccounts
+                }
             } label: {
-                Text("同步")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color(.tertiarySystemGroupedBackground), in: Capsule())
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(profile.nickname)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(profileSubtitle(for: profile))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }
-        .padding(16)
+        .padding(14)
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .padding(.horizontal, 16)
     }
@@ -389,13 +389,13 @@ struct MineView: View {
                 case .success(let image):
                     image.resizable().scaledToFill()
                 default:
-                    ArtistAvatarView(name: profile.nickname, size: 60)
+                    ArtistAvatarView(name: profile.nickname, size: 48)
                 }
             }
-            .frame(width: 60, height: 60)
+            .frame(width: 48, height: 48)
             .clipShape(Circle())
         } else if profile.platform != nil {
-            ArtistAvatarView(name: profile.nickname, size: 60)
+            ArtistAvatarView(name: profile.nickname, size: 48)
         } else {
             ZStack {
                 Circle()
@@ -407,50 +407,48 @@ struct MineView: View {
                         )
                     )
                 Image(systemName: "waveform")
-                    .font(.title2.weight(.semibold))
+                    .font(.headline.weight(.semibold))
                     .foregroundStyle(.white)
             }
-            .frame(width: 60, height: 60)
+            .frame(width: 48, height: 48)
         }
     }
 
-    private var shortcutsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("快捷入口")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("编辑") { editingShortcuts = true }
-                    .font(.caption.weight(.medium))
-            }
-            .padding(.horizontal, 20)
-
-            let columns = Array(repeating: GridItem(.flexible(), spacing: 10), count: min(max(pinnedShortcuts.count, 2), 4))
-            LazyVGrid(columns: columns, spacing: 10) {
-                ForEach(pinnedShortcuts) { item in
-                    Button {
-                        route = .shortcut(item)
-                    } label: {
-                        VStack(spacing: 6) {
-                            Image(systemName: item.systemImage)
-                                .font(.title3)
-                                .foregroundStyle(theme.current.accentColor)
-                                .frame(height: 24)
-                            Text(item.title)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 14)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
+    private func shortcutsSection(scrollProxy: ScrollViewProxy) -> some View {
+        let items: [(title: String, systemImage: String, action: () -> Void)] = [
+            ("我喜欢", "heart.fill", { route = .shortcut(.favorites) }),
+            ("下载", "arrow.down.circle", { route = .shortcut(.downloads) }),
+            ("本地", "folder", {
+                category = "本地"
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    scrollProxy.scrollTo("mine_category_anchor", anchor: .top)
                 }
+            }),
+            ("音源", "waveform.badge.magnifyingglass", { route = .shortcut(.sources) })
+        ]
+
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 10), count: 4)
+        return LazyVGrid(columns: columns, spacing: 10) {
+            ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                Button(action: item.action) {
+                    VStack(spacing: 6) {
+                        Image(systemName: item.systemImage)
+                            .font(.title3)
+                            .foregroundStyle(theme.current.accentColor)
+                            .frame(height: 24)
+                        Text(item.title)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 14)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(.plain)
             }
-            .padding(.horizontal, 16)
         }
+        .padding(.horizontal, 16)
     }
 
     @ViewBuilder
@@ -499,7 +497,7 @@ struct MineView: View {
         EchoChips(items: categories, selection: $category)
     }
 
-    // MARK: - Playlists & Library
+    // MARK: - Category Contents
 
     private var deleted: [PlaylistSnapshot] {
         let active = Set(library.playlists.map(\.id))
@@ -508,21 +506,78 @@ struct MineView: View {
     }
 
     @ViewBuilder
-    private var playlistsSection: some View {
-        if category == "本地" {
-            VStack(alignment: .leading, spacing: 20) {
-                groupedSection(title: "自建歌单 (\(library.playlists.count))") {
-                    actionRow(title: "新建歌单", systemImage: "plus", tint: theme.current.accentColor) {
-                        newPlaylistName = ""
-                        creating = true
+    private var categoryContentSection: some View {
+        switch category {
+        case "本地":
+            localCategoryContent
+        case "收藏":
+            favoritesCategoryContent
+        case "QQ音乐":
+            qqMusicCategoryContent
+        case "网易云":
+            neteaseCategoryContent
+        case "哔哩哔哩":
+            bilibiliCategoryContent
+        case "酷狗":
+            kugouCategoryContent
+        default:
+            EmptyView()
+        }
+    }
+
+    private var localCategoryContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            subTabBar(items: ["歌单", "歌手"], selection: $localSubTab)
+
+            if localSubTab == "歌单" {
+                plainCard {
+                    HStack(spacing: 0) {
+                        Button {
+                            newPlaylistName = ""
+                            creating = true
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "plus")
+                                    .font(.body)
+                                    .foregroundStyle(theme.current.accentColor)
+                                    .frame(width: 24, alignment: .center)
+                                Text("新建歌单")
+                                    .font(.body)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 13)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if !deleted.isEmpty {
+                            Button("歌单操作记录") {
+                                route = .deleted
+                            }
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.trailing, 16)
+                        }
                     }
+
+                    Divider().padding(.leading, 68)
+                    favoritesPlaylistRow
+
                     ForEach(library.playlists) { list in
                         Divider().padding(.leading, 68)
                         playlistRow(list)
                     }
+
+                    Divider().padding(.leading, 52)
+                    actionRow(title: "本地音乐", systemImage: "folder") {
+                        route = .localMusic
+                    }
                 }
 
-                groupedSection(title: "音乐库") {
+                plainCard {
                     actionRow(title: "收藏歌手", systemImage: "music.mic") {
                         route = .artists
                     }
@@ -545,29 +600,119 @@ struct MineView: View {
                         }
                     }
                 }
+            } else {
+                artistListCard(groups: libraryArtistGroups, emptyMessage: "收藏或添加歌曲后将自动按歌手聚合")
             }
-        } else if category == "收藏" {
-            groupedSection(title: "收藏") {
-                actionRow(title: "我喜欢 (\(library.favorites.count))", systemImage: "heart.fill", tint: theme.current.accentColor) {
-                    route = .shortcut(.favorites)
+        }
+    }
+
+    private var favoritesCategoryContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            subTabBar(items: ["歌单", "歌手", "热点"], selection: $favSubTab)
+
+            if favSubTab == "歌单" {
+                plainCard {
+                    favoritesPlaylistRow
+                    ForEach(library.playlists) { list in
+                        Divider().padding(.leading, 68)
+                        playlistRow(list)
+                    }
                 }
-                Divider().padding(.leading, 52)
-                actionRow(title: "收藏歌手", systemImage: "music.mic") {
-                    route = .artists
-                }
-            }
-        } else {
-            groupedSection(title: category) {
-                actionRow(title: "登录平台账号以管理凭据", systemImage: "person.crop.circle") {
-                    route = .platformAccounts
-                }
-                Divider().padding(.leading, 52)
-                actionRow(title: "查看远程歌单本地镜像", systemImage: "square.stack.3d.down.right") {
-                    route = .mirrors
+            } else if favSubTab == "歌手" {
+                artistListCard(groups: favoriteArtistGroups, emptyMessage: "暂无收藏歌手")
+            } else {
+                plainCard {
+                    actionRow(title: "本周热点", systemImage: "flame") {
+                        route = .stats
+                    }
+                    Divider().padding(.leading, 52)
+                    actionRow(title: "月度热点", systemImage: "calendar") {
+                        route = .stats
+                    }
                 }
             }
         }
     }
+
+    private var qqMusicCategoryContent: some View {
+        let loggedIn = isPlatformLoggedIn(.qq)
+        return VStack(alignment: .leading, spacing: 16) {
+            groupedSection(title: "我的歌单") {
+                if loggedIn {
+                    emptyInfoRow("已登录 QQ音乐，暂未同步云端歌单")
+                } else {
+                    actionRow(title: "登录 QQ音乐 账号以同步歌单", systemImage: "person.crop.circle") {
+                        route = .platformAccounts
+                    }
+                }
+            }
+            groupedSection(title: "收藏的歌单") {
+                if loggedIn {
+                    emptyInfoRow("暂无收藏的 QQ音乐 歌单")
+                } else {
+                    actionRow(title: "登录 QQ音乐 账号查看收藏歌单", systemImage: "person.crop.circle") {
+                        route = .platformAccounts
+                    }
+                }
+            }
+        }
+    }
+
+    private var neteaseCategoryContent: some View {
+        let loggedIn = isPlatformLoggedIn(.netease)
+        return VStack(alignment: .leading, spacing: 14) {
+            subTabBar(items: ["歌单", "专辑"], selection: $neteaseSubTab)
+
+            plainCard {
+                actionRow(title: "网易云云盘", systemImage: "icloud") {
+                    route = .platformAccounts
+                }
+                Divider().padding(.leading, 52)
+                if loggedIn {
+                    emptyInfoRow(neteaseSubTab == "歌单" ? "已登录网易云音乐，暂未同步歌单" : "已登录网易云音乐，暂未同步专辑")
+                } else {
+                    actionRow(
+                        title: neteaseSubTab == "歌单" ? "登录网易云音乐账号以同步歌单" : "登录网易云音乐账号以同步专辑",
+                        systemImage: "person.crop.circle"
+                    ) {
+                        route = .platformAccounts
+                    }
+                }
+            }
+        }
+    }
+
+    private var bilibiliCategoryContent: some View {
+        let loggedIn = isPlatformLoggedIn(.bilibili)
+        return plainCard {
+            actionRow(title: "稍后再看", systemImage: "clock") {
+                route = .platformAccounts
+            }
+            Divider().padding(.leading, 52)
+            if loggedIn {
+                emptyInfoRow("已登录哔哩哔哩，暂未同步收藏夹")
+            } else {
+                actionRow(title: "登录哔哩哔哩账号以同步收藏夹", systemImage: "person.crop.circle") {
+                    route = .platformAccounts
+                }
+            }
+        }
+    }
+
+    private var kugouCategoryContent: some View {
+        let loggedIn = isPlatformLoggedIn(.kugou)
+        return plainCard {
+            if loggedIn {
+                emptyInfoRow("暂无酷狗歌单")
+            } else {
+                actionRow(title: "登录酷狗账号以同步歌单", systemImage: "person.crop.circle") {
+                    route = .platformAccounts
+                }
+            }
+        }
+    }
+
+    // MARK: - Search Results
 
     @ViewBuilder
     private var searchResultsSections: some View {
@@ -603,7 +748,39 @@ struct MineView: View {
         }
     }
 
-    // MARK: - Grouped Card Helpers (No Chevrons)
+    // MARK: - Helpers (No Chevrons)
+
+    private func subTabBar(items: [String], selection: Binding<String>) -> some View {
+        HStack(spacing: 8) {
+            ForEach(items, id: \.self) { item in
+                let isSelected = selection.wrappedValue == item
+                Button {
+                    selection.wrappedValue = item
+                } label: {
+                    Text(item)
+                        .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                        .foregroundStyle(isSelected ? theme.current.accentColor : .secondary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(
+                            isSelected ? theme.current.accentColor.opacity(0.14) : Color(.secondarySystemGroupedBackground),
+                            in: Capsule()
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+    }
+
+    private func plainCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        VStack(spacing: 0) {
+            content()
+        }
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(.horizontal, 16)
+    }
 
     private func groupedSection<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -618,6 +795,83 @@ struct MineView: View {
             .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .padding(.horizontal, 16)
         }
+    }
+
+    private var favoritesPlaylistRow: some View {
+        Button {
+            route = .shortcut(.favorites)
+        } label: {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(theme.current.accentColor.opacity(0.16))
+                    Image(systemName: "heart.fill")
+                        .font(.body)
+                        .foregroundStyle(theme.current.accentColor)
+                }
+                .frame(width: 44, height: 44)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("我喜欢")
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text("\(library.favorites.count) 首歌曲")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func artistListCard(groups: [ArtistGroup], emptyMessage: String) -> some View {
+        plainCard {
+            if groups.isEmpty {
+                emptyInfoRow(emptyMessage)
+            } else {
+                ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
+                    if index > 0 {
+                        Divider().padding(.leading, 68)
+                    }
+                    Button {
+                        route = .artistDetail(group)
+                    } label: {
+                        HStack(spacing: 12) {
+                            ArtistAvatarView(name: group.name, size: 40)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(group.name)
+                                    .font(.body.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Text("\(group.songs.count) 首歌曲")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private func emptyInfoRow(_ text: String) -> some View {
+        Text(text)
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
     }
 
     private func actionRow(title: String, systemImage: String, tint: Color = .primary, action: @escaping () -> Void) -> some View {
