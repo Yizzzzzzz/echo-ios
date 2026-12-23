@@ -1,17 +1,53 @@
 import SwiftUI
+import UniformTypeIdentifiers
+
+private struct LocalAlbumGroup: Identifiable, Hashable {
+    var id: String { name }
+    let name: String
+    let artist: String
+    let songs: [Song]
+    let coverURL: URL?
+
+    static func group(_ songs: [Song], display: (Song) -> Song) -> [LocalAlbumGroup] {
+        var buckets: [String: [Song]] = [:]
+        for song in songs {
+            guard let raw = display(song).album?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty else { continue }
+            buckets[raw, default: []].append(song)
+        }
+        return buckets.map { name, list in
+            let artists = Set(list.map { display($0).artist.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+            let artistLabel = artists.count == 1 ? (artists.first ?? "未知歌手") : "多位歌手"
+            return LocalAlbumGroup(
+                name: name,
+                artist: artistLabel,
+                songs: list,
+                coverURL: list.compactMap(\.coverURL).first
+            )
+        }
+        .sorted { lhs, rhs in
+            if lhs.songs.count != rhs.songs.count {
+                return lhs.songs.count > rhs.songs.count
+            }
+            return lhs.name.localizedCompare(rhs.name) == .orderedAscending
+        }
+    }
+}
 
 @MainActor
 struct LocalMusicView: View {
     private enum ViewMode: String, CaseIterable, Identifiable {
         case songs = "歌曲"
         case artists = "歌手"
+        case albums = "专辑"
         var id: String { rawValue }
     }
 
     @EnvironmentObject private var localMusic: LocalMusicStore
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var player: AudioPlayerManager
-    @State private var importing = false
+    @State private var importingFiles = false
+    @State private var importingFolder = false
     @State private var statusMessage = ""
     @State private var viewMode: ViewMode = .songs
 
@@ -19,28 +55,44 @@ struct LocalMusicView: View {
         ArtistGroup.group(localMusic.songs, display: library.displaySong)
     }
 
+    private var albumGroups: [LocalAlbumGroup] {
+        LocalAlbumGroup.group(localMusic.songs, display: library.displaySong)
+    }
+
+    private var availableModes: [ViewMode] {
+        albumGroups.isEmpty ? [.songs, .artists] : ViewMode.allCases
+    }
+
     var body: some View {
         List {
             Section {
                 Button {
-                    importing = true
+                    importingFiles = true
                 } label: {
-                    Label("导入本地音频文件", systemImage: "folder.badge.plus")
+                    Label("导入本地音频文件", systemImage: "doc.badge.plus")
+                }
+                Button {
+                    importingFolder = true
+                } label: {
+                    Label("导入本地文件夹", systemImage: "folder.badge.plus")
                 }
                 LabeledContent("本地歌曲", value: "\(localMusic.tracks.count) 首")
                 LabeledContent("歌手数量", value: "\(artistGroups.count) 位")
+                if !albumGroups.isEmpty {
+                    LabeledContent("专辑数量", value: "\(albumGroups.count) 张")
+                }
                 LabeledContent("占用空间", value: ByteCountFormatter.string(fromByteCount: localMusic.totalSize, countStyle: .file))
                 if !statusMessage.isEmpty {
                     Text(statusMessage).font(.caption).foregroundStyle(.secondary)
                 }
             } footer: {
-                Text("支持 MP3、M4A、FLAC、WAV、AAC，自动按文件内容与歌曲信息去重，并读取内嵌封面与歌词。")
+                Text("支持 MP3、M4A、FLAC、WAV、AAC，支持单文件或文件夹递归导入，自动按文件内容与歌曲信息去重，并读取内嵌封面与歌词。")
             }
 
             if !localMusic.tracks.isEmpty {
                 Section {
                     Picker("浏览方式", selection: $viewMode) {
-                        ForEach(ViewMode.allCases) { mode in
+                        ForEach(availableModes) { mode in
                             Text(mode.rawValue).tag(mode)
                         }
                     }
@@ -50,13 +102,14 @@ struct LocalMusicView: View {
                 }
             }
 
-            if viewMode == .songs {
+            switch viewMode {
+            case .songs:
                 Section("歌曲列表") {
                     if localMusic.tracks.isEmpty {
                         ContentUnavailableView(
                             "暂无本地歌曲",
                             systemImage: "music.note",
-                            description: Text("点按上方「导入本地音频文件」添加音乐")
+                            description: Text("点按上方「导入本地音频文件」或「导入本地文件夹」添加音乐")
                         )
                     } else {
                         let songs = localMusic.songs
@@ -72,7 +125,7 @@ struct LocalMusicView: View {
                         }
                     }
                 }
-            } else {
+            case .artists:
                 Section("按歌手 (\(artistGroups.count))") {
                     ForEach(artistGroups) { group in
                         NavigationLink {
@@ -93,13 +146,40 @@ struct LocalMusicView: View {
                         }
                     }
                 }
+            case .albums:
+                Section("按专辑 (\(albumGroups.count))") {
+                    ForEach(albumGroups) { group in
+                        NavigationLink {
+                            LocalAlbumDetailView(group: group)
+                        } label: {
+                            HStack(spacing: 12) {
+                                SongArtworkView(url: group.coverURL, size: 42, cornerRadius: 8)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(group.name)
+                                        .font(.body.weight(.medium))
+                                        .lineLimit(1)
+                                    Text("\(group.artist) · \(group.songs.count) 首歌曲")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
             }
         }
         .listStyle(.insetGrouped)
         .navigationTitle("本地音乐")
         .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: albumGroups.isEmpty) { _, isEmpty in
+            if isEmpty && viewMode == .albums {
+                viewMode = .songs
+            }
+        }
         .fileImporter(
-            isPresented: $importing,
+            isPresented: $importingFiles,
             allowedContentTypes: LocalMusicStore.supportedContentTypes,
             allowsMultipleSelection: true
         ) { result in
@@ -113,5 +193,88 @@ struct LocalMusicView: View {
                 statusMessage = "导入失败：\(error.localizedDescription)"
             }
         }
+        .fileImporter(
+            isPresented: $importingFolder,
+            allowedContentTypes: [.folder],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard let folderURL = urls.first else { return }
+                Task {
+                    await importFolder(folderURL)
+                }
+            case .failure(let error):
+                statusMessage = "文件夹导入失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func importFolder(_ folderURL: URL) async {
+        let scoped = folderURL.startAccessingSecurityScopedResource()
+        defer { if scoped { folderURL.stopAccessingSecurityScopedResource() } }
+
+        let audioURLs = Self.enumerateAudioFiles(in: folderURL)
+        guard !audioURLs.isEmpty else {
+            statusMessage = "所选文件夹中未找到可导入的音频文件"
+            return
+        }
+
+        let report = await localMusic.importFiles(audioURLs)
+        statusMessage = "文件夹导入完成：已导入 \(report.imported) 首，跳过重复 \(report.duplicates) 首" + (report.failed > 0 ? "，失败 \(report.failed) 首" : "")
+    }
+
+    private static func enumerateAudioFiles(in folderURL: URL) -> [URL] {
+        let fm = FileManager.default
+        let supportedTypes = LocalMusicStore.supportedContentTypes
+        let supportedExtensions: Set<String> = ["mp3", "m4a", "flac", "wav", "aac", "aiff", "aif", "caf", "ogg", "opus"]
+        guard let enumerator = fm.enumerator(
+            at: folderURL,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+
+        var results: [URL] = []
+        for case let fileURL as URL in enumerator {
+            guard (try? fileURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+                continue
+            }
+            let ext = fileURL.pathExtension.lowercased()
+            if supportedExtensions.contains(ext) {
+                results.append(fileURL)
+                continue
+            }
+            if !ext.isEmpty,
+               let type = UTType(filenameExtension: ext),
+               supportedTypes.contains(where: { type.conforms(to: $0) }) {
+                results.append(fileURL)
+            }
+        }
+        return results.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+    }
+}
+
+@MainActor
+private struct LocalAlbumDetailView: View {
+    let group: LocalAlbumGroup
+    @EnvironmentObject private var player: AudioPlayerManager
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(group.songs) { song in
+                    SongRowView(song: song, isCurrent: player.currentSong?.id == song.id) {
+                        player.play(song: song, in: group.songs)
+                    }
+                }
+            } header: {
+                Text("\(group.artist) · \(group.songs.count) 首")
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle(group.name)
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

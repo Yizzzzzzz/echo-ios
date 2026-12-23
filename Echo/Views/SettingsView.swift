@@ -21,18 +21,15 @@ private struct SettingsEntrySpec: Identifiable {
     }
 }
 
-enum EchoLanguagePreference: String, CaseIterable, Identifiable {
-    case system
-    case zhHans
+private struct SettingsSectionSpec: Identifiable {
+    let id: String
+    let title: String?
+    let items: [SettingsEntrySpec]
 
-    var id: String { rawValue }
-    static let storageKey = "echo.language.preference"
-
-    var displayName: String {
-        switch self {
-        case .system: return "跟随系统"
-        case .zhHans: return "简体中文"
-        }
+    init(id: String, title: String? = nil, items: [SettingsEntrySpec]) {
+        self.id = id
+        self.title = title
+        self.items = items
     }
 }
 
@@ -42,60 +39,65 @@ struct SettingsView: View {
     @AppStorage(CrashAndSafeModeManager.developerModeKey) private var developerMode = false
     @State private var query = ""
 
-    private var sections: [[SettingsEntrySpec]] {
-        var list: [[SettingsEntrySpec]] = [
-            [
+    private var sections: [SettingsSectionSpec] {
+        var list: [SettingsSectionSpec] = [
+            SettingsSectionSpec(id: "accounts", items: [
                 SettingsEntrySpec("第三方平台登录", icon: "person.crop.circle", keywords: ["账号", "网易云", "QQ", "酷狗", "B站", "登录", "Cookie"]),
                 SettingsEntrySpec("自定义音源", icon: "waveform", keywords: ["脚本", "LX", "音源", "GD"])
-            ],
-            [
-                SettingsEntrySpec("通用", icon: "gearshape", keywords: ["搜索历史", "快捷入口", "开发模式", "安全模式"]),
-                SettingsEntrySpec("语言与内容", icon: "globe", keywords: ["语言", "简体中文", "跟随系统", "Locale"])
-            ],
-            [
+            ]),
+            SettingsSectionSpec(id: "general", items: [
+                SettingsEntrySpec("通用", icon: "gearshape", keywords: ["搜索历史", "快捷入口", "开发模式", "安全模式"])
+            ]),
+            SettingsSectionSpec(id: "playback", title: "播放", items: [
                 SettingsEntrySpec("音质设置", icon: "hifispeaker", keywords: ["无损", "FLAC", "320k", "128k", "试听", "下载音质"]),
-                SettingsEntrySpec("倍速设置", icon: "gauge.with.dots.needle.67percent", keywords: ["倍速", "播放速度"])
-            ],
-            [
-                SettingsEntrySpec("主题设置", icon: "paintpalette", keywords: ["外观", "深色", "浅色", "种子色", "颜色", "封面取色", "配色"]),
+                SettingsEntrySpec("倍速设置", icon: "gauge.with.dots.needle.67percent", keywords: ["倍速", "播放速度"]),
                 SettingsEntrySpec("播放页", icon: "play.square", keywords: ["常亮", "工具栏", "按钮大小"]),
+                SettingsEntrySpec("歌词", icon: "text.quote", keywords: ["逐字", "翻译", "字号", "歌词"])
+            ]),
+            SettingsSectionSpec(id: "appearance", items: [
+                SettingsEntrySpec("主题设置", icon: "paintpalette", keywords: ["外观", "深色", "浅色", "种子色", "颜色", "封面取色", "配色"]),
                 SettingsEntrySpec("背景", icon: "photo", keywords: ["壁纸", "背景图", "模糊", "封面背景", "动态背景"]),
                 SettingsEntrySpec("首页与启动", icon: "house", keywords: ["启动页", "首页分组", "引导"])
-            ],
-            [
-                SettingsEntrySpec("歌词", icon: "text.quote", keywords: ["逐字", "翻译", "字号", "歌词"])
-            ],
-            [
+            ]),
+            SettingsSectionSpec(id: "storage", items: [
                 SettingsEntrySpec("下载管理", icon: "arrow.down.to.line", keywords: ["下载", "队列", "命名模板"]),
                 SettingsEntrySpec("存储与缓存", icon: "internaldrive", keywords: ["缓存", "清理", "LRU", "空间"])
-            ],
-            [
+            ]),
+            SettingsSectionSpec(id: "sync", items: [
                 SettingsEntrySpec("备份与恢复", icon: "arrow.triangle.2.circlepath", keywords: ["同步", "GitHub", "WebDAV", "加密", "密码", "echo-config", "封面映射"]),
                 SettingsEntrySpec("一起听", icon: "cloud", keywords: ["房间", "邀请", "同步播放"])
-            ],
-            [
+            ]),
+            SettingsSectionSpec(id: "update", items: [
                 SettingsEntrySpec("软件更新", icon: "arrow.down.circle", keywords: ["版本", "更新日志", "检查更新"])
-            ]
+            ])
         ]
 
         if developerMode {
-            list.append([
+            list.append(SettingsSectionSpec(id: "developer", items: [
                 SettingsEntrySpec("应用日志", icon: "doc.text.magnifyingglass", keywords: ["日志", "Logger", "诊断"]),
                 SettingsEntrySpec("崩溃记录", icon: "exclamationmark.octagon", keywords: ["崩溃", "Crash", "异常"]),
                 SettingsEntrySpec("安全模式", icon: "shield.lefthalf.filled", keywords: ["安全模式", "故障", "重置", "诊断包"])
-            ])
+            ]))
         }
         return list
     }
 
     var body: some View {
         List {
-            ForEach(sections.indices, id: \.self) { sectionIndex in
-                let visible = sections[sectionIndex].filter { $0.matches(query) }
+            ForEach(sections) { section in
+                let visible = section.items.filter { $0.matches(query) }
                 if !visible.isEmpty {
-                    Section {
-                        ForEach(visible) { item in
-                            entry(item)
+                    if let title = section.title {
+                        Section(title) {
+                            ForEach(visible) { item in
+                                entry(item)
+                            }
+                        }
+                    } else {
+                        Section {
+                            ForEach(visible) { item in
+                                entry(item)
+                            }
                         }
                     }
                 }
@@ -115,8 +117,6 @@ struct SettingsView: View {
             NavigationLink { AudioSourcesView() } label: { label }
         case "通用":
             NavigationLink { GeneralSettingsView() } label: { label }
-        case "语言与内容":
-            NavigationLink { LanguageAndContentSettingsView() } label: { label }
         case "音质设置":
             NavigationLink { QualitySettingsView() } label: { label }
         case "倍速设置":
@@ -216,30 +216,6 @@ private struct GeneralSettingsView: View {
         }
         .listStyle(.insetGrouped)
         .navigationTitle("通用")
-        .navigationBarTitleDisplayMode(.inline)
-    }
-}
-
-@MainActor
-private struct LanguageAndContentSettingsView: View {
-    @AppStorage(EchoLanguagePreference.storageKey) private var languageRaw = EchoLanguagePreference.system.rawValue
-
-    var body: some View {
-        List {
-            Section {
-                Picker("应用语言偏好", selection: $languageRaw) {
-                    ForEach(EchoLanguagePreference.allCases) { item in
-                        Text(item.displayName).tag(item.rawValue)
-                    }
-                }
-            } header: {
-                Text("语言")
-            } footer: {
-                Text("当前版本仅提供简体中文界面文案，此项仅保存你的语言偏好，待后续多语言资源补齐后生效。")
-            }
-        }
-        .listStyle(.insetGrouped)
-        .navigationTitle("语言与内容")
         .navigationBarTitleDisplayMode(.inline)
     }
 }

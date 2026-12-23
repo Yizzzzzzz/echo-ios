@@ -19,7 +19,7 @@ struct LyricsView: View {
     @State private var selectedLineIds = Set<Int>()
     @State private var showShareSheet = false
     @State private var showEditorSheet = false
-    @State private var showOffsetControls = false
+    @State private var showQuickPreferences = false
 
     private var displayMode: LyricDisplayMode {
         LyricDisplayMode(rawValue: displayModeRaw) ?? .bilingual
@@ -90,11 +90,27 @@ struct LyricsView: View {
                             }
                             .accessibilityLabel("切换歌词显示模式，当前\(displayMode.displayName)")
 
+                            Button {
+                                showQuickPreferences = true
+                            } label: {
+                                Image(systemName: "textformat.size")
+                            }
+                            .accessibilityLabel("字号与歌词偏移")
+                            .popover(isPresented: $showQuickPreferences, arrowEdge: .top) {
+                                quickPreferencesPopover
+                                    .presentationCompactAdaptation(.popover)
+                            }
+
                             Menu {
                                 Picker("显示模式", selection: $displayModeRaw) {
                                     ForEach(LyricDisplayMode.allCases) { mode in
                                         Text(mode.displayName).tag(mode.rawValue)
                                     }
+                                }
+                                Button {
+                                    showQuickPreferences = true
+                                } label: {
+                                    Label("字号与歌词偏移", systemImage: "textformat.size")
                                 }
                                 Button {
                                     isSelectingLines = true
@@ -108,12 +124,6 @@ struct LyricsView: View {
 
                                 Button { showEditorSheet = true } label: {
                                     Label("编辑与匹配歌词", systemImage: "square.and.pencil")
-                                }
-
-                                Button {
-                                    withAnimation { showOffsetControls.toggle() }
-                                } label: {
-                                    Label(showOffsetControls ? "隐藏延迟微调" : "歌词延迟微调", systemImage: "timer")
                                 }
 
                                 Button { library.toggleFavorite(song) } label: {
@@ -282,21 +292,69 @@ struct LyricsView: View {
         .background(.bar)
     }
 
-    private var bottomControls: some View {
-        VStack(spacing: 8) {
-            if showOffsetControls {
+    private var quickPreferencesPopover: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("歌词字号")
+                        .font(.subheadline.weight(.medium))
+                    Spacer()
+                    Text("\(Int(pageFontSize)) pt")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+                Slider(value: $pageFontSize, in: 14...32, step: 1)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("翻译 / 音译字号")
+                        .font(.subheadline.weight(.medium))
+                    Spacer()
+                    Text("\(Int(translationFontSize)) pt")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+                Slider(value: $translationFontSize, in: 11...22, step: 1)
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("歌词偏移")
+                        .font(.subheadline.weight(.medium))
+                    Spacer()
+                    Text(String(format: "%+.1f 秒", player.lyricOffset))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                    if player.lyricOffsetSteps != 0 {
+                        Button("重置") {
+                            player.setLyricOffset(0)
+                        }
+                        .font(.caption.weight(.medium))
+                    }
+                }
                 Stepper(
+                    "微调 0.5 秒",
                     value: Binding(
                         get: { player.lyricOffsetSteps },
                         set: { player.setLyricOffset($0) }
                     ),
                     in: -600...600
-                ) {
-                    Text(String(format: "歌词延迟 %+.1f 秒", player.lyricOffset))
-                        .monospacedDigit()
-                }
-                .padding(.horizontal, 20)
+                )
+                .font(.subheadline)
             }
+        }
+        .padding(16)
+        .frame(width: 280)
+    }
+
+    private var bottomControls: some View {
+        VStack(spacing: 8) {
             HStack(spacing: 40) {
                 Button(action: player.previous) { Image(systemName: "backward.end.fill") }
                 Button(action: player.togglePlayPause) {

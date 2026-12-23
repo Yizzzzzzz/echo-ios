@@ -5,14 +5,16 @@ import UIKit
 @MainActor
 struct PlaylistArtwork: View {
     let list: UserPlaylist
+    var size: CGFloat = 48
+    var cornerRadius: CGFloat = 10
     @EnvironmentObject private var library: LibraryStore
 
     var body: some View {
         if let id = list.photoID, let image = UIImage(contentsOfFile: library.photoURL(id).path) {
             Image(uiImage: image).resizable().scaledToFill()
-                .frame(width: 48, height: 48).clipShape(RoundedRectangle(cornerRadius: 10))
+                .frame(width: size, height: size).clipShape(RoundedRectangle(cornerRadius: cornerRadius))
         } else {
-            SongArtworkView(url: list.coverURL ?? list.songs.first?.coverURL, size: 48)
+            SongArtworkView(url: list.coverURL ?? list.songs.first?.coverURL, size: size, cornerRadius: cornerRadius)
         }
     }
 }
@@ -40,18 +42,28 @@ struct PlaylistDetailView: View {
     var body: some View {
         let songs = playlist?.visibleSongs(sort: sort, query: query, overrides: library.overrides) ?? []
         List(selection: mode.isEditing ? $selected : nil) {
-            if songs.isEmpty { Text(query.isEmpty ? "歌单内暂无歌曲" : "没有匹配的歌曲") }
-            ForEach(songs) { song in
-                row(song, songs: songs)
-                    .tag(song.id)
-                    .moveDisabled(!canMove)
+            if let playlist {
+                Section {
+                    headerView(playlist: playlist, songs: songs)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 8, leading: 0, bottom: 8, trailing: 0))
+                        .selectionDisabled(true)
+                }
             }
-            .onMove { offsets, target in
-                if canMove { library.reorder(playlistId, from: offsets, to: target) }
-            }
-            .onDelete { offsets in
-                library.removeSongs(Set(offsets.map { songs[$0].id }), from: playlistId)
-                selected.subtract(offsets.map { songs[$0].id })
+            Section {
+                if songs.isEmpty { Text(query.isEmpty ? "歌单内暂无歌曲" : "没有匹配的歌曲") }
+                ForEach(songs) { song in
+                    row(song, songs: songs)
+                        .tag(song.id)
+                        .moveDisabled(!canMove)
+                }
+                .onMove { offsets, target in
+                    if canMove { library.reorder(playlistId, from: offsets, to: target) }
+                }
+                .onDelete { offsets in
+                    library.removeSongs(Set(offsets.map { songs[$0].id }), from: playlistId)
+                    selected.subtract(offsets.map { songs[$0].id })
+                }
             }
         }
         .listStyle(.insetGrouped)
@@ -88,6 +100,53 @@ struct PlaylistDetailView: View {
         .sheet(isPresented: $cover) {
             if let playlist { CoverPicker(list: playlist) }
         }
+    }
+
+    private func headerView(playlist: UserPlaylist, songs: [Song]) -> some View {
+        VStack(spacing: 14) {
+            PlaylistArtwork(list: playlist, size: 200, cornerRadius: 16)
+                .shadow(color: .black.opacity(0.16), radius: 14, y: 6)
+
+            VStack(spacing: 4) {
+                Text(playlist.name)
+                    .font(.title2.bold())
+                    .multilineTextAlignment(.center)
+                Text("\(playlist.songs.count) 首歌曲")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 12) {
+                Button {
+                    if let first = songs.first {
+                        player.play(song: first, in: songs)
+                    }
+                } label: {
+                    Label("播放全部", systemImage: "play.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .disabled(songs.isEmpty)
+
+                Button {
+                    player.playMode = .shuffle
+                    if let pick = songs.randomElement() {
+                        player.play(song: pick, in: songs)
+                    }
+                } label: {
+                    Label("随机播放", systemImage: "shuffle")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+                .disabled(songs.isEmpty)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 8)
     }
 
     @ViewBuilder

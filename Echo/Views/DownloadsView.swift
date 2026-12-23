@@ -21,6 +21,18 @@ struct DownloadsView: View {
         }
     }
 
+    private var canPauseAll: Bool {
+        downloads.activeItems.contains { $0.status == .downloading || $0.status == .resolving || $0.status == .queued }
+    }
+
+    private var canResumeAll: Bool {
+        downloads.activeItems.contains { $0.status == .paused || $0.status == .failed }
+    }
+
+    private var hasBatchActions: Bool {
+        !downloads.activeItems.isEmpty || !downloads.downloadedItems.isEmpty
+    }
+
     var body: some View {
         List {
             Section {
@@ -61,12 +73,54 @@ struct DownloadsView: View {
         .navigationTitle("下载管理")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if !downloads.downloadedItems.isEmpty {
-                Button("清空已下载") { clearing = true }
+            if hasBatchActions {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        if canPauseAll {
+                            Button {
+                                pauseAllActive()
+                            } label: {
+                                Label("全部暂停", systemImage: "pause.circle")
+                            }
+                        }
+                        if canResumeAll {
+                            Button {
+                                resumeAllPaused()
+                            } label: {
+                                Label("全部继续", systemImage: "play.circle")
+                            }
+                        }
+                        if !downloads.downloadedItems.isEmpty {
+                            Button(role: .destructive) {
+                                clearing = true
+                            } label: {
+                                Label("删除已完成", systemImage: "trash")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .accessibilityLabel("批量操作")
+                }
             }
         }
-        .confirmationDialog("清空全部已下载歌曲？", isPresented: $clearing) {
-            Button("清空", role: .destructive) { downloads.clearAllDownloaded() }
+        .confirmationDialog("删除全部已完成下载？", isPresented: $clearing) {
+            Button("删除已完成", role: .destructive) { downloads.clearAllDownloaded() }
+        }
+    }
+
+    private func pauseAllActive() {
+        let queued = downloads.activeItems.filter { $0.status == .queued }
+        let running = downloads.activeItems.filter { $0.status == .downloading || $0.status == .resolving }
+        for item in queued + running {
+            downloads.pause(songId: item.id)
+        }
+    }
+
+    private func resumeAllPaused() {
+        let resumable = downloads.activeItems.filter { $0.status == .paused || $0.status == .failed }
+        for item in resumable {
+            downloads.resume(songId: item.id)
         }
     }
 

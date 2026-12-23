@@ -215,6 +215,7 @@ struct FullPlayerView: View {
             if let song = player.currentSong {
                 Menu {
                     SongActions(onEdit: { editing = song }, song: song)
+                    Divider()
                     Button { showArtworkPreview = true } label: {
                         Label("查看封面原图", systemImage: "photo")
                     }
