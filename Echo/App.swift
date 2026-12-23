@@ -187,7 +187,7 @@ private struct MainTabView: View {
             ForEach(tabs, id: \.index) { item in
                 let active = selectedTab == item.index
                 Button {
-                    withAnimation(.easeOut(duration: 0.2)) {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
                         selectedTab = item.index
                     }
                 } label: {
@@ -197,16 +197,11 @@ private struct MainTabView: View {
                         Text(item.title)
                             .font(.caption2.weight(active ? .semibold : .medium))
                     }
-                    .foregroundStyle(active ? theme.accentColor : .secondary)
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 7)
-                    .background {
-                        if active {
-                            Capsule()
-                                .fill(Color(.secondarySystemFill))
-                        }
-                    }
+                    .foregroundStyle(active ? .primary : .secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
                     .contentShape(Capsule())
+                    .echoGlassButtonCapsule(selected: active)
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(active ? .isSelected : [])
@@ -214,8 +209,8 @@ private struct MainTabView: View {
         }
         .padding(5)
         .echoGlassCapsule()
-        .shadow(color: Color.black.opacity(0.08), radius: 10, x: 0, y: 4)
-        .padding(.horizontal, 24)
+        .shadow(color: Color.black.opacity(0.12), radius: 12, x: 0, y: 4)
+        .padding(.horizontal, 16)
     }
 
     private var sidebar: some View {

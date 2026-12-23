@@ -114,6 +114,68 @@ struct EchoGlassModifier: ViewModifier {
     }
 }
 
+struct EchoGlassButtonCapsuleModifier: ViewModifier {
+    let selected: Bool
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var selectedTint: Color {
+        colorScheme == .dark ? Color.black.opacity(0.55) : Color.primary.opacity(0.12)
+    }
+
+    func body(content: Content) -> some View {
+        if !reduceTransparency {
+            #if compiler(>=6.2)
+            if #available(iOS 26, *) {
+                if selected {
+                    content
+                        .glassEffect(.regular.tint(selectedTint).interactive(), in: .capsule)
+                } else {
+                    content
+                        .glassEffect(.regular.interactive(), in: .capsule)
+                }
+            } else {
+                blurFallback(content)
+            }
+            #else
+            blurFallback(content)
+            #endif
+        } else {
+            solidFallback(content)
+        }
+    }
+
+    @ViewBuilder
+    private func blurFallback(_ content: Content) -> some View {
+        if selected {
+            content
+                .background(.ultraThinMaterial, in: Capsule())
+                .background(selectedTint, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5)
+                )
+        } else {
+            content
+                .background(.ultraThinMaterial.opacity(0.01), in: Capsule())
+        }
+    }
+
+    @ViewBuilder
+    private func solidFallback(_ content: Content) -> some View {
+        if selected {
+            content
+                .background(
+                    colorScheme == .dark ? Color.black.opacity(0.65) : Color(.secondarySystemFill),
+                    in: Capsule()
+                )
+        } else {
+            content
+        }
+    }
+}
+
 extension View {
     func echoGlass(cornerRadius: CGFloat = 20) -> some View {
         modifier(EchoGlassModifier(cornerRadius: cornerRadius, isCapsule: false))
@@ -121,5 +183,9 @@ extension View {
 
     func echoGlassCapsule() -> some View {
         modifier(EchoGlassModifier(cornerRadius: 0, isCapsule: true))
+    }
+
+    func echoGlassButtonCapsule(selected: Bool = false) -> some View {
+        modifier(EchoGlassButtonCapsuleModifier(selected: selected))
     }
 }
