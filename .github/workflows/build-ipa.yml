@@ -1,0 +1,14 @@
+name: Build unsigned IPA
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen && xcodegen generate
+      - run: xcodebuild -project Echo.xcodeproj -scheme Echo -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
+      - run: |
+          APP=$(find ~/Library/Developer/Xcode/DerivedData -name 'Echo.app' -path '*Release-iphoneos*' | head -1)
+          mkdir -p Payload && cp -R "$APP" Payload/ && zip -qr Echo-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with: {name: Echo-unsigned-ipa, path: Echo-unsigned.ipa}

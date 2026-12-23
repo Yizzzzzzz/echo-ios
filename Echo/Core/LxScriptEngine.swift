@@ -1,0 +1,463 @@
+import Foundation
+import Combine
+import JavaScriptCore
+import CryptoKit
+import CommonCrypto
+
+func lxMD5(_ input: String) -> String { digest("md5", input) }
+
+private func digest(_ algorithm: String, _ input: String) -> String {
+    let bytes = Data(input.utf8)
+    let result: [UInt8]
+    switch algorithm.lowercased() {
+    case "sha1": result = Array(Insecure.SHA1.hash(data: bytes))
+    case "sha256": result = Array(SHA256.hash(data: bytes))
+    case "sha384": result = Array(SHA384.hash(data: bytes))
+    case "sha512": result = Array(SHA512.hash(data: bytes))
+    default: result = Array(Insecure.MD5.hash(data: bytes))
+    }
+    return result.map { String(format: "%02x", $0) }.joined()
+}
+
+private func encrypt(_ text: String, _ mode: String, _ key: String, _ iv: String) -> String {
+    let keyBytes = Array(key.utf8), input = Array(text.utf8), vector = Array(iv.utf8)
+    let ecb = mode.lowercased().hasSuffix("ecb")
+    guard [16,24,32].contains(keyBytes.count),
+          ecb || (mode.lowercased().hasSuffix("cbc") && vector.count == 16) else { return "" }
+    let capacity = input.count + kCCBlockSizeAES128
+    var output = [UInt8](repeating: 0, count: capacity)
+    var count = 0
+    let options = CCOptions(kCCOptionPKCS7Padding | (ecb ? kCCOptionECBMode : 0))
+    let status = CCCrypt(CCOperation(kCCEncrypt), CCAlgorithm(kCCAlgorithmAES), options,
+                         keyBytes, keyBytes.count, ecb ? nil : vector, input, input.count, &output, capacity, &count)
+    return status == kCCSuccess ? Data(output.prefix(count)).base64EncodedString() : ""
+}
+
+struct LxScript: Codable, Identifiable, Sendable {
+    let id: UUID
+    let name: String
+    let text: String
+    var enabled: Bool
+    var isEnabled: Bool { enabled }
+    var version: String? { metadata("version") }
+
+    func metadata(_ field: String) -> String {
+        guard let range = text.range(of: "@" + field + #"[ \t]+[^\r\n*]+"#, options: .regularExpression) else { return "" }
+        return text[range].dropFirst(field.count + 1).trimmingCharacters(in: .whitespaces)
+    }
+}
+
+@MainActor
+final class LxScriptStore: ObservableObject {
+    static let shared = LxScriptStore()
+    private static let key = "echo.lx.scripts.v1"
+    @Published private(set) var scripts: [LxScript]
+
+    init() {
+        let data = UserDefaults.standard.data(forKey: Self.key) ?? Data()
+        scripts = (try? JSONDecoder().decode([LxScript].self, from: data)) ?? []
+    }
+
+    private func persist() {
+        if let data = try? JSONEncoder().encode(scripts) { UserDefaults.standard.set(data, forKey: Self.key) }
+    }
+
+    @discardableResult
+    func importFromURL(_ url: URL) async throws -> LxScript {
+        guard ["http","https"].contains(url.scheme?.lowercased() ?? "") else { throw URLError(.unsupportedURL) }
+        let (data, response) = try await URLSession.shared.data(from: url)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let text = String(data: data, encoding: .utf8) else { throw URLError(.badServerResponse) }
+        return try importScript(text: text, name: url.lastPathComponent)
+    }
+
+    @discardableResult
+    func importScript(text: String, name: String = "LX") throws -> LxScript {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw URLError(.cannotParseResponse) }
+        let draft = LxScript(id: UUID(), name: name, text: text, enabled: true)
+        let title = draft.metadata("name")
+        let script = LxScript(id: draft.id, name: title.isEmpty ? name : title, text: text, enabled: true)
+        scripts.append(script)
+        persist()
+        return script
+    }
+
+    func setEnabled(id: UUID, enabled: Bool) {
+        guard let i = scripts.firstIndex(where: { $0.id == id }) else { return }
+        scripts[i].enabled = enabled
+        persist()
+    }
+
+    func delete(id: UUID) {
+        scripts.removeAll { $0.id == id }
+        persist()
+    }
+}
+
+struct LxScriptEngine: Sendable {
+    static let shared = LxScriptEngine()
+    var scripts: [LxScript] {
+        get async { await LxScriptStore.shared.scripts }
+    }
+
+    func resolve(song: Song, quality: String = "320k") async throws -> ResolvedAudio {
+        let active = await scripts.filter(\.enabled)
+        let result = await withTaskGroup(of: ResolvedAudio?.self) { group in
+            var iterator = active.makeIterator()
+            for _ in 0..<4 {
+                guard let script = iterator.next() else { break }
+                group.addTask { await Self.run(script, song, quality) }
+            }
+            for await audio in group {
+                if let audio { group.cancelAll(); return audio as ResolvedAudio? }
+                if !Task.isCancelled, let script = iterator.next() {
+                    group.addTask { await Self.run(script, song, quality) }
+                }
+            }
+            return nil
+        }
+        try Task.checkCancellation()
+        guard let result else { throw URLError(.resourceUnavailable) }
+        return result
+    }
+
+    static func run(_ script: LxScript, _ song: Song, _ quality: String) async -> ResolvedAudio? {
+        let runtime = ScriptRuntime()
+        let value = await withTaskCancellationHandler {
+            await withCheckedContinuation { runtime.start(script, song, quality, $0) }
+        } onCancel: { runtime.finish("") }
+        guard !Task.isCancelled, let url = playableURL(value) else { return nil }
+        return ResolvedAudio(url: url, sourceName: script.name)
+    }
+}
+
+extension Song {
+    var musicInfo: JSONObject {
+        let source: String
+        var types = [[String: String]]()
+        func add(_ type: String, _ hash: String? = nil) {
+            var entry = ["type": type]
+            if let hash, !hash.isEmpty { entry["hash"] = hash }
+            types.append(entry)
+        }
+        switch platform {
+        case .kugou:
+            source = "kg"
+            add("128k", raw["hash"])
+            if let hash = raw["320hash"], !hash.isEmpty { add("320k", hash) }
+            if let hash = raw["sqhash"], !hash.isEmpty { add("flac", hash) }
+        case .kuwo:
+            source = "kw"
+            let formats = raw["N_MINFO"] ?? ""
+            if formats.contains("bitrate:2000") || formats.contains("format:flac") { add("flac") }
+            if formats.contains("bitrate:320") { add("320k") }
+            if formats.contains("bitrate:128") { add("128k") }
+        case .migu:
+            source = "mg"
+            let formats = raw["formats"] ?? ""
+            if formats.contains("LQ") || formats.contains("PQ") { add("128k") }
+            if formats.contains("HQ") { add("320k") }
+            if formats.contains("SQ") { add("flac") }
+        case .netease, .qq:
+            source = platform == .qq ? "tx" : "wy"
+            add("128k"); add("320k"); add("flac")
+        case .bilibili: source = "bilibili"
+        }
+        if types.isEmpty { add("128k") }
+        let seconds = Int(exactly: (duration ?? 0).rounded(.down)) ?? 0
+        var info: JSONObject = ["source": source, "name": title, "singer": artist, "songmid": platformId,
+            "albumName": album ?? "", "albumId": raw["albumId"] ?? "", "types": types, "typeUrl": JSONObject(),
+            "_types": Dictionary(uniqueKeysWithValues: types.map { ($0["type"] ?? "", $0) }),
+            "interval": seconds > 0 ? String(format: "%ld:%02ld", seconds/60, seconds%60) : ""]
+        info["img"] = coverURL?.absoluteString as Any? ?? NSNull()
+        for key in ["hash","copyrightId","contentId"] {
+            if let value = raw[key], !value.isEmpty { info[key] = value }
+        }
+        return info
+    }
+}
+
+// JSContext stays on queue. The lock protects only completion and HTTP cancellation,
+// so the caller can time out even while JavaScript is executing synchronously.
+private final class ScriptRuntime: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "echo.lx.javascript")
+    private var context: JSContext?
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<String, Never>?
+    private var stopped = false
+    private let session = URLSession(configuration: .ephemeral)
+
+    func start(_ script: LxScript, _ song: Song, _ quality: String, _ reply: CheckedContinuation<String, Never>) {
+        lock.lock()
+        if stopped { lock.unlock(); reply.resume(returning: ""); return }
+        continuation = reply
+        lock.unlock()
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { [weak self] in self?.finish("") }
+        queue.async { [self] in evaluate(script, song, quality) }
+    }
+
+    func finish(_ value: String) {
+        lock.lock()
+        if stopped { lock.unlock(); return }
+        stopped = true
+        let reply = continuation
+        continuation = nil
+        lock.unlock()
+        session.invalidateAndCancel()
+        queue.async { [self] in context = nil }
+        reply?.resume(returning: value)
+    }
+
+    private func evaluate(_ script: LxScript, _ song: Song, _ quality: String) {
+        let newContext: JSContext? = JSContext()
+        guard !lock.withLock({ stopped }), let js = newContext else { finish(""); return }
+        context = js
+        let done: @convention(block) (String) -> Void = { [weak self] in self?.finish($0) }
+        let http: @convention(block) (String, Int32) -> Void = { [weak self] in self?.request($0, id: $1) }
+        let delay: @convention(block) (Int32, Double) -> Void = { [weak self] id, ms in
+            self?.queue.asyncAfter(deadline: .now() + min(2, max(0, ms/1000))) { [weak self] in
+                self?.deliver(id, "", true)
+            }
+        }
+        let hash: @convention(block) (String, String) -> String = { digest($0, $1) }
+        let aes: @convention(block) (String, String, String, String) -> String = { encrypt($0, $1, $2, $3) }
+        js.setObject(done, forKeyedSubscript: "__done" as NSString)
+        js.setObject(http, forKeyedSubscript: "__http" as NSString)
+        js.setObject(delay, forKeyedSubscript: "__delay" as NSString)
+        js.setObject(hash, forKeyedSubscript: "__hash" as NSString)
+        js.setObject(aes, forKeyedSubscript: "__aes" as NSString)
+        js.setObject(["name":script.name, "author":script.metadata("author"), "version":script.metadata("version"),
+                      "rawScript":script.text], forKeyedSubscript: "__lxScriptInfo" as NSString)
+        js.evaluateScript(Self.shim)
+        js.evaluateScript(script.text)
+        guard js.exception == nil else { finish(""); return }
+        js.objectForKeyedSubscript("__start")?.call(withArguments: [song.musicInfo, quality])
+        if js.exception != nil { finish("") }
+    }
+
+    private func deliver(_ id: Int32, _ body: String, _ ok: Bool) {
+        context?.objectForKeyedSubscript("__deliver")?.call(withArguments: [id, body, ok])
+    }
+
+    private func request(_ json: String, id: Int32) {
+        guard let input = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? JSONObject,
+              let url = URL(string: input.string("url")), ["http","https"].contains(url.scheme?.lowercased() ?? "") else {
+            queue.async { [weak self] in self?.deliver(id, "Invalid URL", false) }
+            return
+        }
+        let options = input.object("options")
+        let timeout = Double(options.string("timeout")) ?? 5000
+        var request = URLRequest(url: url, timeoutInterval: timeout > 0 ? min(5,timeout/1000) : 5)
+        request.setValue("Mozilla/5.0 (Linux; Android 13; Mobile)", forHTTPHeaderField: "User-Agent")
+        for (key, value) in options.object("headers") { request.setValue(String(describing: value), forHTTPHeaderField: key) }
+        let method = options.string("method").uppercased()
+        if ["POST","PUT","PATCH"].contains(method) {
+            request.httpMethod = method
+            if let form = options["form"] as? JSONObject {
+                request.httpBody = Data(query(form.mapValues { String(describing: $0) }).utf8)
+                request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            } else if let body = options["body"] {
+                if request.value(forHTTPHeaderField: "Content-Type") == nil {
+                    request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+                }
+                if let text = body as? String { request.httpBody = Data(text.utf8) }
+                else { request.httpBody = try? JSONSerialization.data(withJSONObject: body, options: .fragmentsAllowed) }
+            }
+        }
+        session.dataTask(with: request) { [weak self] data, response, error in
+            var message = error?.localizedDescription ?? "HTTP failure"
+            if let http = response as? HTTPURLResponse, let data {
+                var headers = [String:String]()
+                for (key, value) in http.allHeaderFields { headers[String(describing: key).lowercased()] = String(describing: value) }
+                let object: JSONObject = ["statusCode":http.statusCode, "headers":headers, "body":String(decoding:data, as:UTF8.self)]
+                if let bytes = try? JSONSerialization.data(withJSONObject: object) { message = String(decoding:bytes, as:UTF8.self) }
+            }
+            let ok = error == nil && response is HTTPURLResponse && data != nil
+            self?.queue.async { [weak self, message, ok] in self?.deliver(id, message, ok) }
+        }.resume()
+    }
+
+    // Adapted from Echo Android LxShim.kt (GPL-3.0).
+    private static let shim = #"""
+(function () {
+  function noop() {}
+  globalThis.console = { log: noop, info: noop, warn: noop, error: noop, debug: noop, trace: noop };
+  if (typeof globalThis.window === 'undefined') globalThis.window = globalThis;
+  var handler = null, sources = {}, pending = {}, serial = 0;
+  function __lxOnInited(json) { sources = JSON.parse(json).sources || {}; }
+  function __lxOnUpdateAlert() {}
+  function bridge(send) {
+    return new Promise((resolve,reject) => {
+      const id = ++serial;
+      pending[id] = [resolve,reject];
+      send(id);
+    });
+  }
+  function __lxHttp(json) { return bridge(id => __http(json,id)); }
+  function __lxDelay(timer,ms) { return bridge(id => __delay(id,ms)); }
+  globalThis.__deliver = (id,body,ok) => {
+    const pair = pending[id];
+    delete pending[id];
+    if (pair) pair[ok ? 0 : 1](body);
+  };
+  globalThis.__start = (musicInfo,quality) => {
+    const source = musicInfo.source;
+    if (!handler && Object.keys(pending).length) {
+      globalThis.setTimeout(() => __start(musicInfo,quality), 20);
+      return;
+    }
+    if (Object.keys(sources).length && !sources[source]) return __done('');
+    let types = (sources[source] || {}).qualitys;
+    if (!Array.isArray(types) || !types.length) types = ['128k','320k','flac'];
+    const type = types.includes(quality) ? quality : types[types.length-1];
+    __lxResolve(JSON.stringify({source,action:'musicUrl',info:{type,musicInfo}}))
+      .then(json => __done(JSON.parse(json).url || '')).catch(() => __done(''));
+  };
+  function tryParse(text) {
+    if (typeof text !== 'string') return text;
+    try { return JSON.parse(text); } catch (e) { return text; }
+  }
+  function b64encode(str) {
+    var chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    var bytes = unescape(encodeURIComponent(String(str)));
+    var out = '';
+    for (var p = 0; p < bytes.length; p += 3) {
+      var a = bytes.charCodeAt(p);
+      var bb = p + 1 < bytes.length ? bytes.charCodeAt(p + 1) : 0;
+      var c = p + 2 < bytes.length ? bytes.charCodeAt(p + 2) : 0;
+      out += chars[a >> 2] + chars[((a & 3) << 4) | (bb >> 4)] +
+        (p + 1 < bytes.length ? chars[((bb & 15) << 2) | (c >> 6)] : '=') +
+        (p + 2 < bytes.length ? chars[c & 63] : '=');
+    }
+    return out;
+  }
+  function b64decode(b64) {
+    var chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    var clean = String(b64).replace(/[^A-Za-z0-9+/=]/g, '');
+    var bytes = '';
+    for (var p = 0; p < clean.length; p += 4) {
+      var a = chars.indexOf(clean[p]);
+      var bb = chars.indexOf(clean[p + 1]);
+      var c = clean[p + 2] === '=' ? -1 : chars.indexOf(clean[p + 2]);
+      var d = clean[p + 3] === '=' ? -1 : chars.indexOf(clean[p + 3]);
+      bytes += String.fromCharCode((a << 2) | (bb >> 4));
+      if (c >= 0) bytes += String.fromCharCode(((bb & 15) << 4) | (c >> 2));
+      if (d >= 0) bytes += String.fromCharCode(((c & 3) << 6) | d);
+    }
+    if (arguments[1]) return bytes;
+    try { return decodeURIComponent(escape(bytes)); } catch (e) { return bytes; }
+  }
+  // ---- 定时器 polyfill（QuickJS 本身没有 setTimeout，LX 源脚本普遍会用）----
+  // 宿主提供 __lxDelay(id, ms) -> Promise 与 __lxCancelDelay(id)；
+  // 恢复播放时脚本在解析链里调用 setTimeout 曾直接 ReferenceError 全失败
+  var timers = {};
+  var nextTimerId = 1;
+  function scheduleTimer(fn, delay, args, repeat) {
+    if (typeof fn !== 'function') return 0;
+    var ms = Number(delay);
+    if (!isFinite(ms) || ms < 0) ms = 0;
+    var id = nextTimerId++;
+    var state = { active: true, ticks: 0 };
+    timers[id] = state;
+    // 一次性运行时只活几秒：长定时（如 token 刷新）不实际调度，
+    // 否则宿主 delay 协程会拖住脚本加载/校验直到超时
+    if (ms > 5000) return id;
+    function tick() {
+      __lxDelay(id, ms).then(function () {
+        if (!state.active) return;
+        try { fn.apply(null, args); } catch (e) { /* 定时器回调异常不拖垮解析链 */ }
+        if (repeat && state.active && ++state.ticks < 50) tick();
+        else if (!repeat) { state.active = false; delete timers[id]; }
+      }).catch(function () { /* 宿主已取消（clear/运行时关闭） */ });
+    }
+    tick();
+    return id;
+  }
+  function clearTimer(id) {
+    var state = timers[id];
+    if (state) { state.active = false; delete timers[id]; }
+    if (typeof __lxCancelDelay === 'function') __lxCancelDelay(id);
+  }
+  globalThis.setTimeout = function (fn, delay) {
+    return scheduleTimer(fn, delay, Array.prototype.slice.call(arguments, 2), false);
+  };
+  globalThis.setInterval = function (fn, delay) {
+    return scheduleTimer(fn, delay, Array.prototype.slice.call(arguments, 2), true);
+  };
+  globalThis.clearTimeout = clearTimer;
+  globalThis.clearInterval = clearTimer;
+  globalThis.__lxClearAllTimers = function () {
+    Object.keys(timers).forEach(function (key) { clearTimer(Number(key)); });
+  };
+  globalThis.atob = s => b64decode(s,true);
+  var lx = {
+    EVENT_NAMES: { request: 'request', inited: 'inited', updateAlert: 'updateAlert' },
+    env: 'mobile',
+    version: '2.0.0',
+    currentScriptInfo: globalThis.__lxScriptInfo || {},
+    on: function (event, fn) { if (event === 'request') handler = fn; },
+    send: function (event, data) {
+      if (event === 'inited') __lxOnInited(JSON.stringify(data || {}));
+      else if (event === 'updateAlert') __lxOnUpdateAlert(JSON.stringify(data || {}));
+    },
+    request: function (url, options, callback) {
+      if (typeof options === 'function') { callback = options; options = {}; }
+      options = options || {};
+      __lxHttp(JSON.stringify({ url: url, options: options }))
+        .then(function (respJson) {
+          var resp = JSON.parse(respJson);
+          var body = tryParse(resp.body);
+          callback(null, { statusCode: resp.statusCode, headers: resp.headers || {}, body: body }, body);
+        })
+        .catch(function (err) {
+          callback(err && err.message ? err : new Error(String(err)), null, null);
+        });
+      return function () {};
+    },
+    utils: {
+      buffer: {
+        from: function (str, encoding) {
+          if (encoding === 'base64') return b64decode(str);
+          return String(str);
+        },
+        bufToString: function (buf, encoding) {
+          if (encoding === 'base64') return buf.base64 || b64encode(buf);
+          if (encoding === 'hex') return Array.from(String(buf), c => (c.charCodeAt(0) & 0xff).toString(16).padStart(2,'0')).join('');
+          return String(buf);
+        }
+      },
+      crypto: {
+        md5: s => __hash('md5',String(s)),
+        sha1: s => __hash('sha1',String(s)),
+        sha256: s => __hash('sha256',String(s)),
+        sha384: s => __hash('sha384',String(s)),
+        sha512: s => __hash('sha512',String(s)),
+        aesEncrypt: function(data, mode, key, iv) {
+          const encoded = __aes(String(data), String(mode), String(key), iv || '');
+          if (!encoded) throw Error('Invalid AES parameters');
+          return {base64:encoded, toString:()=>atob(encoded)};
+        },
+        rsaEncrypt: function () { throw new Error('rsaEncrypt not supported in Echo'); }
+      },
+      zlib: {
+        inflate: function () { throw new Error('zlib not supported in Echo'); },
+        deflate: function () { throw new Error('zlib not supported in Echo'); }
+      }
+    }
+  };
+  globalThis.lx = lx;
+  globalThis.__lxResolve = function (payloadJson) {
+    if (!handler) return Promise.reject(new Error('源脚本未注册 request 处理器'));
+    var payload = JSON.parse(payloadJson);
+    return Promise.resolve()
+      .then(function () { return handler(payload); })
+      .then(function (result) {
+        if (typeof result === 'string') return JSON.stringify({ url: result });
+        if (result && typeof result.url === 'string') return JSON.stringify(result);
+        if (result && typeof result.lyric === 'string') return JSON.stringify(result);
+        return JSON.stringify({ url: '' });
+      });
+  };
+})();
+"""#
+}

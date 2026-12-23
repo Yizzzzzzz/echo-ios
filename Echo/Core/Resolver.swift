@@ -1,0 +1,230 @@
+import Foundation
+
+func playableURL(_ raw: String) -> URL? {
+    let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    let prompt = #"(?:/|[?&])(?:vip[_-]?(?:prompt|tip|notice)|member[_-]?prompt|(?:is_try|is_trial|preview)=1)(?:[./?&#]|$)"#
+    guard let url = URL(string: value), ["http","https"].contains(url.scheme?.lowercased() ?? ""),
+          !(url.host ?? "").isEmpty, value.range(of: prompt, options: [.regularExpression,.caseInsensitive]) == nil else { return nil }
+    return url
+}
+
+enum RaceDecision: Equatable {
+    case waitForResult, startGD, winner, exhausted
+
+    static func next(success: Bool, remaining: Int, elapsed: Bool, gdStarted: Bool) -> Self {
+        if success { return .winner }
+        if !gdStarted && (elapsed || remaining == 0) { return .startGD }
+        return remaining == 0 ? .exhausted : .waitForResult
+    }
+}
+
+enum ScriptLane {
+    case cross, regular
+
+    static func next(occupied: Int, searching: Bool, cross: Bool, regular: Bool, burst: Int) -> Self? {
+        guard occupied < 4 else { return nil }
+        if cross && (!regular || burst < 3) { return .cross }
+        if regular && (occupied < 3 || !searching || cross) { return .regular }
+        return nil
+    }
+}
+
+private enum Event: Sendable {
+    case timer, candidates([Song]), script(ResolvedAudio?), direct(ResolvedAudio?), gd(ResolvedAudio?)
+}
+
+struct Resolver: Sendable {
+    var search = SearchClient()
+    var engine = LxScriptEngine.shared
+    var gd = GdMusic.shared
+
+    func resolve(_ song: Song, quality: String = "320k") async throws -> ResolvedAudio {
+        try await withThrowingTaskGroup(of: ResolvedAudio.self) { group in
+            group.addTask {
+                try await Task.sleep(for: .seconds(25))
+                throw URLError(.timedOut)
+            }
+            group.addTask {
+                if song.platform == .bilibili {
+                    guard let audio = try await direct(song) else { throw URLError(.resourceUnavailable) }
+                    return audio
+                }
+                if let audio = try? await direct(song) { return audio }
+                try Task.checkCancellation()
+                guard let audio = await race(song, quality) else {
+                    try Task.checkCancellation()
+                    throw URLError(.resourceUnavailable)
+                }
+                return audio
+            }
+            defer { group.cancelAll() }
+            guard let first = try await group.next() else { throw CancellationError() }
+            try Task.checkCancellation()
+            return first
+        }
+    }
+
+    private func race(_ song: Song, _ quality: String) async -> ResolvedAudio? {
+        let scripts = await engine.scripts.filter(\.enabled)
+        return await withTaskGroup(of: Event.self) { group in
+            defer { group.cancelAll() }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(3))
+                return .timer
+            }
+            var pending = 0, occupied = 0, burst = 0
+            var gdStarted = false
+            let platforms: [Platform] = [.kugou,.kuwo,.netease,.migu]
+            for platform in platforms where platform != song.platform && (!scripts.isEmpty || platform == .kugou || platform == .netease) {
+                pending += 1
+                group.addTask {
+                    let results = try? await search.search(platform: platform, keyword: song.title + " " + song.artist, includeCovers: false)
+                    return .candidates(Self.rank(song, results ?? []))
+                }
+            }
+            // Only running jobs count toward pending. A queued job always has a running predecessor.
+            var searching = pending
+            var regular = scripts[...]
+            var cross = [(Song,LxScript)]()
+            var elapsed = false
+            var audio: ResolvedAudio?
+            while !Task.isCancelled {
+                while audio == nil, let lane = ScriptLane.next(occupied: occupied, searching: searching > 0,
+                                                               cross: !cross.isEmpty, regular: !regular.isEmpty, burst: burst) {
+                    let job: (Song,LxScript)
+                    if lane == .cross {
+                        job = cross.removeFirst()
+                        if !regular.isEmpty { burst += 1 }
+                    } else {
+                        job = (song,regular.removeFirst())
+                        burst = 0
+                    }
+                    occupied += 1
+                    pending += 1
+                    group.addTask { .script(await LxScriptEngine.run(job.1, job.0, quality)) }
+                }
+                switch RaceDecision.next(success: audio != nil, remaining: pending, elapsed: elapsed, gdStarted: gdStarted) {
+                case .winner: return audio
+                case .exhausted: return nil
+                case .startGD:
+                    gdStarted = true
+                    pending += 1
+                    group.addTask { .gd(await gd.resolve(song)) }
+                case .waitForResult: break
+                }
+                guard let event = await group.next() else { return nil }
+                switch event {
+                case .timer: elapsed = true
+                case .gd(let result), .direct(let result): pending -= 1; audio = result
+                case .script(let result): pending -= 1; occupied -= 1; audio = result
+                case .candidates(let candidates):
+                    searching -= 1
+                    pending -= 1
+                    for candidate in candidates where candidate.platform == .kugou || candidate.platform == .netease {
+                        pending += 1
+                        group.addTask { .direct(try? await direct(candidate)) }
+                    }
+                    for script in scripts { cross += candidates.map { ($0,script) } }
+                }
+            }
+            return nil
+        }
+    }
+
+    static func rank(_ song: Song, _ candidates: [Song]) -> [Song] {
+        func clean(_ text: String) -> String { text.lowercased().filter { $0.isLetter || $0.isNumber } }
+        func base(_ text: String) -> String {
+            let suffix = #"(?:\s*(?:[(（【\[]|[-–—])\s*(?:live(?: ?版|\s+(?:at|in|from)\s+.+)?|现场版?|.*演唱会(?:现场)?版?|录音室版|studio version|《[^》]+》(?:第.+期)?|.+第[零一二三四五六七八九十0-9]+期)\s*[)）】\]]?\s*)+$"#
+            return clean(text.replacingOccurrences(of: suffix, with: "", options: [.regularExpression,.caseInsensitive]))
+        }
+        func tokens(_ text: String) -> Set<String> {
+            Set(text.lowercased().components(separatedBy: CharacterSet(charactersIn: "/、,，&;；")).map {
+                clean($0.replacingOccurrences(of: #" (feat|ft\.).*"#, with: "", options: .regularExpression))
+            }.filter { !$0.isEmpty })
+        }
+        let title = clean(song.title), artists = tokens(song.artist)
+        guard !title.isEmpty, !artists.isEmpty else { return [] }
+        var ranked = [(Song,Int,Double)]()
+        for candidate in candidates {
+            let exact = title == clean(candidate.title)
+            let other = tokens(candidate.artist)
+            guard exact || base(song.title) == base(candidate.title), !other.isEmpty,
+                  artists.isSubset(of: other) || other.isSubset(of: artists) else { continue }
+            var difference = Double.infinity
+            if let a = song.duration, let b = candidate.duration, a > 0, b > 0 {
+                difference = abs(a.rounded(.down) - b.rounded(.down))
+                if difference > 30 { continue }
+            }
+            ranked.append((candidate, (exact ? 2 : 0) + (artists == other ? 1 : 0), difference))
+        }
+        return ranked.sorted { $0.1 == $1.1 ? $0.2 < $1.2 : $0.1 > $1.1 }.prefix(3).map { $0.0 }
+    }
+
+    private func direct(_ song: Song) async throws -> ResolvedAudio? {
+        let id = encoded(song.platformId)
+        func result(_ value: String, seconds: Double = 0) -> ResolvedAudio? {
+            let expected = song.duration ?? 0
+            if expected >= 60 && seconds > 0 && seconds < expected * 0.6 { return nil }
+            guard let url = playableURL(value) else { return nil }
+            return ResolvedAudio(url: url, sourceName: song.platform.displayName)
+        }
+        switch song.platform {
+        case .netease:
+            // TODO: support Android's authenticated EAPI v1 session. Phase 1 uses the public player endpoint.
+            let root = try await search.get("https://music.163.com/api/song/enhance/player/url?ids=%5B\(id)%5D&br=320000",
+                                            headers: ["Referer":"https://music.163.com/"], timeout: 5)
+            guard let item = root.rows("data").first, item.string("code") == "200",
+                  item["freeTrialInfo"] == nil || item["freeTrialInfo"] is NSNull,
+                  item.string("isTrial") != "1" else { return nil }
+            return result(item.string("url"), seconds: (Double(item.string("time")) ?? 0)/1000)
+        case .bilibili:
+            let view = try await search.get("https://api.bilibili.com/x/web-interface/view?bvid=" + id, headers: SearchClient.biliHeaders)
+            let cid = view.object("data").string("cid")
+            guard !cid.isEmpty else { return nil }
+            let data = try await search.bili("player/wbi/playurl", params: [
+                "bvid":song.platformId, "cid":cid, "fnval":"16", "qn":"80", "fourk":"1"])
+            let streams = data.object("dash").rows("audio").sorted {
+                (Int($0.string("bandwidth")) ?? 0) > (Int($1.string("bandwidth")) ?? 0)
+            }
+            for stream in streams {
+                if let audio = result(stream.string("baseUrl")) ?? result(stream.string("base_url")) { return audio }
+            }
+            return nil
+        case .kugou:
+            for (type,field) in [("320","320hash"),("128","hash")] {
+                guard let hash = song.raw[field], !hash.isEmpty else { continue }
+                try Task.checkCancellation()
+                guard let root = try? await kugou(song, hash, type), root.string("status") == "1",
+                      ["","0"].contains(root.string("error_code")), root.string("is_free_part") != "1" else { continue }
+                let time = Double(root.string("timeLength")) ?? Double(root.string("timelength")) ?? 0
+                for key in ["url","backup_url"] {
+                    let urls = root[key] as? [String] ?? [root.string(key)]
+                    for url in urls {
+                        if let audio = result(url, seconds: time > 10000 ? time/1000 : time) { return audio }
+                    }
+                }
+            }
+            return nil
+        default: return nil
+        }
+    }
+
+    private func kugou(_ song: Song, _ hash: String, _ quality: String) async throws -> JSONObject {
+        // Android's temporary identity path avoids registering Android device details on iOS.
+        let dfid = "-", mid = lxMD5(dfid), time = String(Int(Date().timeIntervalSince1970))
+        let album = song.raw["albumId"] ?? ""
+        var params = ["album_id":album.isEmpty ? "0" : album, "area_code":"1", "hash":hash,
+            "ssa_flag":"is_fromtrack", "version":"11430", "page_id":"151369488", "quality":quality,
+            "album_audio_id":Int64(song.platformId) == nil ? "0" : song.platformId,
+            "behavior":"play", "pid":"2", "cmd":"26", "pidversion":"3001", "IsFreePart":"0",
+            "cdnBackup":"1", "module":"", "clienttime":time, "appid":"3116", "clientver":"11440",
+            "dfid":dfid, "mid":mid, "uuid":lxMD5(dfid + mid), "userid":"0",
+            "key":lxMD5(hash + "57ae12eb6890223e355ccfcb74f4f34d3116" + mid + "0")]
+        let salt = "LnT6xpN3khm36zse0QzvmgTZ3waWdRSA"
+        let pairs = params.keys.sorted().map { $0 + "=" + (params[$0] ?? "") }.joined()
+        params["signature"] = lxMD5(salt + pairs + salt)
+        return try await search.get("https://gateway.kugou.com/v5/url?" + query(params), headers: [
+            "x-router":"tracker.kugou.com", "dfid":dfid, "clienttime":time, "mid":mid,
+            "User-Agent":"Android12-1070-11440-130-0-NetMusic-wifi"], timeout: 5)
+    }
+}
