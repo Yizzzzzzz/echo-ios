@@ -29,5 +29,5 @@ jobs:
         if: failure()
         env: {GH_TOKEN: "${{ github.token }}"}
         run: |
-          { echo "Build failed for $(git rev-parse HEAD)"; echo '```'; tail -c 50000 build.log 2>/dev/null || echo "no build.log (failed before build step)"; echo '```'; } > issue-body.md
+          { echo "Build failed for $(git rev-parse HEAD)"; echo '```'; grep -E 'error:|BUILD FAILED|warning:' build.log | head -n 100; tail -c 20000 build.log 2>/dev/null || echo "no build.log (failed before build step)"; echo '```'; } > issue-body.md
           gh issue create --title "IPA build failed $(git rev-parse --short HEAD)" --body-file issue-body.md
