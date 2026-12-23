@@ -48,7 +48,7 @@ struct SleepTimerSheet: View {
                     Stepper("自定义 \(minutes) 分钟", value: $minutes, in: 1...720)
                     Button("\(minutes) 分钟后暂停") { start(minutes) }
                 }
-                Section("按曲目") {
+                Section {
                     Button("播完当前歌曲") {
                         player.setSleepTimer(.tracks(1))
                         dismiss()
@@ -62,6 +62,8 @@ struct SleepTimerSheet: View {
                         player.setSleepTimer(.tracks(tracks))
                         dismiss()
                     }
+                } header: {
+                    Text("按曲目")
                 } footer: {
                     Text("从当前歌曲算起。仅自然播放结束计数，手动切歌不计。")
                 }
