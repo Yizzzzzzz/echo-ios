@@ -6,6 +6,8 @@ struct EchoApp: App {
     @StateObject private var themeManager = ThemeManager()
     @StateObject private var libraryStore = LibraryStore()
     @StateObject private var playerManager = AudioPlayerManager()
+    @StateObject private var downloadStore = DownloadStore()
+    @StateObject private var localMusicStore = LocalMusicStore()
 
     var body: some Scene {
         WindowGroup {
@@ -13,9 +15,13 @@ struct EchoApp: App {
                 .environmentObject(themeManager)
                 .environmentObject(libraryStore)
                 .environmentObject(playerManager)
+                .environmentObject(downloadStore)
+                .environmentObject(localMusicStore)
                 .tint(themeManager.current.accentColor)
                 .onAppear {
                     playerManager.attachLibraryStore(libraryStore)
+                    playerManager.attachDownloadStore(downloadStore)
+                    playerManager.attachLocalMusicStore(localMusicStore)
                 }
         }
     }

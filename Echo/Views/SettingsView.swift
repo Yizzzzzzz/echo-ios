@@ -50,9 +50,17 @@ struct SettingsView: View {
         switch title {
         case "自定义音源":
             NavigationLink { AudioSourcesView() } label: { label }
+        case "音质设置":
+            NavigationLink { QualitySettingsView() } label: { label }
         case "主题设置":
             NavigationLink { ThemeSettings() } label: { label }
-        case "第三方平台登录", "下载管理", "一起听", "歌词":
+        case "下载管理":
+            NavigationLink { DownloadsView() } label: { label }
+        case "存储与缓存":
+            NavigationLink { StorageSettingsView() } label: { label }
+        case "备份与恢复":
+            NavigationLink { CloudSyncView() } label: { label }
+        case "第三方平台登录", "一起听", "歌词":
             NavigationLink { PendingSettings(title: title) } label: { label }
         default:
             HStack {
@@ -69,6 +77,7 @@ struct PendingSettings: View {
     let title: String
 
     var fromPlayer = false
+    @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var theme: ThemeManager
 
     var body: some View {
@@ -117,15 +126,17 @@ struct PendingSettings: View {
                     Text("重置唯一身份标识符")
                 }
             case "歌词":
-                Toggle("优先使用逐词歌词", isOn: .constant(false)).disabled(true)
+                Toggle("优先逐字歌词", isOn: $player.preferWordLyrics)
             default:
                 EmptyView()
             }
         }
         .scrollContentBackground(.hidden).background(theme.current.palette.background)
         .safeAreaInset(edge: .top, spacing: 0) {
-            Text("敬请期待").font(.subheadline).foregroundStyle(theme.current.palette.onSurfaceVariant)
-                .frame(maxWidth: .infinity).padding(.vertical, 8)
+            if title != "歌词" {
+                Text("敬请期待").font(.subheadline).foregroundStyle(theme.current.palette.onSurfaceVariant)
+                    .frame(maxWidth: .infinity).padding(.vertical, 8)
+            }
         }
         .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
     }

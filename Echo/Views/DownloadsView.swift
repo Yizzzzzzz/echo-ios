@@ -1,0 +1,123 @@
+import SwiftUI
+
+@MainActor
+struct DownloadsView: View {
+    @EnvironmentObject private var downloads: DownloadStore
+    @EnvironmentObject private var library: LibraryStore
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var theme: ThemeManager
+    @State private var query = ""
+    @State private var clearing = false
+
+    private var filteredDownloaded: [DownloadItem] {
+        let all = downloads.downloadedItems
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return all }
+        return all.filter { item in
+            let display = library.displaySong(item.song)
+            return display.title.localizedCaseInsensitiveContains(q)
+                || display.artist.localizedCaseInsensitiveContains(q)
+                || (display.album?.localizedCaseInsensitiveContains(q) ?? false)
+        }
+    }
+
+    var body: some View {
+        List {
+            Section {
+                LabeledContent("已下载歌曲", value: "\(downloads.downloadedItems.count) 首")
+                LabeledContent("占用空间", value: ByteCountFormatter.string(fromByteCount: downloads.totalDownloadedSize, countStyle: .file))
+                NavigationLink("下载音质") { QualitySettingsView() }
+            }
+
+            if !downloads.activeItems.isEmpty {
+                Section("下载队列 (\(downloads.activeItems.count))") {
+                    ForEach(downloads.activeItems) { item in
+                        activeRow(item)
+                    }
+                }
+            }
+
+            Section("已下载") {
+                if filteredDownloaded.isEmpty {
+                    Text(query.isEmpty ? "暂无已下载歌曲" : "没有匹配的已下载歌曲")
+                        .foregroundStyle(.secondary)
+                }
+                let songs = filteredDownloaded.map(\.song)
+                ForEach(filteredDownloaded) { item in
+                    SongRowView(song: item.song, isCurrent: player.currentSong?.id == item.song.id) {
+                        player.play(song: item.song, in: songs)
+                    }
+                    .swipeActions {
+                        Button("删除", role: .destructive) {
+                            downloads.deleteDownloaded(songId: item.id)
+                        }
+                    }
+                }
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(theme.current.palette.background)
+        .searchable(text: $query, prompt: "搜索已下载的歌曲")
+        .navigationTitle("下载管理")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if !downloads.downloadedItems.isEmpty {
+                Button("清空已下载") { clearing = true }
+            }
+        }
+        .confirmationDialog("清空全部已下载歌曲？", isPresented: $clearing) {
+            Button("清空", role: .destructive) { downloads.clearAllDownloaded() }
+        }
+    }
+
+    private func activeRow(_ item: DownloadItem) -> some View {
+        let display = library.displaySong(item.song)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(display.title).font(.body.weight(.medium)).lineLimit(1)
+                    Text(statusText(item)).font(.caption).foregroundStyle(item.status == .failed ? .red : .secondary)
+                }
+                Spacer()
+                HStack(spacing: 12) {
+                    switch item.status {
+                    case .downloading, .resolving, .queued:
+                        Button { downloads.pause(songId: item.id) } label: {
+                            Image(systemName: "pause.circle")
+                        }
+                    case .paused:
+                        Button { downloads.resume(songId: item.id) } label: {
+                            Image(systemName: "play.circle")
+                        }
+                    case .failed:
+                        Button { downloads.retry(songId: item.id) } label: {
+                            Image(systemName: "arrow.clockwise.circle")
+                        }
+                    case .completed:
+                        EmptyView()
+                    }
+                    Button(role: .destructive) { downloads.cancel(songId: item.id) } label: {
+                        Image(systemName: "xmark.circle")
+                    }
+                }
+                .buttonStyle(.borderless)
+                .font(.title3)
+            }
+            if item.status == .downloading || item.status == .paused {
+                ProgressView(value: item.progress)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func statusText(_ item: DownloadItem) -> String {
+        switch item.status {
+        case .queued: return "等待下载 · \(item.quality)"
+        case .resolving: return "解析链接中…"
+        case .downloading: return "下载中 \(Int(item.progress * 100))% · \(item.quality)"
+        case .paused: return "已暂停 \(Int(item.progress * 100))%"
+        case .failed: return "失败：\(item.errorMessage ?? "未知错误")"
+        case .completed: return "已完成"
+        }
+    }
+}

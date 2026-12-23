@@ -1,0 +1,455 @@
+import Foundation
+import Combine
+import CryptoKit
+
+enum DownloadStatus: String, Codable, Equatable, Sendable {
+    case queued
+    case resolving
+    case downloading
+    case paused
+    case completed
+    case failed
+}
+
+struct DownloadItem: Identifiable, Codable, Equatable, Sendable {
+    var id: String { song.id }
+    let song: Song
+    var status: DownloadStatus
+    var progress: Double
+    var fileSize: Int64
+    var filename: String?
+    var quality: String
+    var errorMessage: String?
+    var addedAt: Date
+    var completedAt: Date?
+}
+
+/// Pure scheduling helper for unit testing max-concurrency queue decisions.
+enum DownloadQueuePlanner {
+    static func nextToStart(items: [DownloadItem], maxConcurrent: Int) -> [String] {
+        let activeCount = items.filter { $0.status == .resolving || $0.status == .downloading }.count
+        let available = max(0, maxConcurrent - activeCount)
+        guard available > 0 else { return [] }
+        return items
+            .filter { $0.status == .queued }
+            .sorted { $0.addedAt < $1.addedAt }
+            .prefix(available)
+            .map(\.id)
+    }
+}
+
+private final class DownloadSessionDelegate: NSObject, URLSessionDownloadDelegate {
+    var onProgress: ((Int, Int64, Int64) -> Void)?
+    var onFinished: ((Int, URL, URLResponse?) -> Void)?
+    var onError: ((Int, Error) -> Void)?
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        onProgress?(downloadTask.taskIdentifier, totalBytesWritten, totalBytesExpectedToWrite)
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {
+        // Move to a temporary file immediately because iOS deletes `location` once this delegate returns.
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        do {
+            try FileManager.default.moveItem(at: location, to: temp)
+            onFinished?(downloadTask.taskIdentifier, temp, downloadTask.response)
+        } catch {
+            onError?(downloadTask.taskIdentifier, error)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            onError?(task.taskIdentifier, error)
+        }
+    }
+}
+
+@MainActor
+final class DownloadStore: ObservableObject {
+    static let maxConcurrent = 3
+
+    @Published private(set) var items: [DownloadItem] = []
+
+    let directory: URL
+    private let resumeDir: URL
+    private let indexURL: URL
+    private let resolver = Resolver()
+    private let delegate = DownloadSessionDelegate()
+    private lazy var session: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.waitsForConnectivity = true
+        return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+    }()
+
+    private var activeTasks: [String: URLSessionDownloadTask] = [:]
+    private var taskIdToSongId: [Int: String] = [:]
+    private var resolveTasks: [String: Task<Void, Never>] = [:]
+
+    init(directory: URL? = nil) {
+        let fm = FileManager.default
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
+        let base = directory ?? docs.appendingPathComponent("Downloads", isDirectory: true)
+        self.directory = base
+        self.resumeDir = base.appendingPathComponent("Resume", isDirectory: true)
+        self.indexURL = base.appendingPathComponent("downloads.json")
+        try? fm.createDirectory(at: base, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: resumeDir, withIntermediateDirectories: true)
+
+        delegate.onProgress = { [weak self] taskId, written, expected in
+            Task { @MainActor [weak self] in
+                self?.handleProgress(taskId: taskId, written: written, expected: expected)
+            }
+        }
+        delegate.onFinished = { [weak self] taskId, tempURL, response in
+            Task { @MainActor [weak self] in
+                self?.handleFinished(taskId: taskId, tempURL: tempURL, response: response)
+            }
+        }
+        delegate.onError = { [weak self] taskId, error in
+            Task { @MainActor [weak self] in
+                self?.handleError(taskId: taskId, error: error)
+            }
+        }
+
+        restore()
+    }
+
+    var downloadedItems: [DownloadItem] {
+        items.filter { $0.status == .completed }
+            .sorted { ($0.completedAt ?? $0.addedAt) > ($1.completedAt ?? $1.addedAt) }
+    }
+
+    var activeItems: [DownloadItem] {
+        items.filter { $0.status != .completed }
+            .sorted { $0.addedAt > $1.addedAt }
+    }
+
+    var totalDownloadedSize: Int64 {
+        downloadedItems.reduce(0) { $0 + $1.fileSize }
+    }
+
+    func item(for songId: String) -> DownloadItem? {
+        items.first { $0.id == songId }
+    }
+
+    func isDownloaded(_ songId: String) -> Bool {
+        localFileURL(for: songId) != nil
+    }
+
+    func localFileURL(for songId: String) -> URL? {
+        guard let item = items.first(where: { $0.id == songId && $0.status == .completed }),
+              let filename = item.filename else { return nil }
+        let url = directory.appendingPathComponent(filename)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    func enqueue(_ song: Song, quality: AudioQuality = QualitySettings.downloadQuality) {
+        if let existing = items.first(where: { $0.id == song.id }) {
+            if existing.status == .failed || existing.status == .paused {
+                resume(songId: song.id)
+            }
+            return
+        }
+        let item = DownloadItem(
+            song: song,
+            status: .queued,
+            progress: 0,
+            fileSize: 0,
+            filename: nil,
+            quality: quality.rawValue,
+            errorMessage: nil,
+            addedAt: Date(),
+            completedAt: nil
+        )
+        items.insert(item, at: 0)
+        persist()
+        pumpQueue()
+    }
+
+    func enqueueBatch(_ songs: [Song], quality: AudioQuality = QualitySettings.downloadQuality) {
+        var added = false
+        for song in songs {
+            if items.contains(where: { $0.id == song.id }) { continue }
+            let item = DownloadItem(
+                song: song,
+                status: .queued,
+                progress: 0,
+                fileSize: 0,
+                filename: nil,
+                quality: quality.rawValue,
+                errorMessage: nil,
+                addedAt: Date(),
+                completedAt: nil
+            )
+            items.append(item)
+            added = true
+        }
+        if added {
+            persist()
+            pumpQueue()
+        }
+    }
+
+    func pause(songId: String) {
+        guard let idx = items.firstIndex(where: { $0.id == songId }) else { return }
+        resolveTasks[songId]?.cancel()
+        resolveTasks.removeValue(forKey: songId)
+
+        if let task = activeTasks.removeValue(forKey: songId) {
+            taskIdToSongId.removeValue(forKey: task.taskIdentifier)
+            let resumeFile = resumeURL(for: songId)
+            task.cancel { [weak self] data in
+                guard let data else { return }
+                Task { @MainActor in
+                    guard let self,
+                          self.items.first(where: { $0.id == songId })?.status == .paused else { return }
+                    try? data.write(to: resumeFile, options: .atomic)
+                }
+            }
+        }
+        if items[idx].status != .completed {
+            items[idx].status = .paused
+            items[idx].errorMessage = nil
+            persist()
+            pumpQueue()
+        }
+    }
+
+    func resume(songId: String) {
+        guard let idx = items.firstIndex(where: { $0.id == songId }) else { return }
+        guard items[idx].status == .paused || items[idx].status == .failed else { return }
+        items[idx].status = .queued
+        items[idx].errorMessage = nil
+        persist()
+        pumpQueue()
+    }
+
+    func retry(songId: String) {
+        try? FileManager.default.removeItem(at: resumeURL(for: songId))
+        resume(songId: songId)
+    }
+
+    func cancel(songId: String) {
+        resolveTasks[songId]?.cancel()
+        resolveTasks.removeValue(forKey: songId)
+        if let task = activeTasks.removeValue(forKey: songId) {
+            taskIdToSongId.removeValue(forKey: task.taskIdentifier)
+            task.cancel()
+        }
+        try? FileManager.default.removeItem(at: resumeURL(for: songId))
+        if let idx = items.firstIndex(where: { $0.id == songId }) {
+            if let filename = items[idx].filename {
+                try? FileManager.default.removeItem(at: directory.appendingPathComponent(filename))
+            }
+            items.remove(at: idx)
+            persist()
+            pumpQueue()
+        }
+    }
+
+    func deleteDownloaded(songId: String) {
+        cancel(songId: songId)
+    }
+
+    func clearAllDownloaded() {
+        let completedIds = downloadedItems.map(\.id)
+        for id in completedIds {
+            if let idx = items.firstIndex(where: { $0.id == id }) {
+                if let filename = items[idx].filename {
+                    try? FileManager.default.removeItem(at: directory.appendingPathComponent(filename))
+                }
+                items.remove(at: idx)
+            }
+        }
+        persist()
+    }
+
+    @discardableResult
+    func sweepOrphans() -> Int64 {
+        let fm = FileManager.default
+        guard let contents = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles]) else {
+            return 0
+        }
+        let known = Set(items.compactMap(\.filename)).union(["downloads.json", "Resume"])
+        var freed: Int64 = 0
+        for url in contents where !known.contains(url.lastPathComponent) {
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+            if (try? fm.removeItem(at: url)) != nil {
+                freed += size
+            }
+        }
+        return freed
+    }
+
+    // MARK: - Queue Execution
+
+    private func pumpQueue() {
+        let toStart = DownloadQueuePlanner.nextToStart(items: items, maxConcurrent: Self.maxConcurrent)
+        for songId in toStart {
+            startDownload(songId: songId)
+        }
+    }
+
+    private func startDownload(songId: String) {
+        guard let idx = items.firstIndex(where: { $0.id == songId }) else { return }
+
+        // If resume data exists, resume directly without re-resolving.
+        let rURL = resumeURL(for: songId)
+        if let resumeData = try? Data(contentsOf: rURL), !resumeData.isEmpty {
+            try? FileManager.default.removeItem(at: rURL)
+            let task = session.downloadTask(withResumeData: resumeData)
+            items[idx].status = .downloading
+            activeTasks[songId] = task
+            taskIdToSongId[task.taskIdentifier] = songId
+            persist()
+            task.resume()
+            return
+        }
+
+        let song = items[idx].song
+        let quality = items[idx].quality
+        items[idx].status = .resolving
+        persist()
+
+        resolveTasks[songId] = Task { [weak self, resolver] in
+            do {
+                let resolved = try await resolver.resolve(song, quality: quality)
+                guard !Task.isCancelled, let self else { return }
+                self.resolveTasks.removeValue(forKey: songId)
+                guard let i = self.items.firstIndex(where: { $0.id == songId }),
+                      self.items[i].status == .resolving else { return }
+                let task = self.session.downloadTask(with: resolved.url)
+                self.items[i].status = .downloading
+                self.activeTasks[songId] = task
+                self.taskIdToSongId[task.taskIdentifier] = songId
+                self.persist()
+                task.resume()
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                self.resolveTasks.removeValue(forKey: songId)
+                if let i = self.items.firstIndex(where: { $0.id == songId }) {
+                    self.items[i].status = .failed
+                    self.items[i].errorMessage = error.localizedDescription
+                    self.persist()
+                    self.pumpQueue()
+                }
+            }
+        }
+    }
+
+    private func handleProgress(taskId: Int, written: Int64, expected: Int64) {
+        guard let songId = taskIdToSongId[taskId],
+              let idx = items.firstIndex(where: { $0.id == songId }) else { return }
+        if expected > 0 {
+            items[idx].progress = min(1, max(0, Double(written) / Double(expected)))
+            items[idx].fileSize = expected
+        }
+    }
+
+    private func handleFinished(taskId: Int, tempURL: URL, response: URLResponse?) {
+        guard let songId = taskIdToSongId.removeValue(forKey: taskId) else {
+            try? FileManager.default.removeItem(at: tempURL)
+            return
+        }
+        activeTasks.removeValue(forKey: songId)
+        guard let idx = items.firstIndex(where: { $0.id == songId }) else {
+            try? FileManager.default.removeItem(at: tempURL)
+            return
+        }
+
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            try? FileManager.default.removeItem(at: tempURL)
+            items[idx].status = .failed
+            items[idx].errorMessage = "下载失败（HTTP \(http.statusCode)）"
+            persist()
+            pumpQueue()
+            return
+        }
+        let ext = Self.fileExtension(response: response, quality: items[idx].quality)
+        let filename = CacheStore.safeFilename(songId: songId, ext: ext)
+        let dest = directory.appendingPathComponent(filename)
+        let fm = FileManager.default
+        do {
+            if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
+            try fm.moveItem(at: tempURL, to: dest)
+            let size = ((try? fm.attributesOfItem(atPath: dest.path))?[.size] as? NSNumber)?.int64Value ?? 0
+            items[idx].status = .completed
+            items[idx].progress = 1
+            items[idx].fileSize = size
+            items[idx].filename = filename
+            items[idx].completedAt = Date()
+            items[idx].errorMessage = nil
+        } catch {
+            try? fm.removeItem(at: tempURL)
+            items[idx].status = .failed
+            items[idx].errorMessage = error.localizedDescription
+        }
+        persist()
+        pumpQueue()
+    }
+
+    private func handleError(taskId: Int, error: Error) {
+        guard let songId = taskIdToSongId.removeValue(forKey: taskId) else { return }
+        activeTasks.removeValue(forKey: songId)
+        let nsError = error as NSError
+        if nsError.code == NSURLErrorCancelled { return }
+        if let resumeData = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data {
+            try? resumeData.write(to: resumeURL(for: songId), options: .atomic)
+        }
+        if let idx = items.firstIndex(where: { $0.id == songId }) {
+            items[idx].status = .failed
+            items[idx].errorMessage = error.localizedDescription
+            persist()
+            pumpQueue()
+        }
+    }
+
+    // MARK: - Persistence
+
+    private func resumeURL(for songId: String) -> URL {
+        let hash = SHA256.hash(data: Data(songId.utf8)).map { String(format: "%02x", $0) }.joined()
+        return resumeDir.appendingPathComponent("\(hash).resume")
+    }
+
+    private func persist() {
+        if let data = try? JSONEncoder().encode(items) {
+            try? data.write(to: indexURL, options: .atomic)
+        }
+    }
+
+    private func restore() {
+        guard let data = try? Data(contentsOf: indexURL),
+              var decoded = try? JSONDecoder().decode([DownloadItem].self, from: data) else { return }
+        let fm = FileManager.default
+        for i in decoded.indices {
+            if decoded[i].status == .downloading || decoded[i].status == .resolving {
+                decoded[i].status = .paused
+            } else if decoded[i].status == .completed {
+                if let name = decoded[i].filename,
+                   !fm.fileExists(atPath: directory.appendingPathComponent(name).path) {
+                    decoded[i].status = .failed
+                    decoded[i].errorMessage = "本地文件已丢失"
+                }
+            }
+        }
+        items = decoded
+        pumpQueue()
+    }
+
+    private static func fileExtension(response: URLResponse?, quality: String) -> String {
+        if let url = response?.url {
+            let ext = url.pathExtension.lowercased()
+            if ["mp3", "m4a", "flac", "wav", "aac", "ogg", "mp4"].contains(ext) { return ext }
+        }
+        if let mime = response?.mimeType?.lowercased() {
+            if mime.contains("flac") { return "flac" }
+            if mime.contains("mp4") || mime.contains("m4a") || mime.contains("aac") { return "m4a" }
+            if mime.contains("wav") { return "wav" }
+        }
+        return quality == "flac" ? "flac" : "mp3"
+    }
+}

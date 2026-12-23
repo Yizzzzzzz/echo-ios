@@ -7,12 +7,14 @@ import UIKit
 
 enum PlayMode: String, CaseIterable {
     case sequence
+    case repeatAll
     case shuffle
     case repeatOne
 
     var iconName: String {
         switch self {
-        case .sequence: return "repeat"
+        case .sequence: return "arrow.right"
+        case .repeatAll: return "repeat"
         case .shuffle: return "shuffle"
         case .repeatOne: return "repeat.1"
         }
@@ -21,6 +23,7 @@ enum PlayMode: String, CaseIterable {
     var label: String {
         switch self {
         case .sequence: return "顺序播放"
+        case .repeatAll: return "列表循环"
         case .shuffle: return "随机播放"
         case .repeatOne: return "单曲循环"
         }
@@ -28,17 +31,12 @@ enum PlayMode: String, CaseIterable {
 
     mutating func cycle() {
         switch self {
-        case .sequence: self = .shuffle
+        case .sequence: self = .repeatAll
+        case .repeatAll: self = .shuffle
         case .shuffle: self = .repeatOne
         case .repeatOne: self = .sequence
         }
     }
-}
-
-struct LyricLine: Identifiable, Equatable {
-    let id: Int
-    let time: TimeInterval
-    let text: String
 }
 
 @MainActor
@@ -51,7 +49,27 @@ final class AudioPlayerManager: ObservableObject {
     @Published private(set) var duration: TimeInterval = 0
     @Published private(set) var resolvedSourceName: String?
     @Published private(set) var errorMessage: String?
-    @Published var playMode: PlayMode = .sequence
+    @Published var playMode = PlayMode(rawValue: UserDefaults.standard.string(forKey: "playback.mode") ?? "") ?? .sequence {
+        didSet {
+            UserDefaults.standard.set(playMode.rawValue, forKey: "playback.mode")
+            history = ShuffleHistory()
+        }
+    }
+    @Published private(set) var sleepTimer: SleepTimer?
+    @Published private(set) var lyricOffsetSteps = 0
+    var lyricOffset: Double { Double(lyricOffsetSteps) / 10 }
+    @Published var preferWordLyrics = UserDefaults.standard.object(forKey: "lyrics.words") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(preferWordLyrics, forKey: "lyrics.words")
+            if let song = currentSong { fetchLyrics(for: song) }
+        }
+    }
+
+    private let store = PlaybackStore()
+    private var checkpointTime: Double = 0
+    private var pendingPosition: Double?
+    private var history = ShuffleHistory()
+    private var timerObservation: AnyCancellable?
 
     @Published private(set) var lyrics: [LyricLine] = []
     @Published private(set) var currentLyricIndex: Int?
@@ -71,13 +89,16 @@ final class AudioPlayerManager: ObservableObject {
     private var recorded = false
     private var backgroundID = UIBackgroundTaskIdentifier.invalid
     private var generation = UUID()
-    var canSeek: Bool { player.currentItem?.status == .readyToPlay && duration > 0 }
+    var canSeek: Bool { pendingPosition == nil && player.currentItem?.status == .readyToPlay && duration > 0 }
     private var loadTask: Task<Void, Never>?
     private var lyricsTask: Task<Void, Never>?
     private var artworkTask: Task<Void, Never>?
     private var cachedArtwork: MPMediaItemArtwork?
 
+    private var metadataObservation: AnyCancellable?
     private weak var libraryStore: LibraryStore?
+    private weak var downloadStore: DownloadStore?
+    private weak var localMusicStore: LocalMusicStore?
     private let resolver = Resolver()
     private let lyricsClient = LyricsClient()
 
@@ -86,6 +107,17 @@ final class AudioPlayerManager: ObservableObject {
         observeSession()
         configureRemoteCommands()
         observeTime()
+        if let saved = store.restore() {
+            queue = saved.queue
+            currentIndex = saved.index
+            currentTime = saved.time
+            duration = currentSong?.duration ?? 0
+            loadOffset()
+        }
+        NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.checkpoint() }
+            .store(in: &observations)
         player.publisher(for: \.timeControlStatus)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.syncPlayback() }
@@ -108,14 +140,66 @@ final class AudioPlayerManager: ObservableObject {
 
     func attachLibraryStore(_ store: LibraryStore) {
         self.libraryStore = store
+        metadataObservation = store.$overrides.receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.updateNowPlayingPlaybackState() }
+    }
+
+    func attachDownloadStore(_ store: DownloadStore) {
+        self.downloadStore = store
+    }
+
+    func attachLocalMusicStore(_ store: LocalMusicStore) {
+        self.localMusicStore = store
+    }
+
+    private func checkpoint() {
+        checkpointTime = currentTime
+        store.saveCursor(currentSong.map { PlaybackCursor(songID: $0.id, seconds: currentTime) })
+    }
+
+    func setSleepTimer(_ timer: SleepTimer?) {
+        timerObservation = nil
+        sleepTimer = timer
+        player.volume = 1
+        if case .deadline? = timer {
+            timerObservation = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+                .sink { [weak self] now in self?.checkDeadline(now) }
+        }
+    }
+
+    @discardableResult
+    private func checkDeadline(_ now: Date = Date()) -> Bool {
+        guard let timer = sleepTimer, case .deadline = timer else { return false }
+        let volume = timer.volume(at: now)
+        if volume <= 0 {
+            setSleepTimer(nil)
+            pause()
+            return true
+        }
+        if player.volume != volume { player.volume = volume }
+        return false
+    }
+
+    private func loadOffset() {
+        guard let song = currentSong else { return }
+        lyricOffsetSteps = UserDefaults.standard.integer(forKey: "lyrics.offset." + song.id)
+    }
+
+    func setLyricOffset(_ steps: Int) {
+        guard let song = currentSong else { return }
+        lyricOffsetSteps = steps
+        UserDefaults.standard.set(steps, forKey: "lyrics.offset." + song.id)
+        updateCurrentLyricIndex(for: currentTime)
     }
 
     // MARK: - Playback Controls
 
     func play(song: Song, in newQueue: [Song]? = nil) {
         if let newQueue, !newQueue.isEmpty {
-            queue = newQueue
-            if let idx = newQueue.firstIndex(where: { $0.id == song.id }) {
+            history = ShuffleHistory()
+            var seen = Set<String>()
+            queue = newQueue.filter { seen.insert($0.id).inserted }
+            if let idx = queue.firstIndex(where: { $0.id == song.id }) {
                 currentIndex = idx
             } else {
                 queue.insert(song, at: 0)
@@ -127,7 +211,23 @@ final class AudioPlayerManager: ObservableObject {
             queue.append(song)
             currentIndex = queue.count - 1
         }
+        store.saveQueue(queue)
         startCurrentSong()
+    }
+
+    func moveQueue(from offsets: IndexSet, to destination: Int) {
+        guard let id = currentSong?.id else { return }
+        queue.move(fromOffsets: offsets, toOffset: destination)
+        currentIndex = queue.firstIndex { $0.id == id }
+        store.saveQueue(queue)
+    }
+
+    func clearQueueKeepingCurrent() {
+        guard let song = currentSong else { return }
+        queue = [song]
+        currentIndex = 0
+        history = ShuffleHistory()
+        store.saveQueue(queue)
     }
 
     func enqueue(_ song: Song, next: Bool) {
@@ -141,6 +241,7 @@ final class AudioPlayerManager: ObservableObject {
         }
         currentIndex = position
         queue.insert(song, at: next ? position + 1 : queue.count)
+        store.saveQueue(queue)
     }
 
     func togglePlayPause() {
@@ -157,15 +258,16 @@ final class AudioPlayerManager: ObservableObject {
         player.pause()
         endBackgroundTime()
         syncPlayback()
+        checkpoint()
     }
 
     func resume() {
         guard currentSong != nil else { return }
         wantsPlayback = true
-        guard !interrupted else { return }
+        guard !interrupted, !checkDeadline(), pendingPosition == nil else { return }
         if player.currentItem == nil {
             if loadTask == nil {
-                startCurrentSong()
+                startCurrentSong(position: currentTime)
             } else {
                 isLoading = true
             }
@@ -183,41 +285,50 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     func next() {
-        guard !queue.isEmpty else { return }
-        switch playMode {
-        case .shuffle:
-            if queue.count == 1 {
-                currentIndex = 0
-            } else {
-                var nextIdx = Int.random(in: 0..<queue.count)
-                if nextIdx == currentIndex {
-                    nextIdx = (nextIdx + 1) % queue.count
-                }
-                currentIndex = nextIdx
-            }
-        case .sequence, .repeatOne:
-            let nextIdx = ((currentIndex ?? -1) + 1) % queue.count
-            currentIndex = nextIdx
+        advance(natural: false)
+    }
+
+    private func advance(natural: Bool) {
+        guard let current = currentIndex, let song = currentSong else { return }
+        let excluded = Set(libraryStore?.dislikes.map(\.id) ?? [])
+        let mode: PlayMode = !natural && playMode == .sequence ? .repeatAll : playMode
+        guard let index = playbackSuccessor(in: queue, current: current, mode: mode, excluding: excluded) else {
+            if natural { finishPaused() }
+            return
         }
+        if playMode == .shuffle { history.remember(song.id) }
+        currentIndex = index
         startCurrentSong()
     }
 
+    private func finishPaused() {
+        pause()
+        seek(to: 0)
+    }
+
     func previous() {
-        guard !queue.isEmpty else { return }
-        if currentTime > 3 && canSeek {
-            seek(to: 0)
+        guard let current = currentIndex, let song = currentSong else { return }
+        let excluded = Set(libraryStore?.dislikes.map(\.id) ?? [])
+        if playMode == .shuffle, let index = history.previous(in: queue, current: song.id, excluding: excluded) {
+            currentIndex = index
+            startCurrentSong()
             return
         }
-        let prevIdx = ((currentIndex ?? 0) - 1 + queue.count) % queue.count
-        currentIndex = prevIdx
-        startCurrentSong()
+        for distance in 1...queue.count {
+            let index = (current + queue.count - distance) % queue.count
+            if !excluded.contains(queue[index].id) {
+                currentIndex = index
+                startCurrentSong()
+                return
+            }
+        }
     }
 
     func seek(to time: TimeInterval) {
         guard canSeek, time.isFinite else { return }
         let clamped = max(0, min(time, max(duration, 0)))
         let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
-        player.seek(to: cmTime) { [weak self, weak item = player.currentItem] finished in
+        player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak item = player.currentItem] finished in
             Task { @MainActor in
                 guard finished, let self, let item, self.player.currentItem === item else { return }
                 self.readTime()
@@ -225,11 +336,13 @@ final class AudioPlayerManager: ObservableObject {
             }
         }
         currentTime = clamped
+        checkpoint()
         updateCurrentLyricIndex(for: clamped)
         updateNowPlayingPlaybackState()
     }
 
     func removeFromQueue(at offsets: IndexSet) {
+        defer { store.saveQueue(queue) }
         guard let currentId = currentSong?.id else {
             queue.remove(atOffsets: offsets)
             return
@@ -241,12 +354,19 @@ final class AudioPlayerManager: ObservableObject {
             stop()
         } else {
             let old = currentIndex ?? 0
-            currentIndex = min(old - offsets.filter { $0 < old }.count, queue.count - 1)
+            let start = min(old - offsets.filter { $0 < old }.count, queue.count - 1)
+            let excluded = Set(libraryStore?.dislikes.map(\.id) ?? [])
+            guard let index = nextPlayableIndex(queue: queue, after: start - 1, excluding: excluded) else {
+                stop()
+                return
+            }
+            currentIndex = index
             startCurrentSong(autoplay: wantsPlayback)
         }
     }
 
     private func resetItem() {
+        pendingPosition = nil
         generation = UUID()
         endBackgroundTime()
         loadTask?.cancel()
@@ -264,10 +384,13 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     func stop() {
+        setSleepTimer(nil)
+        history = ShuffleHistory()
         resetItem()
         wantsPlayback = false
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         currentIndex = nil
+        checkpoint()
         currentTime = 0
         duration = 0
         lyrics = []
@@ -278,7 +401,7 @@ final class AudioPlayerManager: ObservableObject {
 
     // MARK: - Internal Loading
 
-    private func startCurrentSong(autoplay: Bool = true) {
+    private func startCurrentSong(autoplay: Bool = true, position: Double = 0) {
         guard let song = currentSong else { return }
         resetItem()
         wantsPlayback = autoplay
@@ -292,7 +415,9 @@ final class AudioPlayerManager: ObservableObject {
                 }
             }
         }
-        currentTime = 0
+        currentTime = position
+        checkpoint()
+        loadOffset()
         duration = song.duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? 0
         lyrics = []
         currentLyricIndex = nil
@@ -302,16 +427,37 @@ final class AudioPlayerManager: ObservableObject {
         fetchArtwork(for: song)
         fetchLyrics(for: song)
 
+        let downloadedURL = downloadStore?.localFileURL(for: song.id)
+        let localURL = localMusicStore?.localFileURL(for: song)
+        let playQuality = QualitySettings.playQuality.rawValue
+
         loadTask = Task { [weak self, resolver] in
             do {
-                let resolved = try await resolver.resolve(song)
+                let resolved: ResolvedAudio
+                var shouldCacheRemote = false
+                if let downloadedURL {
+                    resolved = ResolvedAudio(url: downloadedURL, sourceName: "已下载")
+                } else if let localURL {
+                    resolved = ResolvedAudio(url: localURL, sourceName: "本地音乐")
+                } else if let cachedURL = await CacheStore.shared.cachedFileURL(for: song.id) {
+                    resolved = ResolvedAudio(url: cachedURL, sourceName: "本地缓存")
+                } else {
+                    resolved = try await resolver.resolve(song, quality: playQuality)
+                    shouldCacheRemote = true
+                }
                 guard !Task.isCancelled, let self else { return }
                 self.loadTask = nil
                 self.resolvedSourceName = resolved.sourceName
                 let item = AVPlayerItem(url: resolved.url)
+                if position > 0 { self.pendingPosition = position }
                 self.player.replaceCurrentItem(with: item)
                 self.observeItem(item)
-                if self.wantsPlayback { self.resume() }
+                if self.wantsPlayback && position == 0 { self.resume() }
+                if shouldCacheRemote {
+                    Task.detached(priority: .utility) {
+                        await CacheStore.shared.cacheRemoteAudio(songId: song.id, remoteURL: resolved.url)
+                    }
+                }
             } catch {
                 guard !Task.isCancelled else { return }
                 self?.fail(error)
@@ -327,6 +473,7 @@ final class AudioPlayerManager: ObservableObject {
 
     private func fail(_ error: Error?) {
         pause()
+        pendingPosition = nil
         loadTask = nil
         itemObservations.removeAll()
         player.replaceCurrentItem(with: nil)
@@ -336,25 +483,53 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     private func fetchLyrics(for song: Song) {
-        lyricsTask = Task { [weak self, lyricsClient] in
+        lyricsTask?.cancel()
+        let isLocal = localMusicStore?.localFileURL(for: song) != nil
+        let embedded = localMusicStore?.embeddedLyrics(for: song)
+        if isLocal {
+            if let embedded, !embedded.isEmpty {
+                lyrics = LocalMusicStore.parseEmbeddedLyrics(embedded)
+                updateCurrentLyricIndex(for: currentTime)
+            } else {
+                lyrics = []
+                currentLyricIndex = nil
+            }
+            return
+        }
+        lyricsTask = Task { [weak self, lyricsClient, preferWordLyrics] in
             do {
-                let rawLines = try await lyricsClient.lyrics(song)
+                let lines = try await lyricsClient.lyrics(song, preferWords: preferWordLyrics)
                 guard !Task.isCancelled, let self else { return }
-                let mapped = rawLines
-                    .sorted(by: { $0.0 < $1.0 })
-                    .enumerated()
-                    .map { LyricLine(id: $0.offset, time: $0.element.0, text: $0.element.1) }
-                self.lyrics = mapped
+                if !lines.isEmpty {
+                    self.lyrics = lines
+                } else if let embedded, !embedded.isEmpty {
+                    self.lyrics = LocalMusicStore.parseEmbeddedLyrics(embedded)
+                } else {
+                    self.lyrics = []
+                }
                 self.updateCurrentLyricIndex(for: self.currentTime)
             } catch {
                 if Task.isCancelled { return }
-                self?.lyrics = []
+                if let embedded, !embedded.isEmpty, let self {
+                    self.lyrics = LocalMusicStore.parseEmbeddedLyrics(embedded)
+                    self.updateCurrentLyricIndex(for: self.currentTime)
+                } else {
+                    self?.lyrics = []
+                    self?.currentLyricIndex = nil
+                }
             }
         }
     }
 
     private func fetchArtwork(for song: Song) {
         guard let url = song.coverURL else { return }
+        if url.isFileURL {
+            if let image = UIImage(contentsOfFile: url.path) {
+                cachedArtwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+                updateNowPlayingPlaybackState()
+            }
+            return
+        }
         artworkTask = Task { [weak self] in
             guard let (data, _) = try? await URLSession.shared.data(from: url),
                   let image = UIImage(data: data),
@@ -418,15 +593,19 @@ final class AudioPlayerManager: ObservableObject {
     private func observeTime() {
         let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.readTime() }
+            Task { @MainActor [weak self] in
+                guard let self, !self.checkDeadline() else { return }
+                self.readTime()
+            }
         }
     }
 
     private func readTime() {
-        guard let item = player.currentItem, item.status == .readyToPlay else { return }
+        guard pendingPosition == nil, let item = player.currentItem, item.status == .readyToPlay else { return }
         let seconds = item.currentTime().seconds
         if seconds.isFinite && seconds >= 0 {
             currentTime = seconds
+            if abs(seconds - checkpointTime) >= 5 { checkpoint() }
             updateCurrentLyricIndex(for: seconds)
         }
         let length = item.duration.seconds
@@ -442,7 +621,19 @@ final class AudioPlayerManager: ObservableObject {
             .sink { [weak self, weak item] _ in
                 guard let self, let item, self.player.currentItem === item else { return }
                 if item.status == .failed { self.fail(item.error) }
-                else { self.syncPlayback() }
+                else if item.status == .readyToPlay, let position = self.pendingPosition {
+                    let length = item.duration.seconds
+                    let target = length.isFinite && position >= length ? 0 : position
+                    let time = CMTime(seconds: target, preferredTimescale: 600)
+                    item.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak item] _ in
+                        Task { @MainActor in
+                            guard let self, let item, self.player.currentItem === item else { return }
+                            self.pendingPosition = nil
+                            self.syncPlayback()
+                            if self.wantsPlayback { self.resume() }
+                        }
+                    }
+                } else { self.syncPlayback() }
             }
             .store(in: &itemObservations)
         let center = NotificationCenter.default
@@ -458,7 +649,15 @@ final class AudioPlayerManager: ObservableObject {
             .sink { [weak self, weak item] _ in
                 guard let self, let item, self.player.currentItem === item,
                       self.wantsPlayback, !self.interrupted else { return }
-                if self.playMode == .repeatOne {
+                guard !self.checkDeadline() else { self.seek(to: 0); return }
+                if let timer = self.sleepTimer, case .tracks = timer {
+                    self.sleepTimer = timer.afterNaturalEnd
+                    if self.sleepTimer == nil {
+                        self.finishPaused()
+                        return
+                    }
+                }
+                if self.playMode == .repeatOne, let song = self.currentSong, self.libraryStore?.isDisliked(song) != true {
                     self.player.seek(to: .zero) { [weak self, weak item] finished in
                         Task { @MainActor in
                             guard finished, let self, let item, self.player.currentItem === item,
@@ -467,28 +666,15 @@ final class AudioPlayerManager: ObservableObject {
                         }
                     }
                 } else {
-                    self.next()
+                    self.advance(natural: true)
                 }
             }
             .store(in: &itemObservations)
     }
 
     private func updateCurrentLyricIndex(for time: TimeInterval) {
-        guard !lyrics.isEmpty else {
-            currentLyricIndex = nil
-            return
-        }
-        var active: Int?
-        for (idx, line) in lyrics.enumerated() {
-            if line.time <= time + 0.15 {
-                active = idx
-            } else {
-                break
-            }
-        }
-        if currentLyricIndex != active {
-            currentLyricIndex = active
-        }
+        let active = LyricLine.activeIndex(in: lyrics, at: time, offset: lyricOffset)
+        if currentLyricIndex != active { currentLyricIndex = active }
     }
 
     // MARK: - Now Playing & Remote Commands
@@ -530,10 +716,11 @@ final class AudioPlayerManager: ObservableObject {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
             return
         }
+        let display = libraryStore?.displaySong(song) ?? song
         var info: [String: Any] = [:]
-        info[MPMediaItemPropertyTitle] = song.title
-        info[MPMediaItemPropertyArtist] = song.artist
-        if let album = song.album {
+        info[MPMediaItemPropertyTitle] = display.title
+        info[MPMediaItemPropertyArtist] = display.artist
+        if let album = display.album {
             info[MPMediaItemPropertyAlbumTitle] = album
         }
         info[MPMediaItemPropertyPlaybackDuration] = duration

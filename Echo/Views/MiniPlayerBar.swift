@@ -2,7 +2,9 @@ import SwiftUI
 
 @MainActor
 struct MiniPlayerBar: View {
+    @State private var showQueue = false
     let onExpand: () -> Void
+    @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var theme: ThemeManager
 
@@ -15,8 +17,8 @@ struct MiniPlayerBar: View {
                         HStack(spacing: 12) {
                             SongArtworkView(url: song.coverURL, size: 40, cornerRadius: 8)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(song.title).font(.subheadline.weight(.semibold))
-                                Text(song.artist).font(.caption).foregroundStyle(theme.current.palette.onSurfaceVariant)
+                                Text(library.displaySong(song).title).font(.subheadline.weight(.semibold))
+                                Text(library.displaySong(song).artist).font(.caption).foregroundStyle(theme.current.palette.onSurfaceVariant)
                             }.lineLimit(1)
                             Spacer(minLength: 12)
                         }.contentShape(Rectangle())
@@ -25,11 +27,13 @@ struct MiniPlayerBar: View {
                     control(player.isPlaying || player.isLoading ? "pause.fill" : "play.fill",
                             player.isPlaying || player.isLoading ? "暂停" : "播放", player.togglePlayPause)
                     if wide { control("forward.end.fill", "下一首", player.next) }
+                    control("music.note.list", "播放列表") { showQueue = true }
                 }
+                .sheet(isPresented: $showQueue) { PlayQueueSheet() }
                 .buttonStyle(.plain).foregroundStyle(theme.current.palette.onSurface)
                 .padding(.horizontal, 12).frame(height: 56)
                 .echoGlass(cornerRadius: 16)
-                .simultaneousGesture(DragGesture(minimumDistance: 20).onEnded { value in
+                .highPriorityGesture(DragGesture(minimumDistance: 20).onEnded { value in
                     let offset = value.translation
                     if abs(offset.width) > abs(offset.height) {
                         if offset.width < -72 { player.next() }

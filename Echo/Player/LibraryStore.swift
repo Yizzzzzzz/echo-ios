@@ -1,19 +1,7 @@
 import Combine
 import Foundation
-
-struct UserPlaylist: Identifiable, Codable, Equatable {
-    let id: UUID
-    var name: String
-    var songs: [Song]
-    var createdAt: Date
-
-    init(id: UUID = UUID(), name: String, songs: [Song] = [], createdAt: Date = Date()) {
-        self.id = id
-        self.name = name
-        self.songs = songs
-        self.createdAt = createdAt
-    }
-}
+import SwiftUI
+import UIKit
 
 private struct PersistedLibrary: Codable {
     var favorites: [Song] = []
@@ -21,6 +9,10 @@ private struct PersistedLibrary: Codable {
     var playlists: [UserPlaylist] = []
     var playCounts: [String: Int]?
     var searchHistory: [String] = []
+    var dislikes: [Song]?
+    var overrides: [String: TrackOverride]?
+    var playedAt: [String: Date]?
+    var history: [UUID: [PlaylistSnapshot]]?
 }
 
 @MainActor
@@ -29,46 +21,89 @@ final class LibraryStore: ObservableObject {
     @Published private(set) var recentlyPlayed: [Song] = []
     @Published private(set) var playlists: [UserPlaylist] = []
     @Published private(set) var searchHistory: [String] = []
-
     @Published private(set) var playCounts: [String: Int] = [:]
-
-    private let maxRecentCount = 10
+    @Published private(set) var dislikes: [Song] = []
+    @Published private(set) var overrides: [String: TrackOverride] = [:]
+    @Published private(set) var history: [UUID: [PlaylistSnapshot]] = [:]
+    @Published var saveError: String?
+    private var loadFailure: Error?
+    private var playedAt: [String: Date] = [:]
     private let maxSearchHistoryCount = 20
     private let fileURL: URL
+    private let covers: URL
 
-    init() {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        let dir = appSupport.appendingPathComponent("Echo", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        self.fileURL = dir.appendingPathComponent("library.json")
-        load()
-    }
-
-    // MARK: - Favorites
-
-    func isFavorite(_ song: Song) -> Bool {
-        favorites.contains(where: { $0.id == song.id })
-    }
-
-    func toggleFavorite(_ song: Song) {
-        if let idx = favorites.firstIndex(where: { $0.id == song.id }) {
-            favorites.remove(at: idx)
-        } else {
-            favorites.insert(song, at: 0)
+    init(directory: URL? = nil) {
+        let manager = FileManager.default
+        let documents = manager.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let support = manager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? documents
+        let dir = directory ?? support.appendingPathComponent("Echo", isDirectory: true)
+        covers = (directory ?? documents).appendingPathComponent("PlaylistCovers", isDirectory: true)
+        fileURL = dir.appendingPathComponent("library.json")
+        do {
+            try manager.createDirectory(at: dir, withIntermediateDirectories: true)
+            if manager.fileExists(atPath: fileURL.path) {
+                apply(try JSONDecoder().decode(PersistedLibrary.self, from: Data(contentsOf: fileURL)))
+            }
+        } catch {
+            loadFailure = error
+            saveError = error.localizedDescription
         }
+    }
+
+    func displaySong(_ song: Song) -> Song { overrides[song.id]?.applying(to: song) ?? song }
+
+    func edit(_ song: Song, title: String, artist: String, album: String) {
+        let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        let record = album.trimmingCharacters(in: .whitespacesAndNewlines)
+        overrides[song.id] = TrackOverride(title: name, artist: artist, album: record.isEmpty ? nil : record,
+                                            updatedAt: Date())
         save()
     }
 
-    // MARK: - Recently Played
+    func restore(_ song: Song) {
+        overrides[song.id] = nil
+        save()
+    }
+
+    func isFavorite(_ song: Song) -> Bool { favorites.contains { $0.id == song.id } }
+
+    func toggleFavorite(_ song: Song) {
+        if isFavorite(song) { favorites.removeAll { $0.id == song.id } }
+        else { favorites.insert(song, at: 0) }
+        save()
+    }
+
+    func isDisliked(_ song: Song) -> Bool { dislikes.contains { $0.id == song.id } }
+
+    func toggleDislike(_ song: Song) {
+        if isDisliked(song) { dislikes.removeAll { $0.id == song.id } }
+        else { dislikes.insert(song, at: 0) }
+        save()
+    }
+
+    private var recents: [RecentPlay] {
+        recentlyPlayed.map { RecentPlay(song: $0, playedAt: playedAt[$0.id] ?? .distantPast) }
+    }
+
+    private func setRecents(_ items: [RecentPlay]) {
+        recentlyPlayed = items.map(\.song)
+        playedAt = Dictionary(uniqueKeysWithValues: items.map { ($0.song.id, $0.playedAt) })
+    }
 
     func recordPlayed(_ song: Song) {
         playCounts[song.id, default: 0] += 1
-        recentlyPlayed.removeAll(where: { $0.id == song.id })
-        recentlyPlayed.insert(song, at: 0)
-        if recentlyPlayed.count > maxRecentCount {
-            recentlyPlayed = Array(recentlyPlayed.prefix(maxRecentCount))
+        // A clock change or future-dated import must not hide a new local play.
+        let now = Date()
+        let previous = recents.filter { $0.song.id != song.id }.map {
+            RecentPlay(song: $0.song, playedAt: min(now, $0.playedAt))
         }
+        setRecents(RecentPlay.merged([RecentPlay(song: song, playedAt: now)] + previous))
+        save()
+    }
+
+    func clearRecents() {
+        setRecents([])
         save()
     }
 
@@ -81,22 +116,103 @@ final class LibraryStore: ObservableObject {
         save()
     }
 
-    func deletePlaylist(id: UUID) {
-        playlists.removeAll(where: { $0.id == id })
+    private static func snapshot(_ list: UserPlaylist, _ summary: String,
+                                 in history: inout [UUID: [PlaylistSnapshot]]) {
+        var entries = history[list.id] ?? []
+        entries.insert(PlaylistSnapshot(summary: summary, playlist: list), at: 0)
+        history[list.id] = Array(entries.prefix(20))
+    }
+
+    @discardableResult
+    private func change(_ id: UUID, _ summary: String, _ edit: (inout UserPlaylist) -> Void) -> Bool {
+        guard let index = playlists.firstIndex(where: { $0.id == id }) else { return false }
+        var copy = playlists[index]
+        edit(&copy)
+        guard copy != playlists[index] else { return false }
+        Self.snapshot(playlists[index], summary, in: &history)
+        playlists[index] = copy
+        return true
+    }
+
+    func rollback(_ entry: PlaylistSnapshot) {
+        let list = entry.playlist
+        if !playlists.contains(where: { $0.id == list.id }) {
+            playlists.insert(list, at: 0)
+        } else {
+            change(list.id, "还原歌单") { $0 = list }
+        }
         save()
     }
 
+    func deletePlaylist(id: UUID) {
+        guard let i = playlists.firstIndex(where: { $0.id == id }) else { return }
+        Self.snapshot(playlists[i], "删除歌单", in: &history)
+        playlists.remove(at: i)
+        save()
+    }
+
+    func rename(_ id: UUID, to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        change(id, "改名为「\(trimmed)」") { $0.name = trimmed }
+        save()
+    }
+
+    func photoURL(_ id: UUID) -> URL {
+        covers.appendingPathComponent(id.uuidString + ".jpg")
+    }
+
+    private func writePhoto(_ data: Data, id: UUID) throws {
+        try FileManager.default.createDirectory(at: covers, withIntermediateDirectories: true)
+        let url = photoURL(id)
+        if FileManager.default.fileExists(atPath: url.path) {
+            guard try Data(contentsOf: url) == data else { throw LibraryArchive.ImportError.invalid }
+            return
+        }
+        try data.write(to: url, options: .atomic)
+    }
+
+    func setCover(_ id: UUID, url: URL? = nil, photo: Data? = nil) throws {
+        var photoID: UUID?
+        if let photo {
+            let key = UUID()
+            try writePhoto(photo, id: key)
+            photoID = key
+        }
+        change(id, "更换封面") {
+            $0.coverURL = url
+            $0.photoID = photoID
+        }
+        try write(payload)
+    }
+
     func addSong(_ song: Song, to playlistId: UUID) {
-        guard let idx = playlists.firstIndex(where: { $0.id == playlistId }) else { return }
-        if !playlists[idx].songs.contains(where: { $0.id == song.id }) {
-            playlists[idx].songs.insert(song, at: 0)
+        if change(playlistId, "添加歌曲", { $0.prepend([song], at: Date()) }) {
             save()
         }
     }
 
     func removeSong(_ song: Song, from playlistId: UUID) {
-        guard let idx = playlists.firstIndex(where: { $0.id == playlistId }) else { return }
-        playlists[idx].songs.removeAll(where: { $0.id == song.id })
+        removeSongs([song.id], from: playlistId)
+    }
+
+    func removeSongs(_ ids: Set<String>, from id: UUID) {
+        change(id, "移除 \(ids.count) 首歌曲") { $0.remove(ids: ids) }
+        save()
+    }
+
+    func moveSongs(_ ids: Set<String>, from source: UUID, to target: UUID) {
+        guard source != target, let list = playlists.first(where: { $0.id == source }),
+              playlists.contains(where: { $0.id == target }) else { return }
+        let items = list.songs.filter { ids.contains($0.id) }
+        guard !items.isEmpty else { return }
+        change(target, "从「\(list.name)」移入歌曲") { $0.prepend(items, at: Date()) }
+        change(source, "移出 \(items.count) 首歌曲") { $0.remove(ids: ids) }
+        save()
+    }
+
+    func reorder(_ id: UUID, from offsets: IndexSet, to destination: Int) {
+        change(id, "调整顺序") { $0.songs.move(fromOffsets: offsets, toOffset: destination) }
         save()
     }
 
@@ -125,28 +241,81 @@ final class LibraryStore: ObservableObject {
 
     // MARK: - Persistence
 
-    private func load() {
-        guard let data = try? Data(contentsOf: fileURL),
-              let decoded = try? JSONDecoder().decode(PersistedLibrary.self, from: data) else {
-            return
-        }
-        playCounts = decoded.playCounts ?? [:]
-        favorites = decoded.favorites
-        recentlyPlayed = Array(decoded.recentlyPlayed.prefix(maxRecentCount))
-        playlists = decoded.playlists
-        searchHistory = decoded.searchHistory
+    private var payload: PersistedLibrary {
+        PersistedLibrary(favorites: favorites, recentlyPlayed: recentlyPlayed, playlists: playlists,
+                         playCounts: playCounts, searchHistory: searchHistory, dislikes: dislikes,
+                         overrides: overrides, playedAt: playedAt, history: history)
+    }
+
+    private func apply(_ value: PersistedLibrary) {
+        favorites = value.favorites
+        playlists = value.playlists
+        playCounts = value.playCounts ?? [:]
+        searchHistory = value.searchHistory
+        dislikes = value.dislikes ?? []
+        overrides = value.overrides ?? [:]
+        history = value.history ?? [:]
+        setRecents(RecentPlay.merged(value.recentlyPlayed.map {
+            RecentPlay(song: $0, playedAt: value.playedAt?[$0.id] ?? .distantPast)
+        }))
+    }
+
+    private func write(_ value: PersistedLibrary) throws {
+        if let loadFailure { throw loadFailure }
+        try JSONEncoder().encode(value).write(to: fileURL, options: .atomic)
     }
 
     private func save() {
-        let payload = PersistedLibrary(
-            favorites: favorites,
-            recentlyPlayed: recentlyPlayed,
-            playlists: playlists,
-            playCounts: playCounts,
-            searchHistory: searchHistory
-        )
-        if let data = try? JSONEncoder().encode(payload) {
-            try? data.write(to: fileURL, options: .atomic)
+        do { try write(payload) }
+        catch { saveError = error.localizedDescription }
+    }
+
+    private var archive: LibraryArchive {
+        LibraryArchive(favorites: favorites, playlists: playlists, dislikes: dislikes,
+                       overrides: overrides, recents: recents)
+    }
+
+    func exportData() throws -> Data {
+        if let loadFailure { throw loadFailure }
+        var value = archive
+        for id in playlists.compactMap(\.photoID) {
+            value.photos[id.uuidString] = try Data(contentsOf: photoURL(id))
         }
+        return try JSONEncoder().encode(value)
+    }
+
+    func importData(_ data: Data) throws -> String {
+        if let loadFailure { throw loadFailure }
+        let incoming = try JSONDecoder().decode(LibraryArchive.self, from: data)
+        let merged = try archive.merging(incoming)
+        var next = payload
+        var snapshots = history
+        var changed = 0
+        for (old, new) in zip(playlists, merged.playlists) where old != new {
+            Self.snapshot(old, "合并备份", in: &snapshots)
+            changed += 1
+        }
+        for id in merged.playlists.compactMap(\.photoID) {
+            if let bytes = merged.photos[id.uuidString] {
+                guard UIImage(data: bytes) != nil else { throw LibraryArchive.ImportError.invalid }
+                try writePhoto(bytes, id: id)
+            } else if !FileManager.default.fileExists(atPath: photoURL(id).path) {
+                throw LibraryArchive.ImportError.invalid
+            }
+        }
+        next.history = snapshots
+        next.favorites = merged.favorites
+        next.playlists = merged.playlists
+        next.dislikes = merged.dislikes
+        next.overrides = merged.overrides
+        next.recentlyPlayed = merged.recents.map(\.song)
+        next.playedAt = Dictionary(uniqueKeysWithValues: merged.recents.map { ($0.song.id, $0.playedAt) })
+        try write(next)
+        let addedSongs = merged.playlists.reduce(0) { $0 + $1.songs.count }
+            - playlists.reduce(0) { $0 + $1.songs.count }
+        let edits = merged.overrides.filter { overrides[$0.key] != $0.value }.count
+        let report = "新增收藏 \(merged.favorites.count - favorites.count)，不喜欢 \(merged.dislikes.count - dislikes.count)，歌单 \(merged.playlists.count - playlists.count)。更新歌单 \(changed)，歌单新增歌曲 \(addedSongs)。更新歌曲信息 \(edits) 条。合并后共 \(merged.recents.count) 条最近播放。"
+        apply(next)
+        return report
     }
 }

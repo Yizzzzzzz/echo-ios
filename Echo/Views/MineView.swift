@@ -30,9 +30,16 @@ struct MineView: View {
                 .padding(.trailing, 8).frame(height: 64).background(colors.header)
                 ScrollView {
                     VStack(spacing: 14) {
+                        if let message = library.saveError {
+                            VStack(alignment: .leading) {
+                                Text("音乐库读写失败").font(.headline)
+                                Text(message).font(.caption)
+                                Button("关闭") { library.saveError = nil }
+                            }.padding(.horizontal)
+                        }
                         profile
                         shortcuts
-                        if !library.recentlyPlayed.isEmpty { recent }
+                        recent
                         EchoChips(items: categories, selection: $category)
                         playlists
                     }.padding(.vertical, 12)
@@ -57,7 +64,7 @@ struct MineView: View {
             }
             Section("最近播放曲目的播放次数") {
                 ForEach(library.recentlyPlayed.filter { library.playCounts[$0.id] != nil }) { song in
-                    LabeledContent(song.title, value: "\(library.playCounts[song.id] ?? 0) 次")
+                    LabeledContent(library.displaySong(song).title, value: "\(library.playCounts[song.id] ?? 0) 次")
                 }
             }
         }.navigationTitle("播放统计").navigationBarTitleDisplayMode(.inline)
@@ -86,8 +93,8 @@ struct MineView: View {
     private var shortcuts: some View {
         HStack(spacing: 10) {
             NavigationLink { LibrarySongs(recent: false) } label: { tile("我喜欢", "heart.fill") }
-            NavigationLink { PendingSettings(title: "下载管理") } label: { tile("下载", "arrow.down.to.line") }
-            Button { category = "本地" } label: { tile("本地", "folder.fill") }
+            NavigationLink { DownloadsView() } label: { tile("下载", "arrow.down.to.line") }
+            NavigationLink { LocalMusicView() } label: { tile("本地", "folder.fill") }
             NavigationLink { AudioSourcesView() } label: { tile("音源", "waveform") }
         }.buttonStyle(.plain).padding(.horizontal)
     }
@@ -111,13 +118,34 @@ struct MineView: View {
                         .font(.subheadline)
                 }
             }.padding(.horizontal)
-            SongStrip(songs: library.recentlyPlayed)
+            if !library.recentlyPlayed.isEmpty { SongStrip(songs: library.recentlyPlayed) }
         }
+    }
+
+    private var deleted: [PlaylistSnapshot] {
+        let active = Set(library.playlists.map(\.id))
+        return library.history.values.compactMap { $0.first }
+            .filter { !active.contains($0.playlist.id) }.sorted { $0.date > $1.date }
     }
 
     @ViewBuilder private var playlists: some View {
         if category == "本地" {
             VStack(spacing: 12) {
+                NavigationLink { LibrarySongs(recent: false, disliked: true) } label: {
+                    Label("不喜欢", systemImage: "hand.thumbsdown").frame(maxWidth: .infinity, alignment: .leading)
+                }
+                NavigationLink { BackupView() } label: {
+                    Label("音乐库备份", systemImage: "externaldrive").frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if !deleted.isEmpty {
+                    NavigationLink {
+                        List(deleted) { entry in
+                            Button("恢复「\(entry.playlist.name)」") { library.rollback(entry) }
+                        }.navigationTitle("已删除的歌单")
+                    } label: {
+                        Label("已删除的歌单", systemImage: "trash").frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
                 Button { name = ""; creating = true } label: {
                     Label("新建歌单", systemImage: "plus").frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -126,7 +154,7 @@ struct MineView: View {
                         PlaylistDetailView(playlistId: list.id)
                     } label: {
                         HStack {
-                            SongArtworkView(url: list.songs.first?.coverURL, size: 48)
+                            PlaylistArtwork(list: list)
                             Text(list.name)
                             Spacer()
                             Text("\(list.songs.count) 首").foregroundStyle(.secondary)
@@ -149,6 +177,7 @@ struct MineView: View {
 @MainActor
 struct SongStrip: View {
     let songs: [Song]
+    @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var player: AudioPlayerManager
 
     var body: some View {
@@ -158,8 +187,8 @@ struct SongStrip: View {
                     Button { player.play(song: song, in: songs) } label: {
                         VStack(alignment: .leading, spacing: 6) {
                             SongArtworkView(url: song.coverURL, size: 104, cornerRadius: 14)
-                            Text(song.title).font(.subheadline)
-                            Text(song.artist).font(.caption).foregroundStyle(.secondary)
+                            Text(library.displaySong(song).title).font(.subheadline)
+                            Text(library.displaySong(song).artist).font(.caption).foregroundStyle(.secondary)
                         }.lineLimit(1).frame(width: 104, alignment: .leading)
                     }.buttonStyle(.plain)
                 }
@@ -171,71 +200,39 @@ struct SongStrip: View {
 @MainActor
 private struct LibrarySongs: View {
     let recent: Bool
+    var disliked = false
+    @State private var clearing = false
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var downloads: DownloadStore
 
     var body: some View {
-        let songs = recent ? library.recentlyPlayed : library.favorites
+        let songs = recent ? library.recentlyPlayed : (disliked ? library.dislikes : library.favorites)
         List {
             if songs.isEmpty { Text("暂无歌曲") }
             ForEach(songs) { song in
                 SongRowView(song: song, isCurrent: player.currentSong?.id == song.id) {
                     player.play(song: song, in: songs)
                 }
-            }
-        }
-        .listStyle(.plain)
-        .navigationTitle(recent ? "最近播放" : "我喜欢")
-        .navigationBarTitleDisplayMode(.inline)
-    }
-}
-
-@MainActor
-private struct PlaylistDetailView: View {
-    let playlistId: UUID
-
-    @Environment(\.dismiss) private var dismiss
-    @EnvironmentObject private var library: LibraryStore
-    @EnvironmentObject private var player: AudioPlayerManager
-
-    private var playlist: UserPlaylist? {
-        library.playlists.first(where: { $0.id == playlistId })
-    }
-
-    var body: some View {
-        List {
-            if let playlist {
-                if playlist.songs.isEmpty {
-                    ContentUnavailableView("歌单内暂无歌曲", systemImage: "music.note.list")
-                } else {
-                    ForEach(playlist.songs) { song in
-                        SongRowView(
-                            song: song,
-                            isCurrent: player.currentSong?.id == song.id
-                        ) {
-                            player.play(song: song, in: playlist.songs)
-                        }
-                    }
-                    .onDelete { offsets in
-                        for index in offsets {
-                            library.removeSong(playlist.songs[index], from: playlist.id)
-                        }
+                .swipeActions {
+                    if disliked {
+                        Button("移除", role: .destructive) { library.toggleDislike(song) }
                     }
                 }
             }
         }
         .listStyle(.plain)
-        .navigationTitle(playlist?.name ?? "歌单")
-        .navigationBarTitleDisplayMode(.inline)
+        .navigationTitle(recent ? "最近播放" : (disliked ? "不喜欢" : "我喜欢"))
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button(role: .destructive) {
-                    library.deletePlaylist(id: playlistId)
-                    dismiss()
-                } label: {
-                    Image(systemName: "trash")
-                }
+            if recent && !songs.isEmpty {
+                Button("清空") { clearing = true }
+            } else if !recent && !disliked && !songs.isEmpty {
+                Button("批量下载") { downloads.enqueueBatch(songs) }
             }
         }
+        .confirmationDialog("清空最近播放？", isPresented: $clearing) {
+            Button("清空最近播放", role: .destructive) { library.clearRecents() }
+        }
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

@@ -46,10 +46,10 @@ struct Resolver: Sendable {
             }
             group.addTask {
                 if song.platform == .bilibili {
-                    guard let audio = try await direct(song) else { throw URLError(.resourceUnavailable) }
+                    guard let audio = try await direct(song, quality: quality) else { throw URLError(.resourceUnavailable) }
                     return audio
                 }
-                if let audio = try? await direct(song) { return audio }
+                if let audio = try? await direct(song, quality: quality) { return audio }
                 try Task.checkCancellation()
                 guard let audio = await race(song, quality) else {
                     try Task.checkCancellation()
@@ -122,7 +122,7 @@ struct Resolver: Sendable {
                     pending -= 1
                     for candidate in candidates where candidate.platform == .kugou || candidate.platform == .netease {
                         pending += 1
-                        group.addTask { .direct(try? await direct(candidate)) }
+                        group.addTask { .direct(try? await direct(candidate, quality: quality)) }
                     }
                     for script in scripts { cross += candidates.map { ($0,script) } }
                 }
@@ -160,8 +160,9 @@ struct Resolver: Sendable {
         return ranked.sorted { $0.1 == $1.1 ? $0.2 < $1.2 : $0.1 > $1.1 }.prefix(3).map { $0.0 }
     }
 
-    private func direct(_ song: Song) async throws -> ResolvedAudio? {
+    private func direct(_ song: Song, quality: String = "320k") async throws -> ResolvedAudio? {
         let id = encoded(song.platformId)
+        let targetQuality = AudioQuality.from(raw: quality)
         func result(_ value: String, seconds: Double = 0) -> ResolvedAudio? {
             let expected = song.duration ?? 0
             if expected >= 60 && seconds > 0 && seconds < expected * 0.6 { return nil }
@@ -171,7 +172,8 @@ struct Resolver: Sendable {
         switch song.platform {
         case .netease:
             // TODO: support Android's authenticated EAPI v1 session. Phase 1 uses the public player endpoint.
-            let root = try await search.get("https://music.163.com/api/song/enhance/player/url?ids=%5B\(id)%5D&br=320000",
+            let br = targetQuality.neteaseBitrate
+            let root = try await search.get("https://music.163.com/api/song/enhance/player/url?ids=%5B\(id)%5D&br=\(br)",
                                             headers: ["Referer":"https://music.163.com/"], timeout: 5)
             guard let item = root.rows("data").first, item.string("code") == "200",
                   item["freeTrialInfo"] == nil || item["freeTrialInfo"] is NSNull,
@@ -191,7 +193,7 @@ struct Resolver: Sendable {
             }
             return nil
         case .kugou:
-            for (type,field) in [("320","320hash"),("128","hash")] {
+            for (type, field) in targetQuality.kugouCandidates {
                 guard let hash = song.raw[field], !hash.isEmpty else { continue }
                 try Task.checkCancellation()
                 guard let root = try? await kugou(song, hash, type), root.string("status") == "1",
