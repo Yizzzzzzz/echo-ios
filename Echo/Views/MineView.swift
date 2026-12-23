@@ -3,297 +3,189 @@ import SwiftUI
 @MainActor
 struct MineView: View {
     @EnvironmentObject private var library: LibraryStore
-    @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var theme: ThemeManager
-
-    @State private var showCreatePlaylistAlert = false
-    @State private var newPlaylistName = ""
-    @State private var phase2AlertTitle: String?
-    @State private var selectedCategory: String = "全部"
-
-    private let categories = ["全部", "流行", "摇滚", "民谣", "电子", "轻音乐", "古风", "欧美"]
+    @State private var category = "本地"
+    @State private var creating = false
+    @State private var name = ""
+    private let categories = ["本地", "收藏", "QQ音乐", "网易云", "哔哩哔哩", "酷狗", "音乐服务器"]
+    private var colors: PlatformPalette { theme.current.palette }
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    profileCard
-                    shortcutsGrid
-                    recentlyPlayedSection
-                    playlistsSection
-                    categoryChipsSection
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 96)
-            }
-            .navigationTitle("我的")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+            VStack(spacing: 0) {
+                HStack(spacing: 0) {
+                    Spacer()
+                    NavigationLink {
+                        stats
+                    } label: {
+                        Image(systemName: "chart.bar.fill").frame(width: 48, height: 48)
+                    }.accessibilityLabel("播放统计")
                     NavigationLink {
                         SettingsView()
                     } label: {
-                        Image(systemName: "gearshape")
-                    }
+                        Image(systemName: "gearshape").frame(width: 48, height: 48)
+                    }.accessibilityLabel("设置")
+                }
+                .font(.title3).foregroundStyle(colors.onContainer)
+                .padding(.trailing, 8).frame(height: 64).background(colors.header)
+                ScrollView {
+                    VStack(spacing: 14) {
+                        profile
+                        shortcuts
+                        if !library.recentlyPlayed.isEmpty { recent }
+                        EchoChips(items: categories, selection: $category)
+                        playlists
+                    }.padding(.vertical, 12)
                 }
             }
-            .alert("新建歌单", isPresented: $showCreatePlaylistAlert) {
-                TextField("歌单名称", text: $newPlaylistName)
+            .background(colors.background)
+            .toolbar(.hidden, for: .navigationBar)
+            .alert("新建歌单", isPresented: $creating) {
+                TextField("输入歌单名称", text: $name)
                 Button("取消", role: .cancel) {}
-                Button("创建") {
-                    library.createPlaylist(name: newPlaylistName)
-                    newPlaylistName = ""
+                Button("创建") { library.createPlaylist(name: name) }
+                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+    }
+
+    private var stats: some View {
+        List {
+            Section("概览") {
+                Text("听过 \(library.playCounts.count) 首")
+                Text("播放 \(library.playCounts.values.reduce(0, +)) 次")
+            }
+            Section("最近播放曲目的播放次数") {
+                ForEach(library.recentlyPlayed.filter { library.playCounts[$0.id] != nil }) { song in
+                    LabeledContent(song.title, value: "\(library.playCounts[song.id] ?? 0) 次")
                 }
             }
-            .alert(
-                phase2AlertTitle ?? "",
-                isPresented: Binding(
-                    get: { phase2AlertTitle != nil },
-                    set: { if !$0 { phase2AlertTitle = nil } }
-                )
-            ) {
-                Button("知道了", role: .cancel) {}
-            } message: {
-                Text("该功能将在 Phase 2 中提供。")
-            }
-        }
+        }.navigationTitle("播放统计").navigationBarTitleDisplayMode(.inline)
     }
 
-    // MARK: - Profile Card
-
-    private var profileCard: some View {
-        HStack(spacing: 14) {
-            ZStack {
-                Circle()
-                    .fill(theme.current.accentColor.opacity(0.18))
-                    .frame(width: 56, height: 56)
-                Image(systemName: "waveform.circle.fill")
-                    .font(.system(size: 34))
-                    .foregroundStyle(theme.current.accentColor)
+    private var profile: some View {
+        NavigationLink {
+            PendingSettings(title: "第三方平台登录")
+        } label: {
+            HStack(spacing: 14) {
+                Image(systemName: "music.note.list").font(.title2)
+                    .frame(width: 48, height: 48).background(colors.onContainer.opacity(0.18), in: Circle())
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("我的音乐库").font(.headline)
+                    Text(library.playCounts.isEmpty ? "登录平台账号以同步歌单" : "听过 \(library.playCounts.count) 首")
+                        .font(.subheadline).foregroundStyle(colors.onContainerVariant)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
             }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("我的音乐库")
-                    .font(.headline)
-                Text("未登录 · 本地模式，登录后可同步歌单")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer()
-        }
-        .padding(14)
-        .echoGlass(cornerRadius: 18)
+            .foregroundStyle(colors.onContainer).padding(.horizontal, 16).padding(.vertical, 14)
+            .background(colors.header, in: RoundedRectangle(cornerRadius: 16))
+        }.buttonStyle(.plain).padding(.horizontal)
     }
 
-    // MARK: - Shortcuts
-
-    private var shortcutsGrid: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 4), spacing: 12) {
-            NavigationLink {
-                FavoritesListView()
-            } label: {
-                shortcutCell(icon: "heart.fill", title: "我喜欢", badge: "\(library.favorites.count)", tint: .red)
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                phase2AlertTitle = "下载管理"
-            } label: {
-                shortcutCell(icon: "arrow.down.circle.fill", title: "下载", badge: "Phase 2", tint: theme.current.accentColor)
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                phase2AlertTitle = "本地音乐"
-            } label: {
-                shortcutCell(icon: "folder.fill", title: "本地", badge: "Phase 2", tint: .orange)
-            }
-            .buttonStyle(.plain)
-
-            NavigationLink {
-                AudioSourcesView()
-            } label: {
-                shortcutCell(icon: "antenna.radiowaves.left.and.right", title: "音源", badge: "管理", tint: theme.current.accentColor)
-            }
-            .buttonStyle(.plain)
-        }
+    private var shortcuts: some View {
+        HStack(spacing: 10) {
+            NavigationLink { LibrarySongs(recent: false) } label: { tile("我喜欢", "heart.fill") }
+            NavigationLink { PendingSettings(title: "下载管理") } label: { tile("下载", "arrow.down.to.line") }
+            Button { category = "本地" } label: { tile("本地", "folder.fill") }
+            NavigationLink { AudioSourcesView() } label: { tile("音源", "waveform") }
+        }.buttonStyle(.plain).padding(.horizontal)
     }
 
-    private func shortcutCell(icon: String, title: String, badge: String, tint: Color) -> some View {
+    private func tile(_ title: String, _ icon: String) -> some View {
         VStack(spacing: 6) {
-            Image(systemName: icon)
-                .font(.title3)
-                .foregroundStyle(tint)
-            Text(title)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.primary)
-            Text(badge)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+            Image(systemName: icon).font(.system(size: 21)).frame(height: 22).foregroundStyle(colors.primary)
+            Text(title).font(.caption).foregroundStyle(colors.onSurfaceVariant)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 12)
-        .echoGlass(cornerRadius: 14)
+        .frame(maxWidth: .infinity).padding(.vertical, 12)
+        .background(colors.surfaceContainerLow, in: RoundedRectangle(cornerRadius: 16))
     }
 
-    // MARK: - Recently Played
-
-    private var recentlyPlayedSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+    private var recent: some View {
+        VStack(spacing: 8) {
             HStack {
-                Text("最近播放")
-                    .font(.headline)
+                Text("最近播放").font(.headline)
                 Spacer()
-                if !library.recentlyPlayed.isEmpty {
-                    Text("最近 \(library.recentlyPlayed.count) 首")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                NavigationLink { LibrarySongs(recent: true) } label: {
+                    HStack(spacing: 4) { Text("全部"); Image(systemName: "chevron.right") }
+                        .font(.subheadline)
                 }
-            }
-
-            if library.recentlyPlayed.isEmpty {
-                Text("暂无播放记录，去搜索页听首歌吧")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 12)
-            } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: 12) {
-                        ForEach(library.recentlyPlayed) { song in
-                            Button {
-                                player.play(song: song, in: library.recentlyPlayed)
-                            } label: {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    SongArtworkView(url: song.coverURL, size: 112, cornerRadius: 12)
-                                    Text(song.title)
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                    Text(song.artist)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                                .frame(width: 112, alignment: .leading)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-            }
+            }.padding(.horizontal)
+            SongStrip(songs: library.recentlyPlayed)
         }
     }
 
-    // MARK: - Local Playlists
-
-    private var playlistsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("我的歌单")
-                    .font(.headline)
-                Spacer()
-                Button {
-                    newPlaylistName = ""
-                    showCreatePlaylistAlert = true
-                } label: {
-                    Label("新建", systemImage: "plus")
-                        .font(.caption.weight(.medium))
+    @ViewBuilder private var playlists: some View {
+        if category == "本地" {
+            VStack(spacing: 12) {
+                Button { name = ""; creating = true } label: {
+                    Label("新建歌单", systemImage: "plus").frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .tint(theme.current.accentColor)
-            }
-
-            if library.playlists.isEmpty {
-                Text("还没有本地歌单，点击右上角新建")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical, 8)
-            } else {
-                VStack(spacing: 10) {
-                    ForEach(library.playlists) { playlist in
-                        NavigationLink {
-                            PlaylistDetailView(playlistId: playlist.id)
-                        } label: {
-                            HStack(spacing: 12) {
-                                SongArtworkView(url: playlist.songs.first?.coverURL, size: 48, cornerRadius: 10)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(playlist.name)
-                                        .font(.body.weight(.medium))
-                                        .foregroundStyle(.primary)
-                                    Text("\(playlist.songs.count) 首歌曲")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.caption)
-                                    .foregroundStyle(.tertiary)
-                            }
-                            .padding(10)
-                            .echoGlass(cornerRadius: 14)
+                ForEach(library.playlists) { list in
+                    NavigationLink {
+                        PlaylistDetailView(playlistId: list.id)
+                    } label: {
+                        HStack {
+                            SongArtworkView(url: list.songs.first?.coverURL, size: 48)
+                            Text(list.name)
+                            Spacer()
+                            Text("\(list.songs.count) 首").foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.plain)
-                    }
+                    }.buttonStyle(.plain)
                 }
-            }
-        }
-    }
-
-    // MARK: - Playlist Categories Chips
-
-    private var categoryChipsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("歌单分类")
-                .font(.headline)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(categories, id: \.self) { category in
-                        let isSelected = selectedCategory == category
-                        Button {
-                            selectedCategory = category
-                        } label: {
-                            Text(category)
-                                .font(.caption.weight(.medium))
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 7)
-                                .background(
-                                    isSelected ? theme.current.accentColor : Color.secondary.opacity(0.14),
-                                    in: Capsule()
-                                )
-                                .foregroundStyle(isSelected ? Color.white : Color.primary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
+            }.padding(.horizontal)
+        } else if category == "收藏" {
+            NavigationLink { LibrarySongs(recent: false) } label: {
+                Label("我喜欢", systemImage: "heart.fill").frame(maxWidth: .infinity, alignment: .leading)
+            }.padding(.horizontal)
+        } else if category == "音乐服务器" {
+            Text("敬请期待").foregroundStyle(.secondary)
+        } else {
+            NavigationLink("登录平台账号以同步歌单") { PendingSettings(title: "第三方平台登录") }
         }
     }
 }
 
 @MainActor
-private struct FavoritesListView: View {
+struct SongStrip: View {
+    let songs: [Song]
+    @EnvironmentObject private var player: AudioPlayerManager
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(spacing: 10) {
+                ForEach(songs) { song in
+                    Button { player.play(song: song, in: songs) } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            SongArtworkView(url: song.coverURL, size: 104, cornerRadius: 14)
+                            Text(song.title).font(.subheadline)
+                            Text(song.artist).font(.caption).foregroundStyle(.secondary)
+                        }.lineLimit(1).frame(width: 104, alignment: .leading)
+                    }.buttonStyle(.plain)
+                }
+            }.padding(.horizontal)
+        }
+    }
+}
+
+@MainActor
+private struct LibrarySongs: View {
+    let recent: Bool
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var player: AudioPlayerManager
 
     var body: some View {
+        let songs = recent ? library.recentlyPlayed : library.favorites
         List {
-            if library.favorites.isEmpty {
-                ContentUnavailableView("暂无喜欢的歌曲", systemImage: "heart")
-            } else {
-                ForEach(library.favorites) { song in
-                    SongRowView(
-                        song: song,
-                        isCurrent: player.currentSong?.id == song.id
-                    ) {
-                        player.play(song: song, in: library.favorites)
-                    }
+            if songs.isEmpty { Text("暂无歌曲") }
+            ForEach(songs) { song in
+                SongRowView(song: song, isCurrent: player.currentSong?.id == song.id) {
+                    player.play(song: song, in: songs)
                 }
             }
         }
         .listStyle(.plain)
-        .navigationTitle("我喜欢")
+        .navigationTitle(recent ? "最近播放" : "我喜欢")
         .navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -314,7 +206,7 @@ private struct PlaylistDetailView: View {
         List {
             if let playlist {
                 if playlist.songs.isEmpty {
-                    ContentUnavailableView("歌单为空", systemImage: "music.note.list")
+                    ContentUnavailableView("歌单内暂无歌曲", systemImage: "music.note.list")
                 } else {
                     ForEach(playlist.songs) { song in
                         SongRowView(

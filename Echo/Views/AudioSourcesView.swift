@@ -2,162 +2,158 @@ import SwiftUI
 
 @MainActor
 struct AudioSourcesView: View {
-    @ObservedObject private var scriptStore = LxScriptStore.shared
+    @ObservedObject private var store = LxScriptStore.shared
     @EnvironmentObject private var theme: ThemeManager
-
-    @State private var gdMusicEnabled: Bool = GdMusic.isEnabled
-    @State private var showImportSheet = false
-    @State private var importURLString = ""
-    @State private var isImporting = false
-    @State private var importError: String?
+    @State private var gd = GdMusic.isEnabled
+    @State private var mode: SourceImport?
+    @State private var deleting: LxScript?
 
     var body: some View {
         List {
             Section {
-                Toggle(isOn: $gdMusicEnabled) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("GD音乐台兜底源")
-                            .font(.body.weight(.medium))
-                        Text("当已导入音源无法解析时自动回退")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .tint(theme.current.accentColor)
-                .onChange(of: gdMusicEnabled) { _, newValue in
-                    GdMusic.isEnabled = newValue
-                }
-            } header: {
-                Text("内置兜底音源")
-            } footer: {
-                Text("音源支持：GD音乐台 (music-api.gdstudio.xyz)，仅供个人学习与试听使用。")
+                Text("已启用 \(store.scripts.filter(\.enabled).count) / 共 \(store.scripts.count) 个自定义音源")
+                    .font(.headline)
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())]) {
+                    Button("粘贴脚本") { mode = .paste }
+                    Button("链接导入") { mode = .url }
+                    Button("批量导入链接") { mode = .batch }
+                    Button("一键探活") {}.disabled(true)
+                }.buttonStyle(.bordered)
             }
-
             Section {
-                if scriptStore.scripts.isEmpty {
-                    VStack(spacing: 8) {
-                        Image(systemName: "doc.badge.plus")
-                            .font(.title2)
-                            .foregroundStyle(.secondary)
-                        Text("尚未导入自定义音源脚本")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                        Text("支持通过 URL 导入 LX Music 兼容 JS 音源脚本")
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
+                Toggle(isOn: $gd) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("GD音乐台兜底源 · 内置").font(.headline)
+                        Text("由 GD音乐台（music.gdstudio.xyz）提供，竞速 3 秒无结果时自动兜底")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 20)
-                } else {
-                    ForEach(scriptStore.scripts) { script in
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(script.name)
-                                    .font(.body.weight(.medium))
+                }.onChange(of: gd) { _, enabled in GdMusic.isEnabled = enabled }
+            }
+            Section {
+                if store.scripts.isEmpty {
+                    Text("还没有导入任何自定义音源").foregroundStyle(.secondary)
+                }
+                ForEach(store.scripts) { script in
+                    let index = store.scripts.firstIndex(where: { $0.id == script.id }) ?? 0
+                    HStack {
+                        Text("#\(index + 1)").font(.caption)
+                        Toggle(isOn: Binding(get: { script.enabled }, set: { store.setEnabled(id: script.id, enabled: $0) })) {
+                            VStack(alignment: .leading) {
+                                Text(script.name).lineLimit(1)
                                 if let version = script.version, !version.isEmpty {
-                                    Text("v\(version)")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                    Text(version).font(.caption).foregroundStyle(.secondary)
                                 }
                             }
-                            Spacer()
-                            Toggle("", isOn: Binding(
-                                get: { script.isEnabled },
-                                set: { enabled in
-                                    scriptStore.setEnabled(id: script.id, enabled: enabled)
-                                }
-                            ))
-                            .labelsHidden()
-                            .tint(theme.current.accentColor)
                         }
+                        Menu {
+                            Button("置顶音源") { store.move(id: script.id, to: 0) }.disabled(index == 0)
+                            Button("前移") { store.move(id: script.id, to: index - 1) }.disabled(index == 0)
+                            Button("后移") { store.move(id: script.id, to: index + 1) }.disabled(index + 1 >= store.scripts.count)
+                            Button("删除音源", role: .destructive) { deleting = script }
+                        } label: { Image(systemName: "ellipsis").frame(width: 32, height: 44) }
                     }
-                    .onDelete { offsets in
-                        for index in offsets.reversed() {
-                            let script = scriptStore.scripts[index]
-                            scriptStore.delete(id: script.id)
-                        }
-                    }
-                }
-            } header: {
-                Text("已导入音源脚本")
-            }
-        }
-        .navigationTitle("音源管理")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    importURLString = ""
-                    importError = nil
-                    showImportSheet = true
-                } label: {
-                    Image(systemName: "plus")
                 }
             }
         }
-        .sheet(isPresented: $showImportSheet) {
-            NavigationStack {
-                Form {
-                    Section {
-                        TextField("https://example.com/source.js", text: $importURLString)
-                            .keyboardType(.URL)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                    } header: {
-                        Text("脚本 URL")
-                    } footer: {
-                        if let importError {
-                            Text(importError)
-                                .foregroundStyle(.red)
-                        } else {
-                            Text("输入 LX 音源脚本的直链地址，导入后将自动启用。")
-                        }
-                    }
-                }
-                .navigationTitle("导入音源")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("取消") { showImportSheet = false }.disabled(isImporting)
-                    }
-                    ToolbarItem(placement: .confirmationAction) {
-                        if isImporting {
-                            ProgressView()
-                        } else {
-                            Button("导入") {
-                                performImport()
-                            }
-                            .disabled(importURLString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        }
-                    }
-                }
-            }
-            .interactiveDismissDisabled(isImporting)
-            .presentationDetents([.medium])
+        .scrollContentBackground(.hidden).background(theme.current.palette.background)
+        .navigationTitle("自定义音源").navigationBarTitleDisplayMode(.inline)
+        .sheet(item: $mode) { SourceImportSheet(mode: $0) }
+        .alert("删除自定义音源", isPresented: Binding(
+            get: { deleting != nil }, set: { if !$0 { deleting = nil } }
+        ), presenting: deleting) { source in
+            Button("取消", role: .cancel) {}
+            Button("删除", role: .destructive) { store.delete(id: source.id) }
+        } message: { source in
+            Text("确定要删除「\(source.name)」吗？删除后将无法恢复，需要重新导入。")
+        }
+    }
+}
+
+private enum SourceImport: String, Identifiable {
+    case paste = "粘贴源脚本导入"
+    case url = "通过链接导入音源"
+    case batch = "批量导入链接"
+    var id: String { rawValue }
+}
+
+@MainActor
+private struct SourceImportSheet: View {
+    let mode: SourceImport
+    @Environment(\.dismiss) private var dismiss
+    @State private var input = ""
+    @State private var busy = false
+    @State private var message = ""
+    @State private var finished = false
+
+    private var links: [URL] {
+        let parts = input.components(separatedBy: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",，")))
+        var seen = Set<URL>()
+        return parts.compactMap { part in
+            guard let url = URL(string: part), let scheme = url.scheme?.lowercased(),
+                  ["http", "https"].contains(scheme), url.host?.isEmpty == false,
+                  seen.insert(url).inserted else { return nil }
+            return url
         }
     }
 
-    private func performImport() {
-        let trimmed = importURLString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed), ["http","https"].contains(url.scheme?.lowercased() ?? ""), url.host?.isEmpty == false else {
-            importError = "请输入有效的 HTTP/HTTPS 链接"
-            return
-        }
-        isImporting = true
-        importError = nil
-        Task {
-            do {
-                try await scriptStore.importFromURL(url)
-                await MainActor.run {
-                    isImporting = false
-                    showImportSheet = false
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    if mode == .url {
+                        TextField("https://example.com/source.js", text: $input).keyboardType(.URL)
+                    } else {
+                        TextEditor(text: $input).frame(minHeight: 140)
+                    }
+                } header: {
+                    switch mode {
+                    case .url: Text("脚本直链（http/https）")
+                    case .batch: Text("粘贴包含多个脚本链接的文本")
+                    case .paste: Text("LX 自定义源脚本（JS）")
+                    }
+                } footer: {
+                    if mode != .paste { Text("已识别 \(links.count) 个去重链接") }
                 }
-            } catch {
-                await MainActor.run {
-                    isImporting = false
-                    importError = "导入失败：\(error.localizedDescription)"
+                .textInputAutocapitalization(.never).autocorrectionDisabled().disabled(busy || finished)
+                if !message.isEmpty { Text(message) }
+            }
+            .navigationTitle(mode.rawValue).navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(finished ? "完成" : "取消") { dismiss() }.disabled(busy)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if busy {
+                        ProgressView()
+                    } else if !finished {
+                        Button("导入") { busy = true; Task { await runImport() } }
+                            .disabled(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                                      (mode == .url && links.count != 1) || (mode == .batch && links.isEmpty))
+                    }
                 }
             }
-        }
+        }.interactiveDismissDisabled(busy)
+    }
+
+    private func runImport() async {
+        defer { busy = false }
+        let store = LxScriptStore.shared
+        do {
+            if mode == .paste {
+                try store.importScript(text: input)
+            } else if mode == .url, let url = links.first {
+                try await store.importFromURL(url)
+            } else {
+                let urls = links
+                var success = 0
+                for url in urls {
+                    if (try? await store.importFromURL(url)) != nil { success += 1 }
+                }
+                message = "成功 \(success) · 失败 \(urls.count - success)"
+                finished = true
+                return
+            }
+            dismiss()
+        } catch { message = "导入失败：\(error.localizedDescription)" }
     }
 }

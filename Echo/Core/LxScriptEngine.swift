@@ -90,6 +90,14 @@ final class LxScriptStore: ObservableObject {
         persist()
     }
 
+    func move(id: UUID, to destination: Int) {
+        guard let index = scripts.firstIndex(where: { $0.id == id }),
+              scripts.indices.contains(destination), destination != index else { return }
+        let source = scripts.remove(at: index)
+        scripts.insert(source, at: destination)
+        persist()
+    }
+
     func delete(id: UUID) {
         scripts.removeAll { $0.id == id }
         persist()

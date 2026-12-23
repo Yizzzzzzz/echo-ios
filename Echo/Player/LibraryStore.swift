@@ -19,6 +19,7 @@ private struct PersistedLibrary: Codable {
     var favorites: [Song] = []
     var recentlyPlayed: [Song] = []
     var playlists: [UserPlaylist] = []
+    var playCounts: [String: Int]?
     var searchHistory: [String] = []
 }
 
@@ -28,6 +29,8 @@ final class LibraryStore: ObservableObject {
     @Published private(set) var recentlyPlayed: [Song] = []
     @Published private(set) var playlists: [UserPlaylist] = []
     @Published private(set) var searchHistory: [String] = []
+
+    @Published private(set) var playCounts: [String: Int] = [:]
 
     private let maxRecentCount = 10
     private let maxSearchHistoryCount = 20
@@ -60,6 +63,7 @@ final class LibraryStore: ObservableObject {
     // MARK: - Recently Played
 
     func recordPlayed(_ song: Song) {
+        playCounts[song.id, default: 0] += 1
         recentlyPlayed.removeAll(where: { $0.id == song.id })
         recentlyPlayed.insert(song, at: 0)
         if recentlyPlayed.count > maxRecentCount {
@@ -126,6 +130,7 @@ final class LibraryStore: ObservableObject {
               let decoded = try? JSONDecoder().decode(PersistedLibrary.self, from: data) else {
             return
         }
+        playCounts = decoded.playCounts ?? [:]
         favorites = decoded.favorites
         recentlyPlayed = Array(decoded.recentlyPlayed.prefix(maxRecentCount))
         playlists = decoded.playlists
@@ -137,6 +142,7 @@ final class LibraryStore: ObservableObject {
             favorites: favorites,
             recentlyPlayed: recentlyPlayed,
             playlists: playlists,
+            playCounts: playCounts,
             searchHistory: searchHistory
         )
         if let data = try? JSONEncoder().encode(payload) {

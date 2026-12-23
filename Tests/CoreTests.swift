@@ -93,3 +93,42 @@ extension CoreTests {
     }
 }
 #endif
+
+extension CoreTests {
+    func testHomeTracksUseSearchSongFormat() throws {
+        let album: JSONObject = ["id": 45, "name": "Album", "picUrl": "http://example.org/art"]
+        let artists = [["name": "Artist"]]
+        let rows: [JSONObject] = [
+            ["id": 1, "name": "One", "album": album, "artists": artists, "duration": 32100],
+            ["id": 2, "name": "Two", "al": album, "ar": artists, "dt": 32100]
+        ]
+        let songs = try HomeFeed.parseTracks(rows)
+        XCTAssertEqual(songs.map(\.id), ["netease:1", "netease:2"])
+        for song in songs {
+            XCTAssertEqual(song.duration, 32.1)
+            XCTAssertEqual(song.artist, "Artist")
+            XCTAssertEqual(song.album, "Album")
+            XCTAssertEqual(song.raw["albumId"], "45")
+            XCTAssertEqual(song.coverURL?.scheme, "https")
+        }
+    }
+
+    func testMusicRankVideoID() {
+        XCTAssertEqual(HomeFeed.videoID(170001), "BV17x411w7KC")
+    }
+
+    func testPlatformOrder() {
+        XCTAssertEqual(Platform.searchOrder, [.kugou, .kuwo, .netease, .bilibili, .migu, .qq])
+    }
+}
+
+extension CoreTests {
+    func testMusicRankPrefersOfficialVideoAndSkipsMissingIDs() throws {
+        let rows: [JSONObject] = [
+            ["music_title": "A", "mv_aid": 1, "mv_bvid": "MV", "creation_aid": 2, "creation_bvid": "Other"],
+            ["music_title": "B", "mv_aid": 0, "creation_aid": 3, "creation_bvid": "Upload"],
+            ["music_title": "C", "mv_bvid": "Missing"]
+        ]
+        XCTAssertEqual(try HomeFeed.rankSongs(rows).map(\.platformId), ["MV", "Upload"])
+    }
+}

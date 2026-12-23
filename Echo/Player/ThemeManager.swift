@@ -1,3 +1,4 @@
+import UIKit
 import SwiftUI
 
 enum EchoTheme: String, CaseIterable, Identifiable, Codable {
@@ -21,27 +22,158 @@ enum EchoTheme: String, CaseIterable, Identifiable, Codable {
         }
     }
 
-    var accentColor: Color {
+    var accentColor: Color { palette.primary }
+
+    var palette: PlatformPalette {
         switch self {
-        case .qqGreen: return Color(red: 0.19, green: 0.76, blue: 0.49)      // #31C27C
-        case .neteaseRed: return Color(red: 0.87, green: 0.18, blue: 0.18)   // #DD2E2E
-        case .kugouBlue: return Color(red: 0.05, green: 0.56, blue: 0.99)    // #0C8FFC
-        case .bilibiliPink: return Color(red: 0.98, green: 0.45, blue: 0.60) // #FB7299
-        case .deepBlack: return Color(red: 0.18, green: 0.19, blue: 0.22)    // #2E3038
-        case .wisteria: return Color(red: 0.58, green: 0.44, blue: 0.86)     // #9370DB
+        case .qqGreen: return Self.qqGreenColors
+        case .neteaseRed: return Self.neteaseRedColors
+        case .kugouBlue: return Self.kugouBlueColors
+        case .bilibiliPink: return Self.bilibiliPinkColors
+        case .deepBlack: return Self.deepBlackColors
+        case .wisteria: return Self.wisteriaColors
         }
     }
 
-    var secondaryTint: Color {
-        accentColor.opacity(0.16)
-    }
+    private static let qqGreenColors = PlatformPalette(
+        primary: adaptive(0x146B41, 0x31C27C),
+        onPrimary: adaptive(0xFFFFFF, 0x00381D),
+        background: adaptive(0xF3FAF6, 0x0E1612),
+        onSurface: adaptive(0x121F18, 0xE5F2EA),
+        onSurfaceVariant: adaptive(0x3B4F44, 0xB6CCBF),
+        surfaceContainerLow: adaptive(0xDFEFE6, 0x18241E),
+        primaryContainer: adaptive(0xA8EBC8, 0x145C38),
+        onPrimaryContainer: adaptive(0x05381F, 0xC8F3DC),
+        surfaceContainerHigh: adaptive(0xCBE0D4, 0x26382E),
+        secondaryContainer: adaptive(0xD2EEDF, 0x254D39),
+        onSecondaryContainer: adaptive(0x103523, 0xD2EEDF),
+        container: adaptive(0xC7F0DA, 0x143E29),
+        containerEnd: adaptive(0xEAF7F0, 0x101D16),
+        onContainer: adaptive(0x05381F, 0xC8F3DC),
+        onContainerVariant: adaptive(0x2B533E, 0x9FC2AE)
+    )
 
-    var preferredColorScheme: ColorScheme? {
-        switch self {
-        case .deepBlack: return .dark
-        default: return nil
-        }
+    private static let neteaseRedColors = PlatformPalette(
+        primary: adaptive(0xAE1B18, 0xFF6B63),
+        onPrimary: adaptive(0xFFFFFF, 0x4D0806),
+        background: adaptive(0xFDF6F5, 0x171111),
+        onSurface: adaptive(0x231918, 0xF4E6E4),
+        onSurfaceVariant: adaptive(0x564240, 0xCDB3AF),
+        surfaceContainerLow: adaptive(0xF3E2DF, 0x261C1B),
+        primaryContainer: adaptive(0xFFDAD6, 0x7A1714),
+        onPrimaryContainer: adaptive(0x410402, 0xFFDAD6),
+        surfaceContainerHigh: adaptive(0xE5CCC8, 0x382A28),
+        secondaryContainer: adaptive(0xFCDCD7, 0x5D3A35),
+        onSecondaryContainer: adaptive(0x2E1411, 0xFCDCD7),
+        container: adaptive(0xFCE0DC, 0x4D1816),
+        containerEnd: adaptive(0xFBF0EE, 0x1F1515),
+        onContainer: adaptive(0x410402, 0xFFDAD6),
+        onContainerVariant: adaptive(0x633F3B, 0xD1B0AC)
+    )
+
+    private static let kugouBlueColors = PlatformPalette(
+        primary: adaptive(0x0760B0, 0x5CB8FF),
+        onPrimary: adaptive(0xFFFFFF, 0x003159),
+        background: adaptive(0xF3F8FD, 0x0D141C),
+        onSurface: adaptive(0x131D26, 0xE4EEF8),
+        onSurfaceVariant: adaptive(0x3E4E5E, 0xA9BCD0),
+        surfaceContainerLow: adaptive(0xE0ECF7, 0x17222E),
+        primaryContainer: adaptive(0xCDE7FF, 0x0A4B85),
+        onPrimaryContainer: adaptive(0x00284D, 0xCDE7FF),
+        surfaceContainerHigh: adaptive(0xCCDFF0, 0x253647),
+        secondaryContainer: adaptive(0xD3E7FA, 0x2B4863),
+        onSecondaryContainer: adaptive(0x102A40, 0xD3E7FA),
+        container: adaptive(0xD1E8FC, 0x103457),
+        containerEnd: adaptive(0xEAF3FC, 0x111B26),
+        onContainer: adaptive(0x00284D, 0xCDE7FF),
+        onContainerVariant: adaptive(0x2F4B66, 0x9FBAD4)
+    )
+
+    private static let bilibiliPinkColors = PlatformPalette(
+        primary: adaptive(0xA62452, 0xFF8AB0),
+        onPrimary: adaptive(0xFFFFFF, 0x540C28),
+        background: adaptive(0xFDF5F8, 0x171014),
+        onSurface: adaptive(0x23181C, 0xF5E5EB),
+        onSurfaceVariant: adaptive(0x564048, 0xCDB1BC),
+        surfaceContainerLow: adaptive(0xF4E1E8, 0x261B20),
+        primaryContainer: adaptive(0xFFD8E4, 0x7D1F43),
+        onPrimaryContainer: adaptive(0x470820, 0xFFD8E4),
+        surfaceContainerHigh: adaptive(0xE5CBD5, 0x382931),
+        secondaryContainer: adaptive(0xFCD9E5, 0x5E3947),
+        onSecondaryContainer: adaptive(0x30121E, 0xFCD9E5),
+        container: adaptive(0xFCDCE7, 0x4F1A2F),
+        containerEnd: adaptive(0xFBEFF3, 0x20151B),
+        onContainer: adaptive(0x470820, 0xFFD8E4),
+        onContainerVariant: adaptive(0x633B4A, 0xD4B0BE)
+    )
+
+    private static let deepBlackColors = PlatformPalette(
+        primary: adaptive(0x1A1C1E, 0xE8EAED),
+        onPrimary: adaptive(0xFFFFFF, 0x121316),
+        background: adaptive(0xF6F6F8, 0x090A0C),
+        onSurface: adaptive(0x161719, 0xECEDEF),
+        onSurfaceVariant: adaptive(0x484B50, 0xB2B6BD),
+        surfaceContainerLow: adaptive(0xE7E8EC, 0x181A1E),
+        primaryContainer: adaptive(0xE0E2E6, 0x33363B),
+        onPrimaryContainer: adaptive(0x111315, 0xF1F3F5),
+        surfaceContainerHigh: adaptive(0xD6D9DF, 0x292C33),
+        secondaryContainer: adaptive(0xE4E6EA, 0x2D3035),
+        onSecondaryContainer: adaptive(0x1A1C1E, 0xE4E6EA),
+        container: adaptive(0xE2E4E8, 0x22252A),
+        containerEnd: adaptive(0xF1F2F5, 0x101215),
+        onContainer: adaptive(0x111315, 0xF1F3F5),
+        onContainerVariant: adaptive(0x45484E, 0xB4B8C0)
+    )
+
+    private static let wisteriaColors = PlatformPalette(
+        primary: adaptive(0x6842B5, 0xC7B0FF),
+        onPrimary: adaptive(0xFFFFFF, 0x2E1463),
+        background: adaptive(0xF8F5FD, 0x120F18),
+        onSurface: adaptive(0x1C1824, 0xECE6F6),
+        onSurfaceVariant: adaptive(0x494257, 0xC0B6D2),
+        surfaceContainerLow: adaptive(0xEAE3F6, 0x211B2D),
+        primaryContainer: adaptive(0xE9DDFF, 0x4A2B8A),
+        onPrimaryContainer: adaptive(0x24065A, 0xE9DDFF),
+        surfaceContainerHigh: adaptive(0xD9CEEC, 0x332B44),
+        secondaryContainer: adaptive(0xE8DEF8, 0x493E62),
+        onSecondaryContainer: adaptive(0x1E1433, 0xE8DEF8),
+        container: adaptive(0xE8DDFC, 0x342159),
+        containerEnd: adaptive(0xF4EFFB, 0x191423),
+        onContainer: adaptive(0x24065A, 0xE9DDFF),
+        onContainerVariant: adaptive(0x4A3D63, 0xC3B6DB)
+    )
+}
+
+// Light and dark pairs from Android PlatformTheme.kt, including header colors.
+struct PlatformPalette {
+    let primary: Color
+    let onPrimary: Color
+    let background: Color
+    let onSurface: Color
+    let onSurfaceVariant: Color
+    let surfaceContainerLow: Color
+    let primaryContainer: Color
+    let onPrimaryContainer: Color
+    let surfaceContainerHigh: Color
+    let secondaryContainer: Color
+    let onSecondaryContainer: Color
+    let container: Color
+    let containerEnd: Color
+    let onContainer: Color
+    let onContainerVariant: Color
+
+    var header: LinearGradient {
+        LinearGradient(colors: [container, containerEnd], startPoint: .leading, endPoint: .trailing)
     }
+}
+
+private func adaptive(_ light: Int, _ dark: Int) -> Color {
+    Color(uiColor: UIColor { traits in
+        let rgb = traits.userInterfaceStyle == .dark ? dark : light
+        return UIColor(red: CGFloat(rgb >> 16) / 255,
+                       green: CGFloat((rgb >> 8) & 255) / 255,
+                       blue: CGFloat(rgb & 255) / 255, alpha: 1)
+    })
 }
 
 @MainActor

@@ -3,63 +3,46 @@ import SwiftUI
 @MainActor
 struct MiniPlayerBar: View {
     let onExpand: () -> Void
-
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var theme: ThemeManager
 
     var body: some View {
         if let song = player.currentSong {
-            EchoGlassContainer {
-                HStack(spacing: 12) {
+            GeometryReader { geometry in
+                let wide = geometry.size.width >= 376
+                HStack(spacing: 0) {
                     Button(action: onExpand) {
                         HStack(spacing: 12) {
-                            SongArtworkView(url: song.coverURL, size: 42, cornerRadius: 8)
-
+                            SongArtworkView(url: song.coverURL, size: 40, cornerRadius: 8)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(song.title)
-                                    .font(.subheadline.weight(.semibold))
-                                    .lineLimit(1)
-                                Text(song.artist)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-
-                            Spacer(minLength: 8)
-                        }
-                        .contentShape(Rectangle())
+                                Text(song.title).font(.subheadline.weight(.semibold))
+                                Text(song.artist).font(.caption).foregroundStyle(theme.current.palette.onSurfaceVariant)
+                            }.lineLimit(1)
+                            Spacer(minLength: 12)
+                        }.contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-
-                    if player.isLoading {
-                        ProgressView().controlSize(.small)
-                    }
-                    Button {
-                        player.togglePlayPause()
-                    } label: {
-                        Image(systemName: player.isPlaying || player.isLoading ? "pause.fill" : "play.fill")
-                            .font(.title3)
-                            .foregroundStyle(theme.current.accentColor)
-                            .frame(width: 36, height: 36)
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        player.next()
-                    } label: {
-                        Image(systemName: "forward.fill")
-                            .font(.subheadline)
-                            .foregroundStyle(.primary)
-                            .frame(width: 32, height: 32)
-                    }
-                    .buttonStyle(.plain)
+                    if wide { control("backward.end.fill", "上一首", player.previous) }
+                    control(player.isPlaying || player.isLoading ? "pause.fill" : "play.fill",
+                            player.isPlaying || player.isLoading ? "暂停" : "播放", player.togglePlayPause)
+                    if wide { control("forward.end.fill", "下一首", player.next) }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .echoGlassCapsule()
-                .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
-            }
-            .padding(.horizontal, 14)
+                .buttonStyle(.plain).foregroundStyle(theme.current.palette.onSurface)
+                .padding(.horizontal, 12).frame(height: 56)
+                .echoGlass(cornerRadius: 16)
+                .simultaneousGesture(DragGesture(minimumDistance: 20).onEnded { value in
+                    let offset = value.translation
+                    if abs(offset.width) > abs(offset.height) {
+                        if offset.width < -72 { player.next() }
+                        if offset.width > 72 { player.previous() }
+                    } else if offset.height < -40 { onExpand() }
+                })
+            }.frame(height: 56).padding(.horizontal, 12)
         }
+    }
+
+    private func control(_ icon: String, _ name: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon).font(.title3).frame(width: 48, height: 48)
+        }.accessibilityLabel(name)
     }
 }

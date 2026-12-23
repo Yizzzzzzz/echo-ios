@@ -1,4 +1,5 @@
 import SwiftUI
+import MediaPlayer
 
 @MainActor
 struct FullPlayerView: View {
@@ -12,143 +13,134 @@ struct FullPlayerView: View {
     @State private var showLyricsOnly = false
     @State private var showQueueSheet = false
 
+    @State private var together = false
+    @State private var volume = false
+    private var colors: PlatformPalette { theme.current.palette }
+
     var body: some View {
-        ZStack {
-            backgroundLayer
-
-            VStack(spacing: 20) {
+        GeometryReader { geometry in
+            let compact = geometry.size.height < 510
+            VStack(spacing: compact ? 4 : 12) {
                 topBar
-
-                if showLyricsOnly {
-                    lyricsView
-                        .onTapGesture {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                showLyricsOnly = false
-                            }
+                if compact && !showLyricsOnly {
+                    HStack(spacing: 18) {
+                        cover(size: min(geometry.size.width * 0.3, max(64, geometry.size.height - 100)))
+                        VStack(spacing: 4) {
+                            identity
+                            transport
                         }
+                    }
                 } else {
-                    coverAndLyricsPreview
+                    if showLyricsOnly {
+                        lyricsView
+                        HStack(spacing: 16) {
+                            Spacer()
+                            Text("译")
+                            Text("音")
+                        }.foregroundStyle(.tertiary)
+                    } else {
+                        cover(size: min(geometry.size.width - 48, max(96, geometry.size.height - 400)))
+                        identity
+                        Spacer(minLength: 0)
+                        Button { showLyricsOnly = true } label: {
+                            Text(currentLine).font(.body.weight(.medium)).lineLimit(2)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    transport
                 }
-
-                Spacer(minLength: 0)
-
-                if let error = player.errorMessage {
-                    Text(error)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                        .lineLimit(2)
-                        .padding(.horizontal)
-                }
-
-                progressSection
-                controlsSection
             }
             .padding(.horizontal, 24)
-            .padding(.top, 12)
-            .padding(.bottom, 28)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .foregroundStyle(colors.onSurface)
+            .background(LinearGradient(colors: [colors.container, colors.background],
+                                       startPoint: .top, endPoint: .bottom).ignoresSafeArea())
         }
-        .sheet(isPresented: $showQueueSheet) {
-            PlayQueueSheet()
+        .sheet(isPresented: $showQueueSheet) { PlayQueueSheet() }
+        .sheet(isPresented: $together) { NavigationStack { PendingSettings(title: "一起听", fromPlayer: true) } }
+        .sheet(isPresented: $volume) {
+            SystemVolume().frame(height: 44).padding().presentationDetents([.height(100)])
         }
-        .onChange(of: player.currentTime) { _, newValue in
-            if !isDraggingSlider {
-                sliderValue = newValue
-            }
-        }
-        .onChange(of: player.currentSong?.id) { _, _ in
-            isDraggingSlider = false
-            sliderValue = player.currentTime
-        }
-        .onAppear {
-            sliderValue = player.currentTime
-        }
+        .onChange(of: player.currentSong?.id) { _, _ in isDraggingSlider = false }
     }
 
-    private var backgroundLayer: some View {
-        LinearGradient(
-            colors: [
-                theme.current.accentColor.opacity(0.28),
-                Color(.systemBackground),
-                Color(.systemBackground)
-            ],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
-        )
-        .ignoresSafeArea()
+    private var currentLine: String {
+        if let index = player.currentLyricIndex, player.lyrics.indices.contains(index) {
+            return player.lyrics[index].text
+        }
+        return player.lyrics.first?.text ?? "暂无歌词"
+    }
+
+    private var identity: some View {
+        VStack(spacing: 4) {
+            Text(player.currentSong?.title ?? "").font(showLyricsOnly ? .headline : .title2.bold())
+            Text(player.currentSong?.artist ?? "").font(.subheadline).foregroundStyle(colors.onSurfaceVariant)
+        }.lineLimit(1).frame(maxWidth: .infinity)
     }
 
     private var topBar: some View {
-        HStack {
+        HStack(spacing: 0) {
             Button {
-                dismiss()
+                if showLyricsOnly { showLyricsOnly = false } else { dismiss() }
             } label: {
-                Image(systemName: "chevron.down")
-                    .font(.title3.weight(.semibold))
-                    .frame(width: 36, height: 36)
-            }
-            .buttonStyle(.plain)
-
-            Spacer()
-
-            VStack(spacing: 2) {
-                if let song = player.currentSong {
-                    Text(song.title)
-                        .font(.headline)
-                        .lineLimit(1)
-                    HStack(spacing: 6) {
-                        Text(song.artist)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        if let source = player.resolvedSourceName {
-                            Text("· \(source)")
-                                .font(.caption2)
-                                .foregroundStyle(theme.current.accentColor)
-                                .lineLimit(1)
-                        }
-                    }
-                }
-            }
-
-            Spacer()
-
+                Image(systemName: "chevron.down").frame(width: 44, height: 44)
+            }.accessibilityLabel("返回")
+            if showLyricsOnly { identity } else { Spacer() }
             if let song = player.currentSong {
-                Button {
-                    library.toggleFavorite(song)
-                } label: {
+                Button { library.toggleFavorite(song) } label: {
                     Image(systemName: library.isFavorite(song) ? "heart.fill" : "heart")
-                        .font(.title3)
-                        .foregroundStyle(library.isFavorite(song) ? Color.red : Color.primary)
-                        .frame(width: 36, height: 36)
+                        .foregroundStyle(library.isFavorite(song) ? colors.primary : colors.onSurface)
+                        .frame(width: 44, height: 44)
+                }.accessibilityLabel(library.isFavorite(song) ? "取消收藏" : "收藏")
+                if !showLyricsOnly {
+                    Image(systemName: "text.bubble").foregroundStyle(.tertiary).frame(width: 44, height: 44)
                 }
-                .buttonStyle(.plain)
-            } else {
-                Color.clear.frame(width: 36, height: 36)
+                Menu {
+                    SongActions(song: song)
+                    Button("一起听") { together = true }
+                    if let source = player.resolvedSourceName { Text(source) }
+                } label: {
+                    Image(systemName: "ellipsis").rotationEffect(.degrees(90)).frame(width: 44, height: 44)
+                }.accessibilityLabel("更多选项")
             }
-        }
+        }.font(.title3).buttonStyle(.plain)
     }
 
-    private var coverAndLyricsPreview: some View {
-        VStack(spacing: 20) {
-            SongArtworkView(
-                url: player.currentSong?.coverURL,
-                size: 260,
-                cornerRadius: 20
-            )
-            .shadow(color: .black.opacity(0.2), radius: 18, y: 10)
-            .onTapGesture {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    showLyricsOnly = true
-                }
-            }
+    private func cover(size: CGFloat) -> some View {
+        SongArtworkView(url: player.currentSong?.coverURL, size: max(1, size), cornerRadius: 20)
+            .shadow(color: .black.opacity(0.16), radius: 12, y: 6)
+            .onTapGesture { showLyricsOnly = true }
+            .gesture(DragGesture(minimumDistance: 28).onEnded { gesture in
+                if gesture.translation.width < -48 { showLyricsOnly = true }
+                else if gesture.translation.height > 80 { dismiss() }
+            })
+    }
 
-            lyricsView
-                .frame(height: 120)
-                .onTapGesture {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        showLyricsOnly = true
+    private var transport: some View {
+        VStack(spacing: 8) {
+            if let error = player.errorMessage {
+                Text(error).font(.caption).foregroundStyle(.red).lineLimit(2)
+            }
+            progressSection
+            controlsSection
+            HStack {
+                Image(systemName: "timer").foregroundStyle(.tertiary).accessibilityLabel("定时器")
+                Spacer()
+                Button { volume = true } label: {
+                    Image(systemName: "speaker.wave.2").frame(width: 44, height: 44)
+                }.accessibilityLabel("音量")
+                Spacer()
+                Menu {
+                    ForEach(library.playlists) { list in
+                        Button(list.name) {
+                            if let song = player.currentSong { library.addSong(song, to: list.id) }
+                        }
                     }
-                }
+                } label: {
+                    Image(systemName: "text.badge.plus").frame(width: 44, height: 44)
+                }.disabled(library.playlists.isEmpty).accessibilityLabel("添加到歌单")
+            }.font(.title3).padding(.horizontal, 24).echoGlassCapsule()
         }
     }
 
@@ -166,11 +158,11 @@ struct FullPlayerView: View {
             } else {
                 ScrollViewReader { proxy in
                     ScrollView(showsIndicators: false) {
-                        LazyVStack(spacing: 12) {
+                        LazyVStack(spacing: 22) {
                             ForEach(player.lyrics) { line in
                                 let isActive = player.currentLyricIndex == line.id
                                 Text(line.text)
-                                    .font(isActive ? .headline : .subheadline)
+                                    .font(isActive ? .title2.bold() : .title3)
                                     .foregroundStyle(isActive ? theme.current.accentColor : .secondary)
                                     .multilineTextAlignment(.center)
                                     .scaleEffect(isActive ? 1.04 : 1.0)
@@ -183,7 +175,7 @@ struct FullPlayerView: View {
                         }
                         .padding(.vertical, 16)
                     }
-                    .onChange(of: player.currentLyricIndex) { _, newIdx in
+                    .onChange(of: player.currentLyricIndex, initial: true) { _, newIdx in
                         guard let newIdx else { return }
                         withAnimation(.easeInOut(duration: 0.25)) {
                             proxy.scrollTo(newIdx, anchor: .center)
@@ -195,27 +187,45 @@ struct FullPlayerView: View {
     }
 
     private var progressSection: some View {
-        VStack(spacing: 6) {
-            Slider(
-                value: $sliderValue,
-                in: 0...max(player.duration, 1),
-                onEditingChanged: { editing in
-                    if !editing && isDraggingSlider {
-                        player.seek(to: sliderValue)
-                    }
-                    isDraggingSlider = editing
+        let duration = max(player.duration, 1)
+        let time = isDraggingSlider ? sliderValue : player.currentTime
+        let fraction = CGFloat(max(0, min(1, time / duration)))
+        return VStack(spacing: 0) {
+            GeometryReader { geometry in
+                let width = max(1, geometry.size.width)
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.secondary.opacity(0.22)).frame(height: 4)
+                    Capsule().fill(LinearGradient(colors: [colors.primary.opacity(0.55), colors.primary],
+                                                  startPoint: .leading, endPoint: .trailing))
+                        .frame(width: width * fraction, height: 4)
+                    Circle().fill(colors.primary).frame(width: 12, height: 12)
+                        .offset(x: (width - 12) * fraction)
                 }
-            )
-            .disabled(!player.canSeek)
-            .tint(theme.current.accentColor)
-
+                .frame(height: 32).contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0)
+                    .onChanged { gesture in
+                        guard player.canSeek else { return }
+                        isDraggingSlider = true
+                        sliderValue = duration * Double(min(1, max(0, gesture.location.x / width)))
+                    }
+                    .onEnded { _ in
+                        if isDraggingSlider && player.canSeek { player.seek(to: sliderValue) }
+                        isDraggingSlider = false
+                    })
+            }
+            .frame(height: 32)
+            .accessibilityElement()
+            .accessibilityLabel("播放进度")
+            .accessibilityValue(formatTime(time))
+            .accessibilityAdjustableAction { direction in
+                guard player.canSeek else { return }
+                player.seek(to: min(duration, max(0, time + (direction == .increment ? 10 : -10))))
+            }
             HStack {
-                Text(formatTime(isDraggingSlider ? sliderValue : player.currentTime))
+                Text(formatTime(time))
                 Spacer()
                 Text(formatTime(player.duration))
-            }
-            .font(.caption.monospacedDigit())
-            .foregroundStyle(.secondary)
+            }.font(.caption.monospacedDigit()).foregroundStyle(colors.onSurfaceVariant)
         }
     }
 
@@ -236,7 +246,7 @@ struct FullPlayerView: View {
             Button {
                 player.previous()
             } label: {
-                Image(systemName: "backward.fill")
+                Image(systemName: "backward.end.fill")
                     .font(.title2)
                     .frame(width: 48, height: 48)
             }
@@ -253,11 +263,11 @@ struct FullPlayerView: View {
                         .frame(width: 64, height: 64)
                     if player.isLoading {
                         ProgressView()
-                            .tint(.white)
+                            .tint(colors.onPrimary)
                     } else {
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                             .font(.title2)
-                            .foregroundStyle(.white)
+                            .foregroundStyle(colors.onPrimary)
                     }
                 }
             }
@@ -268,7 +278,7 @@ struct FullPlayerView: View {
             Button {
                 player.next()
             } label: {
-                Image(systemName: "forward.fill")
+                Image(systemName: "forward.end.fill")
                     .font(.title2)
                     .frame(width: 48, height: 48)
             }
@@ -279,7 +289,7 @@ struct FullPlayerView: View {
             Button {
                 showQueueSheet = true
             } label: {
-                Image(systemName: "list.bullet")
+                Image(systemName: "music.note.list")
                     .font(.title3)
                     .foregroundStyle(.secondary)
                     .frame(width: 44, height: 44)
@@ -331,9 +341,12 @@ private struct PlayQueueSheet: View {
                     player.removeFromQueue(at: offsets)
                 }
             }
-            .navigationTitle("播放队列 (\(player.queue.count))")
+            .navigationTitle("播放列表")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Text("共 \(player.queue.count) 首").font(.caption)
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("完成") { dismiss() }
                 }
@@ -341,4 +354,9 @@ private struct PlayQueueSheet: View {
         }
         .presentationDetents([.medium, .large])
     }
+}
+
+private struct SystemVolume: UIViewRepresentable {
+    func makeUIView(context: Context) -> MPVolumeView { MPVolumeView(frame: .zero) }
+    func updateUIView(_ uiView: MPVolumeView, context: Context) {}
 }

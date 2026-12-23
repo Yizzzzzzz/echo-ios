@@ -130,6 +130,19 @@ final class AudioPlayerManager: ObservableObject {
         startCurrentSong()
     }
 
+    func enqueue(_ song: Song, next: Bool) {
+        guard let index = currentIndex else { play(song: song); return }
+        guard song.id != currentSong?.id else { return }
+        var position = index
+        if let existing = queue.firstIndex(where: { $0.id == song.id }) {
+            guard next else { return }
+            queue.remove(at: existing)
+            if existing < index { position -= 1 }
+        }
+        currentIndex = position
+        queue.insert(song, at: next ? position + 1 : queue.count)
+    }
+
     func togglePlayPause() {
         guard currentSong != nil else { return }
         if wantsPlayback {
