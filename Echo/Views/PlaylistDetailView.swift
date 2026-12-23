@@ -54,6 +54,7 @@ struct PlaylistDetailView: View {
                 selected.subtract(offsets.map { songs[$0].id })
             }
         }
+        .listStyle(.insetGrouped)
         .environment(\.editMode, $mode)
         .searchable(text: $query, prompt: "搜索歌曲、歌手或专辑")
         .onChange(of: query) { _, _ in selected.removeAll() }

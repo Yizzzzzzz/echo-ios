@@ -55,7 +55,7 @@ struct AudioSourcesView: View {
                 }
             }
         }
-        .scrollContentBackground(.hidden).background(theme.current.palette.background)
+        .listStyle(.insetGrouped)
         .navigationTitle("自定义音源").navigationBarTitleDisplayMode(.inline)
         .sheet(item: $mode) { SourceImportSheet(mode: $0) }
         .alert("删除自定义音源", isPresented: Binding(

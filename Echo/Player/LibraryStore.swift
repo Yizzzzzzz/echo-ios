@@ -50,7 +50,22 @@ final class LibraryStore: ObservableObject {
         }
     }
 
-    func displaySong(_ song: Song) -> Song { overrides[song.id]?.applying(to: song) ?? song }
+    func displaySong(_ song: Song) -> Song {
+        let base = overrides[song.id]?.applying(to: song) ?? song
+        if let mappedCover = CoverUrlMappingStore.shared.url(for: song.id), mappedCover != base.coverURL {
+            return Song(
+                platform: base.platform,
+                platformId: base.platformId,
+                title: base.title,
+                artist: base.artist,
+                album: base.album,
+                coverURL: mappedCover,
+                duration: base.duration,
+                raw: base.raw
+            )
+        }
+        return base
+    }
 
     func edit(_ song: Song, title: String, artist: String, album: String) {
         let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -93,6 +108,7 @@ final class LibraryStore: ObservableObject {
 
     func recordPlayed(_ song: Song) {
         playCounts[song.id, default: 0] += 1
+        PlayEventStore.shared.record(song: song)
         // A clock change or future-dated import must not hide a new local play.
         let now = Date()
         let previous = recents.filter { $0.song.id != song.id }.map {
@@ -281,6 +297,10 @@ final class LibraryStore: ObservableObject {
         for id in playlists.compactMap(\.photoID) {
             value.photos[id.uuidString] = try Data(contentsOf: photoURL(id))
         }
+        let mappings = CoverUrlMappingStore.shared.exportMappings()
+        if !mappings.isEmpty {
+            value.coverUrlMappings = mappings
+        }
         return try JSONEncoder().encode(value)
     }
 
@@ -311,6 +331,9 @@ final class LibraryStore: ObservableObject {
         next.recentlyPlayed = merged.recents.map(\.song)
         next.playedAt = Dictionary(uniqueKeysWithValues: merged.recents.map { ($0.song.id, $0.playedAt) })
         try write(next)
+        if let mergedMappings = merged.coverUrlMappings, !mergedMappings.isEmpty {
+            CoverUrlMappingStore.shared.merge(mergedMappings)
+        }
         let addedSongs = merged.playlists.reduce(0) { $0 + $1.songs.count }
             - playlists.reduce(0) { $0 + $1.songs.count }
         let edits = merged.overrides.filter { overrides[$0.key] != $0.value }.count

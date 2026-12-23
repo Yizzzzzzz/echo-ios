@@ -1,144 +1,318 @@
 import SwiftUI
 
+private struct SettingsEntrySpec: Identifiable {
+    let id: String
+    let title: String
+    let icon: String
+    let keywords: [String]
+
+    init(_ title: String, icon: String, keywords: [String] = []) {
+        self.id = title
+        self.title = title
+        self.icon = icon
+        self.keywords = keywords
+    }
+
+    func matches(_ query: String) -> Bool {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        if title.localizedCaseInsensitiveContains(trimmed) { return true }
+        return keywords.contains { $0.localizedCaseInsensitiveContains(trimmed) }
+    }
+}
+
+enum EchoLanguagePreference: String, CaseIterable, Identifiable {
+    case system
+    case zhHans
+
+    var id: String { rawValue }
+    static let storageKey = "echo.language.preference"
+
+    var displayName: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .zhHans: return "简体中文"
+        }
+    }
+}
+
 @MainActor
 struct SettingsView: View {
     @EnvironmentObject private var theme: ThemeManager
+    @AppStorage(CrashAndSafeModeManager.developerModeKey) private var developerMode = false
     @State private var query = ""
 
-    private let groups = [
-        ["第三方平台登录", "自定义音源"],
-        ["通用", "语言与内容"],
-        ["播放设置", "音质设置", "音效与倍速"],
-        ["主题设置", "播放页", "背景", "首页与启动", "动效设置"],
-        ["歌词", "悬浮与外部歌词"],
-        ["下载管理", "存储与缓存", "网络设置", "流量管理"],
-        ["备份与恢复", "一起听"],
-        ["软件更新"]
-    ]
-    private let icons = [
-        ["person.crop.circle", "waveform"],
-        ["gearshape", "globe"],
-        ["play.circle", "hifispeaker", "slider.horizontal.3"],
-        ["paintpalette", "play.square", "photo", "house", "sparkles"],
-        ["text.quote", "rectangle.on.rectangle"],
-        ["arrow.down.to.line", "internaldrive", "network", "chart.bar"],
-        ["arrow.triangle.2.circlepath", "cloud"],
-        ["arrow.down.circle"]
-    ]
+    private var sections: [[SettingsEntrySpec]] {
+        var list: [[SettingsEntrySpec]] = [
+            [
+                SettingsEntrySpec("第三方平台登录", icon: "person.crop.circle", keywords: ["账号", "网易云", "QQ", "酷狗", "B站", "登录", "Cookie"]),
+                SettingsEntrySpec("自定义音源", icon: "waveform", keywords: ["脚本", "LX", "音源", "探活", "GD"])
+            ],
+            [
+                SettingsEntrySpec("通用", icon: "gearshape", keywords: ["搜索历史", "快捷入口", "开发模式", "安全模式"]),
+                SettingsEntrySpec("语言与内容", icon: "globe", keywords: ["语言", "简体中文", "跟随系统", "Locale"])
+            ],
+            [
+                SettingsEntrySpec("播放设置", icon: "play.circle", keywords: ["播放"]),
+                SettingsEntrySpec("音质设置", icon: "hifispeaker", keywords: ["无损", "FLAC", "320k", "128k", "试听", "下载音质"]),
+                SettingsEntrySpec("音效与倍速", icon: "slider.horizontal.3", keywords: ["倍速", "均衡器"])
+            ],
+            [
+                SettingsEntrySpec("主题设置", icon: "paintpalette", keywords: ["外观", "深色", "浅色", "种子色", "颜色", "液态玻璃", "配色"]),
+                SettingsEntrySpec("播放页", icon: "play.square", keywords: ["常亮", "工具栏", "按钮大小"]),
+                SettingsEntrySpec("背景", icon: "photo", keywords: ["壁纸", "背景图", "模糊", "封面背景", "动态背景"]),
+                SettingsEntrySpec("首页与启动", icon: "house", keywords: ["启动页", "首页分组", "引导"]),
+                SettingsEntrySpec("动效设置", icon: "sparkles", keywords: ["动画", "减弱动态效果"])
+            ],
+            [
+                SettingsEntrySpec("歌词", icon: "text.quote", keywords: ["逐字", "翻译", "字号", "歌词"]),
+                SettingsEntrySpec("悬浮与外部歌词", icon: "rectangle.on.rectangle", keywords: ["悬浮歌词", "桌面歌词"])
+            ],
+            [
+                SettingsEntrySpec("下载管理", icon: "arrow.down.to.line", keywords: ["下载", "队列", "命名模板"]),
+                SettingsEntrySpec("存储与缓存", icon: "internaldrive", keywords: ["缓存", "清理", "LRU", "空间"]),
+                SettingsEntrySpec("网络设置", icon: "network", keywords: ["网络"]),
+                SettingsEntrySpec("流量管理", icon: "chart.bar", keywords: ["流量"])
+            ],
+            [
+                SettingsEntrySpec("备份与恢复", icon: "arrow.triangle.2.circlepath", keywords: ["同步", "GitHub", "WebDAV", "加密", "密码", "echo-config", "封面映射"]),
+                SettingsEntrySpec("一起听", icon: "cloud", keywords: ["房间", "邀请", "同步播放"])
+            ],
+            [
+                SettingsEntrySpec("软件更新", icon: "arrow.down.circle", keywords: ["版本", "更新日志", "检查更新"])
+            ]
+        ]
+
+        if developerMode {
+            list.append([
+                SettingsEntrySpec("应用日志", icon: "doc.text.magnifyingglass", keywords: ["日志", "Logger", "诊断"]),
+                SettingsEntrySpec("崩溃记录", icon: "exclamationmark.octagon", keywords: ["崩溃", "Crash", "异常"]),
+                SettingsEntrySpec("安全模式", icon: "shield.lefthalf.filled", keywords: ["安全模式", "故障", "重置", "诊断包"])
+            ])
+        }
+        return list
+    }
 
     var body: some View {
         List {
-            ForEach(groups.indices, id: \.self) { section in
-                Section {
-                    ForEach(groups[section].indices, id: \.self) { index in
-                        let title = groups[section][index]
-                        if query.isEmpty || title.localizedCaseInsensitiveContains(query) {
-                            entry(title, icon: icons[section][index])
-                                .listRowBackground(theme.current.palette.surfaceContainerLow)
+            ForEach(sections.indices, id: \.self) { sectionIndex in
+                let visible = sections[sectionIndex].filter { $0.matches(query) }
+                if !visible.isEmpty {
+                    Section {
+                        ForEach(visible) { item in
+                            entry(item)
                         }
                     }
                 }
             }
         }
-        .scrollContentBackground(.hidden).background(theme.current.palette.background)
-        .navigationTitle("设置").navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索设置")
+        .listStyle(.insetGrouped)
+        .navigationTitle("设置")
+        .navigationBarTitleDisplayMode(.large)
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索设置或关键词")
     }
 
-    @ViewBuilder private func entry(_ title: String, icon: String) -> some View {
-        let label = Label(title, systemImage: icon)
-        switch title {
+    @ViewBuilder
+    private func entry(_ item: SettingsEntrySpec) -> some View {
+        let label = Label(item.title, systemImage: item.icon)
+        switch item.title {
         case "自定义音源":
             NavigationLink { AudioSourcesView() } label: { label }
+        case "通用":
+            NavigationLink { GeneralSettingsView() } label: { label }
+        case "语言与内容":
+            NavigationLink { LanguageAndContentSettingsView() } label: { label }
         case "音质设置":
             NavigationLink { QualitySettingsView() } label: { label }
         case "主题设置":
             NavigationLink { ThemeSettings() } label: { label }
+        case "播放页":
+            NavigationLink { PlayerPageSettingsView() } label: { label }
+        case "背景":
+            NavigationLink { BackgroundSettingsView() } label: { label }
+        case "首页与启动":
+            NavigationLink { HomeAndStartupSettingsView() } label: { label }
+        case "歌词":
+            NavigationLink { LyricsSettingsView() } label: { label }
+        case "悬浮与外部歌词":
+            NavigationLink { FloatingLyricsSettingsView() } label: { label }
         case "下载管理":
             NavigationLink { DownloadsView() } label: { label }
         case "存储与缓存":
             NavigationLink { StorageSettingsView() } label: { label }
         case "备份与恢复":
             NavigationLink { CloudSyncView() } label: { label }
-        case "第三方平台登录", "一起听", "歌词":
-            NavigationLink { PendingSettings(title: title) } label: { label }
+        case "第三方平台登录":
+            NavigationLink { PlatformAccountsView() } label: { label }
+        case "一起听":
+            NavigationLink { ListenTogetherView() } label: { label }
+        case "软件更新":
+            NavigationLink { UpdateSettingsView() } label: { label }
+        case "应用日志":
+            NavigationLink { LogsListView() } label: { label }
+        case "崩溃记录":
+            NavigationLink { CrashListView() } label: { label }
+        case "安全模式":
+            NavigationLink { SafeModeView() } label: { label }
         default:
             HStack {
                 label
                 Spacer()
                 Text("敬请期待").font(.caption)
-            }.foregroundStyle(.secondary)
+            }
+            .foregroundStyle(.secondary)
         }
     }
 }
 
 @MainActor
-struct PendingSettings: View {
-    let title: String
-
-    var fromPlayer = false
-    @EnvironmentObject private var player: AudioPlayerManager
-    @EnvironmentObject private var theme: ThemeManager
+private struct GeneralSettingsView: View {
+    @AppStorage(EchoAppStorageKeys.recordSearchHistory) private var recordSearchHistory = true
+    @AppStorage(EchoAppStorageKeys.searchAutoFocus) private var searchAutoFocus = true
+    @AppStorage(CrashAndSafeModeManager.developerModeKey) private var developerMode = false
 
     var body: some View {
         List {
-            switch title {
-            case "第三方平台登录":
-                ForEach(["网易云音乐", "哔哩哔哩", "QQ 音乐", "酷狗音乐"], id: \.self) { platform in
-                    Section {
-                        HStack(spacing: 12) {
-                            Image(systemName: "person.crop.circle").font(.largeTitle)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(platform).font(.headline)
-                                Text("登录后可使用平台相关功能").font(.caption)
-                                Text("未保存授权").font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Button("登录") {}.buttonStyle(.bordered).disabled(true)
-                        }
-                    }.listRowBackground(theme.current.palette.surfaceContainerLow)
+            Section("搜索") {
+                Toggle("记录搜索历史", isOn: $recordSearchHistory)
+                Toggle("打开搜索页时自动聚焦键盘", isOn: $searchAutoFocus)
+            }
+            Section("我的页面") {
+                NavigationLink("置顶快捷入口") {
+                    PinnedShortcutsSettingsView()
                 }
-                Section {
-                    LabeledContent("音乐服务器") { Button("管理服务器") {}.disabled(true) }
+            }
+            Section {
+                Toggle("开发与诊断模式", isOn: $developerMode)
+                NavigationLink("手动进入安全模式") {
+                    SafeModeView()
                 }
-            case "下载管理":
-                Section {
-                    Label("下载进度", systemImage: "icloud.and.arrow.down")
-                    HStack {
-                        Text("已下载歌曲")
-                        Spacer()
-                        Text("占用空间")
+            } header: {
+                Text("高级与故障排查")
+            } footer: {
+                Text("开启开发模式后，设置首页将显示「应用日志」「崩溃记录」与「安全模式」入口。")
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("通用")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+@MainActor
+private struct LanguageAndContentSettingsView: View {
+    @AppStorage(EchoLanguagePreference.storageKey) private var languageRaw = EchoLanguagePreference.system.rawValue
+
+    var body: some View {
+        List {
+            Section {
+                Picker("应用语言偏好", selection: $languageRaw) {
+                    ForEach(EchoLanguagePreference.allCases) { item in
+                        Text(item.displayName).tag(item.rawValue)
                     }
-                    Label("搜索已下载的歌曲…", systemImage: "magnifyingglass")
-                } header: { Text("管理音乐下载和本地文件") }
-                Section {
-                    Text("下载音质")
-                    Text("下载目录")
                 }
-            case "一起听":
-                Section {
-                    if fromPlayer { Button("创建房间") {}.disabled(true) }
-                    Button("加入房间") {}.disabled(true)
-                } footer: { Text("粘贴或输入邀请信息后加入房间") }
-                Section {
-                    Text("一起听服务器")
-                    Text("默认昵称")
-                    Text("重置唯一身份标识符")
-                }
-            case "歌词":
-                Toggle("优先逐字歌词", isOn: $player.preferWordLyrics)
-            default:
-                EmptyView()
+            } header: {
+                Text("语言")
+            } footer: {
+                Text("当前版本仅提供简体中文界面文案，此项仅保存你的语言偏好，待后续多语言资源补齐后生效。")
             }
         }
-        .scrollContentBackground(.hidden).background(theme.current.palette.background)
-        .safeAreaInset(edge: .top, spacing: 0) {
-            if title != "歌词" {
-                Text("敬请期待").font(.subheadline).foregroundStyle(theme.current.palette.onSurfaceVariant)
-                    .frame(maxWidth: .infinity).padding(.vertical, 8)
+        .listStyle(.insetGrouped)
+        .navigationTitle("语言与内容")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+@MainActor
+private struct HomeAndStartupSettingsView: View {
+    @AppStorage(EchoStartTab.storageKey) private var startTabRaw = EchoStartTab.discover.rawValue
+    @State private var showOnboarding = false
+
+    var body: some View {
+        List {
+            Section {
+                Picker("启动默认页", selection: $startTabRaw) {
+                    ForEach(EchoStartTab.allCases) { tab in
+                        Text(tab.displayName).tag(tab.rawValue)
+                    }
+                }
+            } header: {
+                Text("启动")
+            } footer: {
+                Text("选择「上次离开页」时，每次切换底部标签都会自动记忆。")
+            }
+
+            Section("首页内容") {
+                NavigationLink {
+                    HomeSectionsSettingsView()
+                } label: {
+                    Label("首页分组", systemImage: "list.bullet.indent")
+                }
+            }
+
+            Section("引导") {
+                Button {
+                    showOnboarding = true
+                } label: {
+                    Label("重看启动引导", systemImage: "hand.wave")
+                }
             }
         }
-        .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+        .listStyle(.insetGrouped)
+        .navigationTitle("首页与启动")
+        .navigationBarTitleDisplayMode(.inline)
+        .fullScreenCover(isPresented: $showOnboarding) {
+            OnboardingView {
+                showOnboarding = false
+            }
+        }
+    }
+}
+
+@MainActor
+private struct HomeSectionsSettingsView: View {
+    @AppStorage(EchoAppStorageKeys.homeSections) private var sectionsJSON = ""
+    @State private var sections: [HomeSectionConfig] = []
+
+    var body: some View {
+        List {
+            Section {
+                ForEach($sections) { $item in
+                    Toggle(item.title, isOn: $item.isVisible)
+                }
+                .onMove { offsets, destination in
+                    sections.move(fromOffsets: offsets, toOffset: destination)
+                    persist()
+                }
+            } header: {
+                Text("显隐与排序")
+            } footer: {
+                Text("点击右上角「编辑」可拖动调整首页分组顺序。")
+            }
+
+            Section {
+                Button("恢复默认顺序与显隐") {
+                    sections = HomeSectionConfig.defaultSections
+                    persist()
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("首页分组")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            EditButton()
+        }
+        .onAppear {
+            sections = HomeSectionConfig.decode(from: sectionsJSON)
+        }
+        .onChange(of: sections) { _, _ in
+            persist()
+        }
+    }
+
+    private func persist() {
+        sectionsJSON = HomeSectionConfig.encode(sections)
     }
 }
 
@@ -147,21 +321,91 @@ private struct ThemeSettings: View {
     @EnvironmentObject private var theme: ThemeManager
     @AppStorage(EchoGlassSettings.storageKey) private var glass = EchoGlassSettings.deviceSupportsGlass
 
+    private var customColorBinding: Binding<Color> {
+        Binding(
+            get: { ThemeColorHelper.color(fromHex: theme.seedColorHex) ?? theme.current.accentColor },
+            set: { newColor in
+                theme.seedColorHex = ThemeColorHelper.hexString(from: newColor)
+                theme.useCustomSeedColor = true
+            }
+        )
+    }
+
     var body: some View {
         List {
-            Section("主题预设") {
+            Section("外观模式") {
+                Picker("深浅色外观", selection: $theme.colorSchemePreference) {
+                    ForEach(EchoColorSchemePreference.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
+            Section {
+                Toggle("使用自定义种子色", isOn: $theme.useCustomSeedColor)
+                if theme.useCustomSeedColor {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 12) {
+                            ForEach(ThemeManager.seedPresets, id: \.hex) { preset in
+                                let selected = theme.seedColorHex.caseInsensitiveCompare(preset.hex) == .orderedSame
+                                Button {
+                                    theme.seedColorHex = preset.hex
+                                } label: {
+                                    VStack(spacing: 4) {
+                                        Circle()
+                                            .fill(ThemeColorHelper.color(fromHex: preset.hex) ?? .accentColor)
+                                            .frame(width: 28, height: 28)
+                                            .overlay {
+                                                if selected {
+                                                    Image(systemName: "checkmark")
+                                                        .font(.caption2.weight(.bold))
+                                                        .foregroundStyle(.white)
+                                                }
+                                            }
+                                        Text(preset.name)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    ColorPicker("自定义种子色", selection: customColorBinding, supportsOpacity: false)
+                }
+            } header: {
+                Text("种子色")
+            } footer: {
+                Text("开启后将基于所选种子色派生强调色与容器色；关闭时恢复使用下方平台主题配色。")
+            }
+
+            Section("平台主题预设") {
                 ForEach(EchoTheme.allCases) { item in
-                    Button { theme.current = item } label: {
+                    Button {
+                        theme.current = item
+                        theme.useCustomSeedColor = false
+                    } label: {
                         HStack(spacing: 12) {
                             Circle().fill(item.accentColor).frame(width: 24, height: 24)
-                            Text(item.displayName)
+                            Text(item.displayName).foregroundStyle(.primary)
                             Spacer()
-                            if theme.current == item { Image(systemName: "checkmark") }
+                            if !theme.useCustomSeedColor && theme.current == item {
+                                Image(systemName: "checkmark").foregroundStyle(.tint)
+                            }
                         }
-                    }.buttonStyle(.plain)
+                    }
+                    .buttonStyle(.plain)
                 }
             }
-            Section("高级模糊效果") { Toggle("液态玻璃", isOn: $glass) }
-        }.navigationTitle("主题设置").navigationBarTitleDisplayMode(.inline)
+
+            Section("高级模糊效果") {
+                Toggle("液态玻璃", isOn: $glass)
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("主题设置")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

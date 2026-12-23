@@ -176,9 +176,103 @@ private func adaptive(_ light: Int, _ dark: Int) -> Color {
     })
 }
 
+enum EchoColorSchemePreference: String, CaseIterable, Identifiable, Codable {
+    case system
+    case light
+    case dark
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .light: return "浅色"
+        case .dark: return "深色"
+        }
+    }
+
+    var preferredColorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+}
+
+enum ThemeColorHelper {
+    static func parseHexRGB(_ hex: String) -> (r: Double, g: Double, b: Double)? {
+        let cleaned = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "#", with: "")
+        guard cleaned.count == 6, let value = UInt32(cleaned, radix: 16) else { return nil }
+        let r = Double((value >> 16) & 0xFF) / 255.0
+        let g = Double((value >> 8) & 0xFF) / 255.0
+        let b = Double(value & 0xFF) / 255.0
+        return (r, g, b)
+    }
+
+    static func color(fromHex hex: String) -> Color? {
+        guard let rgb = parseHexRGB(hex) else { return nil }
+        return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
+    }
+
+    static func hexString(from color: Color) -> String {
+        let ui = UIColor(color)
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        guard ui.getRed(&r, green: &g, blue: &b, alpha: &a) else {
+            return "#146B41"
+        }
+        return String(
+            format: "#%02X%02X%02X",
+            Int((max(0, min(1, r)) * 255).rounded()),
+            Int((max(0, min(1, g)) * 255).rounded()),
+            Int((max(0, min(1, b)) * 255).rounded())
+        )
+    }
+
+    static func derivedPalette(fromHex hex: String, fallback: PlatformPalette) -> PlatformPalette {
+        guard let rgb = parseHexRGB(hex) else { return fallback }
+        let seed = Color(red: rgb.r, green: rgb.g, blue: rgb.b)
+        return PlatformPalette(
+            primary: seed,
+            onPrimary: .white,
+            background: fallback.background,
+            onSurface: fallback.onSurface,
+            onSurfaceVariant: fallback.onSurfaceVariant,
+            surfaceContainerLow: fallback.surfaceContainerLow,
+            primaryContainer: seed.opacity(0.22),
+            onPrimaryContainer: fallback.onPrimaryContainer,
+            surfaceContainerHigh: fallback.surfaceContainerHigh,
+            secondaryContainer: seed.opacity(0.16),
+            onSecondaryContainer: fallback.onSecondaryContainer,
+            container: seed.opacity(0.28),
+            containerEnd: fallback.background,
+            onContainer: fallback.onContainer,
+            onContainerVariant: fallback.onContainerVariant
+        )
+    }
+}
+
 @MainActor
 final class ThemeManager: ObservableObject {
     private static let storageKey = "echo.selectedTheme"
+    private static let schemeKey = "echo.colorScheme"
+    private static let useSeedKey = "echo.theme.useCustomSeed"
+    private static let seedHexKey = "echo.theme.seedHex"
+
+    static let seedPresets: [(name: String, hex: String)] = [
+        ("翠绿", "#146B41"),
+        ("绯红", "#C62828"),
+        ("海蓝", "#0A66C2"),
+        ("樱粉", "#D8437F"),
+        ("紫罗兰", "#6E44C4"),
+        ("琥珀", "#D97706"),
+        ("青碧", "#0F766E"),
+        ("石墨", "#374151")
+    ]
 
     @Published var current: EchoTheme {
         didSet {
@@ -186,12 +280,60 @@ final class ThemeManager: ObservableObject {
         }
     }
 
+    @Published var colorSchemePreference: EchoColorSchemePreference {
+        didSet {
+            UserDefaults.standard.set(colorSchemePreference.rawValue, forKey: Self.schemeKey)
+        }
+    }
+
+    @Published var useCustomSeedColor: Bool {
+        didSet {
+            UserDefaults.standard.set(useCustomSeedColor, forKey: Self.useSeedKey)
+        }
+    }
+
+    @Published var seedColorHex: String {
+        didSet {
+            UserDefaults.standard.set(seedColorHex, forKey: Self.seedHexKey)
+        }
+    }
+
+    var accentColor: Color {
+        if useCustomSeedColor, let custom = ThemeColorHelper.color(fromHex: seedColorHex) {
+            return custom
+        }
+        return current.accentColor
+    }
+
+    var activePalette: PlatformPalette {
+        if useCustomSeedColor {
+            return ThemeColorHelper.derivedPalette(fromHex: seedColorHex, fallback: current.palette)
+        }
+        return current.palette
+    }
+
     init() {
-        if let raw = UserDefaults.standard.string(forKey: Self.storageKey),
+        let defaults = UserDefaults.standard
+        if let raw = defaults.string(forKey: Self.storageKey),
            let saved = EchoTheme(rawValue: raw) {
             self.current = saved
         } else {
             self.current = .qqGreen
         }
+        if let rawScheme = defaults.string(forKey: Self.schemeKey),
+           let savedScheme = EchoColorSchemePreference(rawValue: rawScheme) {
+            self.colorSchemePreference = savedScheme
+        } else {
+            self.colorSchemePreference = .system
+        }
+        self.useCustomSeedColor = defaults.bool(forKey: Self.useSeedKey)
+        self.seedColorHex = defaults.string(forKey: Self.seedHexKey) ?? "#146B41"
+    }
+
+    func resetToDefault() {
+        current = .qqGreen
+        colorSchemePreference = .system
+        useCustomSeedColor = false
+        seedColorHex = "#146B41"
     }
 }

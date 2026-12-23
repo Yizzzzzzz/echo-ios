@@ -370,7 +370,14 @@ final class DownloadStore: ObservableObject {
             return
         }
         let ext = Self.fileExtension(response: response, quality: items[idx].quality)
-        let filename = CacheStore.safeFilename(songId: songId, ext: ext)
+        let baseName = DownloadNamingSettings.renderBaseFilename(song: items[idx].song)
+        let candidateFilename = "\(baseName).\(ext)"
+        let filename: String
+        if items.contains(where: { $0.id != songId && $0.filename == candidateFilename }) {
+            filename = CacheStore.safeFilename(songId: songId, ext: ext)
+        } else {
+            filename = candidateFilename
+        }
         let dest = directory.appendingPathComponent(filename)
         let fm = FileManager.default
         do {
@@ -383,6 +390,18 @@ final class DownloadStore: ObservableObject {
             items[idx].filename = filename
             items[idx].completedAt = Date()
             items[idx].errorMessage = nil
+            // 125 旁挂歌词（嵌入歌词开关在无标签写入器时降级为旁挂 .lrc）
+            if DownloadNamingSettings.saveSidecarLyrics || DownloadNamingSettings.embedLyrics {
+                let completedSong = items[idx].song
+                let lrcURL = dest.deletingPathExtension().appendingPathExtension("lrc")
+                Task {
+                    let client = LyricsClient()
+                    if let lines = try? await client.lyrics(completedSong, preferWords: false), !lines.isEmpty {
+                        let lrcText = LyricsClient.formatLRC(lines)
+                        try? lrcText.write(to: lrcURL, atomically: true, encoding: .utf8)
+                    }
+                }
+            }
         } catch {
             try? fm.removeItem(at: tempURL)
             items[idx].status = .failed

@@ -2,9 +2,13 @@ import SwiftUI
 
 @MainActor
 struct SearchView: View {
+    var isActive: Bool = true
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var theme: ThemeManager
+
+    @AppStorage(EchoAppStorageKeys.recordSearchHistory) private var recordHistory = true
+    @AppStorage(EchoAppStorageKeys.searchAutoFocus) private var autoFocus = true
 
     @State private var keyword: String = ""
     @State private var selectedPlatform: Platform = Platform.searchOrder.first ?? .kugou
@@ -15,6 +19,7 @@ struct SearchView: View {
     @State private var hasMore: Bool = false
     @State private var errorMessage: String?
     @State private var searchTask: Task<Void, Never>?
+    @State private var confirmingClearHistory = false
 
     private let searchClient = SearchClient()
 
@@ -23,23 +28,33 @@ struct SearchView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                Text("搜索").font(.title2).frame(maxWidth: .infinity, minHeight: 64, alignment: .leading)
-                    .padding(.horizontal).foregroundStyle(theme.current.palette.onContainer)
-                    .background(theme.current.palette.header)
-                HStack(spacing: 12) {
+                HStack(spacing: 10) {
                     Image(systemName: "magnifyingglass")
-                    TextField("搜索关键词", text: $keyword)
-                        .focused($focused).submitLabel(.search)
+                        .foregroundStyle(.secondary)
+                    TextField("搜索歌曲、歌手或专辑", text: $keyword)
+                        .focused($focused)
+                        .submitLabel(.search)
                         .onSubmit { triggerSearch(reset: true) }
                     if !keyword.isEmpty {
-                        Button { keyword = "" } label: { Image(systemName: "xmark") }
-                            .accessibilityLabel("清空")
+                        Button {
+                            keyword = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("清空")
                     }
                 }
-                .padding(.horizontal, 18).frame(height: 52).echoGlassCapsule()
-                .padding(.horizontal).padding(.top, 8).padding(.bottom, 10)
+                .padding(.horizontal, 14)
+                .frame(height: 44)
+                .echoGlassCapsule()
+                .padding(.horizontal)
+                .padding(.top, 4)
+                .padding(.bottom, 10)
+
                 ScrollView {
-                    LazyVStack(spacing: 12) {
+                    LazyVStack(spacing: 14) {
                         EchoChips(items: Platform.searchOrder.map(\.displayName), selection: Binding(
                             get: { selectedPlatform.displayName },
                             set: { label in
@@ -48,19 +63,43 @@ struct SearchView: View {
                                 }
                             }
                         ), platforms: true)
-                        if !library.searchHistory.isEmpty && (focused || submittedQuery.isEmpty) { history }
+
+                        if recordHistory && !library.searchHistory.isEmpty && (focused || submittedQuery.isEmpty) {
+                            historySection
+                        }
+
                         if submittedQuery.isEmpty {
-                            Text(selectedPlatform == .bilibili ? "在哔哩哔哩搜索歌曲、视频或创作者" :
-                                    "在 \(selectedPlatform.displayName) 搜索歌曲")
-                                .font(.subheadline).foregroundStyle(.secondary).padding(.top, 36)
+                            ContentUnavailableView(
+                                "搜索音乐",
+                                systemImage: "magnifyingglass",
+                                description: Text(selectedPlatform == .bilibili
+                                                  ? "在哔哩哔哩搜索歌曲、视频或创作者"
+                                                  : "在 \(selectedPlatform.displayName) 搜索歌曲")
+                            )
+                            .padding(.top, 24)
                         } else {
                             resultsView
                         }
                     }
-                }.scrollDismissesKeyboard(.immediately)
+                    .padding(.vertical, 4)
+                }
+                .scrollDismissesKeyboard(.immediately)
             }
-            .background(theme.current.palette.background)
-            .toolbar(.hidden, for: .navigationBar)
+            .background(Color(.systemGroupedBackground))
+            .navigationTitle("搜索")
+            .navigationBarTitleDisplayMode(.large)
+            .onAppear {
+                if isActive && autoFocus && submittedQuery.isEmpty {
+                    focused = true
+                }
+            }
+            .onChange(of: isActive) { _, active in
+                if active && autoFocus && submittedQuery.isEmpty {
+                    focused = true
+                } else if !active {
+                    focused = false
+                }
+            }
             .onChange(of: selectedPlatform) { _, _ in triggerSearch(reset: true) }
             .onChange(of: keyword) { _, value in
                 if value.trimmingCharacters(in: .whitespacesAndNewlines) != submittedQuery {
@@ -72,6 +111,10 @@ struct SearchView: View {
                     hasMore = false
                 }
             }
+            .confirmationDialog("清空全部搜索历史？", isPresented: $confirmingClearHistory, titleVisibility: .visible) {
+                Button("清空", role: .destructive) { library.clearSearchHistory() }
+                Button("取消", role: .cancel) {}
+            }
         }
     }
 
@@ -81,50 +124,94 @@ struct SearchView: View {
             HStack(spacing: 8) {
                 ForEach(types, id: \.self) { type in
                     Label(type, systemImage: type == "歌曲" ? "music.note" : type == "视频" ? "video" : type == "创作者" ? "person" : "music.note.list")
-                        .padding(.horizontal, 12).frame(height: 32)
-                        .foregroundStyle(type == "歌曲" ? theme.current.accentColor : Color.secondary.opacity(0.6))
-                        .background(theme.current.palette.surfaceContainerLow, in: Capsule())
+                        .padding(.horizontal, 12)
+                        .frame(height: 30)
+                        .foregroundStyle(type == "歌曲" ? theme.current.accentColor : .secondary)
+                        .background(Color(.secondarySystemFill), in: Capsule())
                 }
                 Spacer()
-            }.font(.subheadline).padding(.vertical, 8)
-            ForEach(results) { song in
-                SongRowView(song: song, isCurrent: player.currentSong?.id == song.id) {
-                    player.play(song: song, in: results)
-                }.padding(.vertical, 12)
             }
+            .font(.subheadline)
+            .padding(.vertical, 6)
+
+            if !results.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(Array(results.enumerated()), id: \.element.id) { index, song in
+                        SongRowView(song: song, isCurrent: player.currentSong?.id == song.id) {
+                            player.play(song: song, in: results)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        if index + 1 < results.count {
+                            Divider().padding(.leading, 74)
+                        }
+                    }
+                }
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+
             if isSearching {
                 ProgressView().padding()
             } else if errorMessage != nil {
-                Text("处理搜索结果时出错")
-                Button("重试") { triggerSearch(reset: results.isEmpty) }.padding()
+                VStack(spacing: 8) {
+                    Text("处理搜索结果时出错")
+                        .foregroundStyle(.secondary)
+                    Button("重试") { triggerSearch(reset: results.isEmpty) }
+                        .buttonStyle(.bordered)
+                }
+                .padding()
             } else if results.isEmpty {
-                Text("无搜索结果").padding()
+                ContentUnavailableView.search(text: submittedQuery)
+                    .padding(.top, 20)
             } else if hasMore {
-                Button("加载更多") { triggerSearch(reset: false) }.padding()
+                Button("加载更多") { triggerSearch(reset: false) }
+                    .buttonStyle(.bordered)
+                    .padding()
             }
-        }.padding(.horizontal)
+        }
+        .padding(.horizontal)
     }
 
-    private var history: some View {
-        VStack(spacing: 8) {
+    private var historySection: some View {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("搜索历史").font(.headline)
+                Text("搜索历史")
+                    .font(.headline)
                 Spacer()
-                Button("清空") { library.clearSearchHistory() }
+                Button("清空") {
+                    confirmingClearHistory = true
+                }
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
             }
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack {
-                    ForEach(Array(library.searchHistory.prefix(15)), id: \.self) { item in
-                        HStack {
-                            Button(item) { keyword = item; triggerSearch(reset: true) }
-                            Button { library.removeSearchQuery(item) } label: { Image(systemName: "xmark") }
+                HStack(spacing: 8) {
+                    ForEach(library.searchHistory, id: \.self) { item in
+                        HStack(spacing: 6) {
+                            Button(item) {
+                                keyword = item
+                                triggerSearch(reset: true)
+                            }
+                            .lineLimit(1)
+                            Button {
+                                library.removeSearchQuery(item)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .accessibilityLabel("删除「\(item)」")
                         }
-                        .font(.subheadline).padding(.horizontal, 12).frame(height: 34)
-                        .background(theme.current.palette.surfaceContainerLow, in: Capsule())
+                        .font(.subheadline)
+                        .padding(.horizontal, 12)
+                        .frame(height: 32)
+                        .background(Color(.secondarySystemGroupedBackground), in: Capsule())
                     }
-                }.buttonStyle(.plain)
+                }
+                .buttonStyle(.plain)
             }
-        }.padding(.horizontal)
+        }
+        .padding(.horizontal)
     }
 
     private func triggerSearch(reset: Bool) {
@@ -138,7 +225,9 @@ struct SearchView: View {
             currentPage = 0
             results = []
             errorMessage = nil
-            library.addSearchQuery(trimmed)
+            if recordHistory {
+                library.addSearchQuery(trimmed)
+            }
         }
 
         let pageToLoad = currentPage + 1

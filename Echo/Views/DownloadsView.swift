@@ -27,6 +27,7 @@ struct DownloadsView: View {
                 LabeledContent("已下载歌曲", value: "\(downloads.downloadedItems.count) 首")
                 LabeledContent("占用空间", value: ByteCountFormatter.string(fromByteCount: downloads.totalDownloadedSize, countStyle: .file))
                 NavigationLink("下载音质") { QualitySettingsView() }
+                NavigationLink("下载命名与歌词") { DownloadSettingsView() }
             }
 
             if !downloads.activeItems.isEmpty {
@@ -55,8 +56,7 @@ struct DownloadsView: View {
                 }
             }
         }
-        .scrollContentBackground(.hidden)
-        .background(theme.current.palette.background)
+        .listStyle(.insetGrouped)
         .searchable(text: $query, prompt: "搜索已下载的歌曲")
         .navigationTitle("下载管理")
         .navigationBarTitleDisplayMode(.inline)

@@ -1,0 +1,214 @@
+import SwiftUI
+
+// MARK: - 042 / 135 / 165 播放页设置
+
+@MainActor
+struct PlayerPageSettingsView: View {
+    @AppStorage(EchoPlayerStorageKeys.controlSize) private var controlSizeRaw = PlayerControlSize.medium.rawValue
+    @AppStorage(EchoPlayerStorageKeys.toolbarPosition) private var toolbarPositionRaw = PlayerToolbarPosition.bottom.rawValue
+    @AppStorage(EchoPlayerStorageKeys.keepScreenOn) private var keepScreenOn = false
+    @AppStorage(EchoPlayerStorageKeys.moodWaveEnabled) private var moodWaveEnabled = true
+    @AppStorage(EchoPlayerStorageKeys.lyricsHapticsEnabled) private var hapticsEnabled = true
+
+    var body: some View {
+        List {
+            Section("布局与控件") {
+                Picker("控件尺寸", selection: $controlSizeRaw) {
+                    ForEach(PlayerControlSize.allCases) { size in
+                        Text(size.displayName).tag(size.rawValue)
+                    }
+                }
+                Picker("工具栏位置", selection: $toolbarPositionRaw) {
+                    ForEach(PlayerToolbarPosition.allCases) { pos in
+                        Text(pos.displayName).tag(pos.rawValue)
+                    }
+                }
+            }
+
+            Section {
+                Toggle("播放页屏幕常亮", isOn: $keepScreenOn)
+            } footer: {
+                Text("仅在全屏播放页开启时阻止自动锁屏，离开播放页后自动还原。")
+            }
+
+            Section {
+                Toggle("情绪波浪进度", isOn: $moodWaveEnabled)
+            } footer: {
+                Text("已播段使用主题渐变，未播段带低饱和情绪色，存在高潮区间数据时自动波浪隆起。无后端音频分析数据时，未播段情绪色由本地歌词关键词粗略估算，仅作视觉参考。")
+            }
+
+            Section {
+                Toggle("进度与歌词触觉反馈", isOn: $hapticsEnabled)
+            } footer: {
+                Text("拖动进度条或歌词逐行跨越时提供轻触觉反馈。")
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("播放页")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - 079 / 084 歌词设置
+
+@MainActor
+struct LyricsSettingsView: View {
+    @EnvironmentObject private var player: AudioPlayerManager
+
+    @AppStorage(EchoPlayerStorageKeys.lyricDisplayMode) private var displayModeRaw = LyricDisplayMode.bilingual.rawValue
+    @AppStorage(EchoPlayerStorageKeys.coverLyricFontSize) private var coverFontSize: Double = 16
+    @AppStorage(EchoPlayerStorageKeys.pageLyricFontSize) private var pageFontSize: Double = 20
+    @AppStorage(EchoPlayerStorageKeys.translationFontSize) private var translationFontSize: Double = 14
+    @AppStorage(EchoPlayerStorageKeys.inactiveLyricBlurEnabled) private var inactiveBlurEnabled = true
+    @AppStorage(EchoPlayerStorageKeys.inactiveLyricBlurRadius) private var inactiveBlurRadius: Double = 1.6
+
+    var body: some View {
+        List {
+            Section("歌词来源与语言") {
+                Toggle("优先逐字歌词", isOn: $player.preferWordLyrics)
+                Picker("默认显示模式", selection: $displayModeRaw) {
+                    ForEach(LyricDisplayMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode.rawValue)
+                    }
+                }
+            }
+
+            Section("字号设置") {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("封面页歌词字号")
+                        Spacer()
+                        Text("\(Int(coverFontSize)) pt").foregroundStyle(.secondary).monospacedDigit()
+                    }
+                    Slider(value: $coverFontSize, in: 12...24, step: 1)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("歌词页字号")
+                        Spacer()
+                        Text("\(Int(pageFontSize)) pt").foregroundStyle(.secondary).monospacedDigit()
+                    }
+                    Slider(value: $pageFontSize, in: 14...32, step: 1)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("翻译 / 音译字号")
+                        Spacer()
+                        Text("\(Int(translationFontSize)) pt").foregroundStyle(.secondary).monospacedDigit()
+                    }
+                    Slider(value: $translationFontSize, in: 11...22, step: 1)
+                }
+            }
+
+            Section("非当前行模糊") {
+                Toggle("开启非当前行模糊", isOn: $inactiveBlurEnabled)
+                if inactiveBlurEnabled {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("模糊强度")
+                            Spacer()
+                            Text(String(format: "%.1f", inactiveBlurRadius))
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                        Slider(value: $inactiveBlurRadius, in: 0.5...4.0, step: 0.1)
+                    }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("歌词")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - 089 应用内浮词样式与实时预览
+
+@MainActor
+struct FloatingLyricsSettingsView: View {
+    @EnvironmentObject private var theme: ThemeManager
+
+    @AppStorage(EchoPlayerStorageKeys.floatingLyricsEnabled) private var enabled = false
+    @AppStorage(EchoPlayerStorageKeys.floatingLyricsFontSize) private var fontSize: Double = 15
+    @AppStorage(EchoPlayerStorageKeys.floatingLyricsColor) private var colorRaw = FloatingLyricsColorPreset.accent.rawValue
+    @AppStorage(EchoPlayerStorageKeys.floatingLyricsBgOpacity) private var bgOpacity: Double = 0.72
+    @AppStorage(EchoPlayerStorageKeys.floatingLyricsPosition) private var positionRaw = FloatingLyricsPosition.bottom.rawValue
+
+    private var colorPreset: FloatingLyricsColorPreset {
+        FloatingLyricsColorPreset(rawValue: colorRaw) ?? .accent
+    }
+
+    var body: some View {
+        List {
+            Section {
+                Toggle("开启应用内浮词", isOn: $enabled)
+            } footer: {
+                Text("在首页/搜索/我的页面上方悬浮显示当前播放歌词条（默认关闭）。")
+            }
+
+            Section("实时预览") {
+                ZStack {
+                    LinearGradient(
+                        colors: [theme.current.palette.container, theme.current.palette.background],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    .frame(height: 110)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+                    Text("这是应用内浮词实时预览效果")
+                        .font(.system(size: fontSize, weight: .semibold))
+                        .foregroundStyle(colorPreset.resolvedColor(accent: theme.current.accentColor))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(Color(.systemBackground).opacity(bgOpacity))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                        )
+                }
+                .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+            }
+
+            Section("样式") {
+                Picker("显示位置", selection: $positionRaw) {
+                    ForEach(FloatingLyricsPosition.allCases) { pos in
+                        Text(pos.displayName).tag(pos.rawValue)
+                    }
+                }
+
+                Picker("文字颜色", selection: $colorRaw) {
+                    ForEach(FloatingLyricsColorPreset.allCases) { preset in
+                        Text(preset.displayName).tag(preset.rawValue)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("浮词字号")
+                        Spacer()
+                        Text("\(Int(fontSize)) pt").foregroundStyle(.secondary).monospacedDigit()
+                    }
+                    Slider(value: $fontSize, in: 12...24, step: 1)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("背景透明度")
+                        Spacer()
+                        Text("\(Int(bgOpacity * 100))%").foregroundStyle(.secondary).monospacedDigit()
+                    }
+                    Slider(value: $bgOpacity, in: 0...1, step: 0.05)
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("悬浮与外部歌词")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}

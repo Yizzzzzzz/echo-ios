@@ -40,3 +40,30 @@
 * 首页「继续播放」暂用本机最近歌曲，安卓依据歌单等使用记录。登录后推荐、官方 MV 身份补查、首页排序与隐藏、平板侧栏和拖动重排未移植。统计从本版首次实际播放开始按曲目计数，不推算旧数据、时长和分时排行。
 * 搜索当前只接歌曲。歌单、视频、创作者分类仅显示；QQ 第六项为任务指定。账号登录同步、下载、逐词、译音、一起听保留未启用入口。设置中仅已接入项可用。音源支持手动导入、前后移动和置顶，尚无默认源自动导入、探活、拖动和详情校验。评论、定时器未启用。
 * 保留 `LiquidGlass.swift` 的编译器和系统版本双重保护、默认开关与降低透明度处理。手机布局以源码为依据，图标、字号、动效及系统弹层仍需设备截图核对。Swift 5 模式语法检查与 Linux 离线样例无法覆盖 SwiftUI 类型检查、JavaScriptCore、AVFoundation、锁屏及真机显示。
+
+
+## 块 1-4 实施完成情况与未联调 / 降级清单
+
+### 块 1-3 已落地模块（汇总）
+- **导航与首页/我的**：启动默认页（含上次离开页）、首页分组显隐与排序、启动引导、我的页昵称与置顶快捷入口、App Shortcuts / Deep Link 路由。
+- **播放与歌词**：完整播放页（横屏双栏、工具栏位置、控制大小、屏幕常亮）、歌词页、歌词编辑与分享卡片、悬浮歌词覆盖层、睡眠定时、音质策略与播放缓存（LRU + 孤儿文件清理）。
+- **下载、本地与同步**：下载队列与命名模板、本地音乐导入、第三方平台账号与音乐服务器（Subsonic）、远端歌单镜像、GitHub / WebDAV 云同步、一起听房间客户端。
+
+### 块 4 已落地模块
+- **133 统计看板 / 排行 / 日历热力**：新增 `PlayEventStore`（落盘 `play_events.json`，上限 5000 条）与 `PlayStatsAggregator`，`PlayStatsView` 接入我的页右上柱状图入口，提供总览、听歌洞察、Swift Charts 24h 节律、近 12 周日历热力与歌曲/歌手 Top 排行（注明详细统计起始日期并兼容合并历史 `playCounts`）。
+- **162 月度 / 年度报告**：`ListeningReportView` 基于事件生成本月/年度报告，数据不足（< 3 次）如实提示，支持 `ImageRenderer` + `ShareLink` 分享报告图片卡。
+- **140 设置配置密码保护**：`ConfigExportCrypto` 使用 `CryptoKit` AES-GCM + HKDF-SHA256 实现 `.echo-config` 加密导出与密码解密导入，默认排除凭据，勾选包含凭据时显式警告。
+- **146 设置分组搜索与语言项**：`SettingsView` 支持标题 + 别名关键词搜索，补齐块 1-4 新页入口；新增「语言与内容」选项存储（跟随系统 / 简体中文），如实注明当前仅完成简体中文文案。
+- **147 主题种子色**：`ThemeManager` 扩展外观模式（跟随系统/浅色/深色 `preferredColorScheme`）与自定义种子色（预设色板 + `ColorPicker`），保留全部平台主题。
+- **149 背景图模糊**：`BackgroundSettingsStore` + `BackgroundSettingsView` 支持 `PhotosPicker` 选图降采样存 Documents、透明度/模糊半径/明暗滑杆、播放页封面模糊背景开关、动态缩放背景（尊重系统「减弱动态效果」）、恢复默认。
+- **155 日志与崩溃列表**：`LogStore`（环形缓冲 1000 条落盘 + `LogSanitizer` 脱敏）、`CrashAndSafeModeManager`（`NSSetUncaughtExceptionHandler` + POSIX 信号保守标记文件），开发模式开关开启后显示诊断入口。
+- **157 安全模式与故障导出重置**：连续启动失败（>= 3 次）自动进入 `SafeModeView`，支持导出脱敏诊断包、分项重置（通用设置/音频缓存/歌词覆盖/默认主题背景）与正常启动，设置中提供手动入口。
+- **158 更新检查与 Markdown 日志**：`SemanticVersion` 纯函数版本比较、`UpdateCheckService`（默认留空不发起请求，用户配置 JSON 源后请求 `{version, notes, url}`）与 `AttributedString(markdown:)` 渲染（失败降级纯文本）。
+- **163 同步封面 URL 映射**：`CoverUrlMappingStore` 持久化 `songId -> coverURL`，随 `LibraryArchive` 备份与 `CloudSyncService` 同步包一起导出/合并，同步后优先使用映射封面，备份页可查看数量与清空。
+
+### 未联调 / 降级说明（诚实记录）
+1. **无 macOS / Xcode 编译器环境**：所有 Swift / SwiftUI / Charts / CryptoKit / PhotosUI 代码均未在 Xcode 中实际编译运行，也未执行 `xcodebuild test`。
+2. **原生崩溃详情受 iOS 限制**：`CrashAndSafeModeManager` 仅保守记录未捕获 `NSException` 与常见 POSIX 信号标记，无法替代系统级 Mach/PLCrashReporter 完整符号化堆栈。
+3. **更新源未定**：iOS 独立版本发布源尚未确定，默认留空不编造地址，需配置自建 JSON 源后联调。
+4. **多语言未完成**：设置中的语言项仅持久化偏好，尚未提供英文或其他语言的 `.strings` / `.xcstrings` 资源。
+5. **设置中部分占位项**：播放设置、音效与倍速、动效设置、网络设置、流量管理仍保留「敬请期待」占位。

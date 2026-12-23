@@ -4,6 +4,7 @@ import SwiftUI
 struct CloudSyncView: View {
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var theme: ThemeManager
+    @ObservedObject private var coverMappings = CoverUrlMappingStore.shared
 
     @AppStorage("echo.sync.gh.owner") private var ghOwner = ""
     @AppStorage("echo.sync.gh.repo") private var ghRepo = ""
@@ -24,6 +25,20 @@ struct CloudSyncView: View {
         Form {
             Section("本地文件备份") {
                 NavigationLink("导入 / 导出 JSON 备份") { BackupView() }
+                NavigationLink("配置加密导出 / 导入（.echo-config）") { ConfigTransferView() }
+            }
+
+            Section {
+                LabeledContent("已缓存封面映射数", value: "\(coverMappings.count)")
+                Button("清空封面 URL 映射", role: .destructive) {
+                    coverMappings.clear()
+                    statusMessage = "已清空本地封面 URL 映射。"
+                }
+                .disabled(coverMappings.count == 0)
+            } header: {
+                Text("同步封面 URL 映射")
+            } footer: {
+                Text("同步时会自动携带 songId 到封面链接的映射，同步后优先使用映射封面。")
             }
 
             Section {
@@ -88,8 +103,6 @@ struct CloudSyncView: View {
                 }
             }
         }
-        .scrollContentBackground(.hidden)
-        .background(theme.current.palette.background)
         .navigationTitle("备份与恢复")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {

@@ -80,8 +80,6 @@ struct StorageSettingsView: View {
                 }
             }
         }
-        .scrollContentBackground(.hidden)
-        .background(theme.current.palette.background)
         .navigationTitle("存储与缓存")
         .navigationBarTitleDisplayMode(.inline)
         .task { await refresh() }

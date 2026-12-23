@@ -93,6 +93,7 @@ struct LibraryArchive: Codable, Equatable {
     var overrides: [String: TrackOverride] = [:]
     var recents: [RecentPlay] = []
     var photos: [String: Data] = [:]
+    var coverUrlMappings: [String: String]? = nil
 
     enum ImportError: LocalizedError {
         case version, invalid
@@ -154,6 +155,13 @@ struct LibraryArchive: Codable, Equatable {
         }
         for id in result.playlists.compactMap(\.photoID) where result.photos[id.uuidString] == nil {
             result.photos[id.uuidString] = incoming.photos[id.uuidString]
+        }
+        if let incomingMappings = incoming.coverUrlMappings, !incomingMappings.isEmpty {
+            var mergedMappings = result.coverUrlMappings ?? [:]
+            for (k, v) in incomingMappings {
+                mergedMappings[k] = v
+            }
+            result.coverUrlMappings = mergedMappings
         }
         return result
     }

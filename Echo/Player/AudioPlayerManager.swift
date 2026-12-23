@@ -482,8 +482,18 @@ final class AudioPlayerManager: ObservableObject {
         updateNowPlayingPlaybackState()
     }
 
+    func reloadLyrics() {
+        guard let song = currentSong else { return }
+        fetchLyrics(for: song)
+    }
+
     private func fetchLyrics(for song: Song) {
         lyricsTask?.cancel()
+        if let overrideText = LyricsOverrideStore.overrideText(for: song.id) {
+            lyrics = LyricsClient.parseDualLRC(overrideText)
+            updateCurrentLyricIndex(for: currentTime)
+            return
+        }
         let isLocal = localMusicStore?.localFileURL(for: song) != nil
         let embedded = localMusicStore?.embeddedLyrics(for: song)
         if isLocal {

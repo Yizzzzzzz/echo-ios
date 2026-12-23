@@ -1,0 +1,469 @@
+import Charts
+import SwiftUI
+import UIKit
+
+@MainActor
+struct PlayStatsView: View {
+    @EnvironmentObject private var library: LibraryStore
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var theme: ThemeManager
+    @ObservedObject private var eventStore = PlayEventStore.shared
+
+    @State private var rankingTab: RankingTab = .songs
+
+    private enum RankingTab: String, CaseIterable, Identifiable {
+        case songs = "歌曲排行"
+        case artists = "歌手排行"
+        var id: String { rawValue }
+    }
+
+    private var knownSongsById: [String: Song] {
+        var map: [String: Song] = [:]
+        for song in library.favorites + library.recentlyPlayed + library.playlists.flatMap(\.songs) {
+            if map[song.id] == nil {
+                map[song.id] = library.displaySong(song)
+            }
+        }
+        return map
+    }
+
+    private var totalPlays: Int {
+        PlayStatsAggregator.totalPlays(events: eventStore.events, legacyPlayCounts: library.playCounts)
+    }
+
+    private var uniqueSongs: Int {
+        PlayStatsAggregator.uniqueSongCount(events: eventStore.events, legacyPlayCounts: library.playCounts)
+    }
+
+    private var topSongs: [RankedSongStat] {
+        PlayStatsAggregator.topSongs(
+            events: eventStore.events,
+            legacyPlayCounts: library.playCounts,
+            knownSongs: knownSongsById,
+            limit: 20
+        )
+    }
+
+    private var topArtists: [RankedArtistStat] {
+        PlayStatsAggregator.topArtists(
+            events: eventStore.events,
+            legacyPlayCounts: library.playCounts,
+            knownSongs: knownSongsById,
+            limit: 20
+        )
+    }
+
+    private var insights: PlayInsights {
+        PlayStatsAggregator.insights(
+            events: eventStore.events,
+            legacyPlayCounts: library.playCounts,
+            knownSongs: knownSongsById
+        )
+    }
+
+    private var hourly: [HourlyPlayCount] {
+        PlayStatsAggregator.hourlyDistribution(events: eventStore.events)
+    }
+
+    private var heatmap: [DailyPlayCount] {
+        PlayStatsAggregator.dailyHeatmap(events: eventStore.events, days: 84)
+    }
+
+    var body: some View {
+        List {
+            summarySection
+            reportEntrySection
+            insightsSection
+            hourlyChartSection
+            heatmapSection
+            rankingSection
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("播放统计")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var summarySection: some View {
+        Section {
+            HStack(spacing: 12) {
+                statTile(title: "总播放", value: "\(totalPlays)")
+                statTile(title: "歌曲数", value: "\(uniqueSongs)")
+                statTile(title: "歌手数", value: "\(topArtists.count)")
+            }
+            .padding(.vertical, 4)
+        } footer: {
+            if let since = insights.trackingSince {
+                Text("详细时段与日历统计自 \(since.formatted(date: .abbreviated, time: .omitted)) 起记录，总次数已合并历史播放计数。")
+            } else {
+                Text("开始播放歌曲后，将自动记录时段节律与每日热力图。")
+            }
+        }
+    }
+
+    private func statTile(title: String, value: String) -> some View {
+        VStack(spacing: 4) {
+            Text(value)
+                .font(.title2.weight(.bold).monospacedDigit())
+                .foregroundStyle(theme.accentColor)
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 8)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private var reportEntrySection: some View {
+        Section {
+            NavigationLink {
+                ListeningReportView()
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "doc.richtext")
+                        .font(.title3)
+                        .foregroundStyle(theme.accentColor)
+                        .frame(width: 32)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("月度与年度报告")
+                            .font(.headline)
+                        Text("回顾你的听歌数据并生成分享卡片")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+    }
+
+    private var insightsSection: some View {
+        Section("听歌洞察") {
+            LabeledContent("最爱歌手") {
+                if let artist = insights.favoriteArtist {
+                    Text("\(artist)（\(insights.favoriteArtistCount) 次）")
+                } else {
+                    Text("暂无数据").foregroundStyle(.secondary)
+                }
+            }
+            LabeledContent("常听时段") {
+                if let hour = insights.peakHour {
+                    Text(String(format: "%02d:00 - %02d:59", hour, hour))
+                } else {
+                    Text("暂无数据").foregroundStyle(.secondary)
+                }
+            }
+            LabeledContent("连续听歌") {
+                Text("\(insights.streakDays) 天")
+            }
+            LabeledContent("估算累计时长") {
+                Text("\(insights.totalEstimatedMinutes) 分钟")
+            }
+        }
+    }
+
+    private var hourlyChartSection: some View {
+        Section("24 小时节律") {
+            if eventStore.events.isEmpty {
+                Text("暂无时段记录")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else {
+                Chart(hourly) { item in
+                    BarMark(
+                        x: .value("时段", item.hour),
+                        y: .value("次数", item.count)
+                    )
+                    .foregroundStyle(theme.accentColor.gradient)
+                    .cornerRadius(3)
+                }
+                .chartXAxis {
+                    AxisMarks(values: [0, 6, 12, 18, 23]) { value in
+                        AxisValueLabel {
+                            if let hour = value.as(Int.self) {
+                                Text("\(hour)时")
+                            }
+                        }
+                    }
+                }
+                .frame(height: 160)
+                .padding(.vertical, 6)
+            }
+        }
+    }
+
+    private var heatmapSection: some View {
+        Section {
+            let maxCount = max(heatmap.map(\.count).max() ?? 0, 1)
+            let columns = Array(repeating: GridItem(.flexible(), spacing: 4), count: 12)
+            LazyVGrid(columns: columns, spacing: 4) {
+                ForEach(heatmap) { day in
+                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                        .fill(heatmapColor(count: day.count, maxCount: maxCount))
+                        .frame(height: 16)
+                        .accessibilityLabel("\(day.date.formatted(date: .abbreviated, time: .omitted)) 播放 \(day.count) 次")
+                }
+            }
+            .padding(.vertical, 6)
+        } header: {
+            Text("近 12 周日历热力")
+        } footer: {
+            Text("颜色越深表示当日播放次数越多。")
+        }
+    }
+
+    private func heatmapColor(count: Int, maxCount: Int) -> Color {
+        guard count > 0 else { return Color.secondary.opacity(0.14) }
+        let ratio = Double(count) / Double(maxCount)
+        let opacity = 0.25 + 0.75 * min(1, ratio)
+        return theme.accentColor.opacity(opacity)
+    }
+
+    private var rankingSection: some View {
+        Section {
+            Picker("排行类型", selection: $rankingTab) {
+                ForEach(RankingTab.allCases) { tab in
+                    Text(tab.rawValue).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            if rankingTab == .songs {
+                if topSongs.isEmpty {
+                    Text("暂无歌曲排行").foregroundStyle(.secondary)
+                } else {
+                    ForEach(Array(topSongs.enumerated()), id: \.element.id) { index, item in
+                        Button {
+                            if let song = knownSongsById[item.songId] {
+                                player.play(song: song, in: [song])
+                            }
+                        } label: {
+                            HStack(spacing: 12) {
+                                Text("\(index + 1)")
+                                    .font(.subheadline.weight(.bold).monospacedDigit())
+                                    .foregroundStyle(index < 3 ? theme.accentColor : .secondary)
+                                    .frame(width: 24, alignment: .trailing)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.title)
+                                        .font(.body)
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text(item.artist)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                Text("\(item.count) 次")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            } else {
+                if topArtists.isEmpty {
+                    Text("暂无歌手排行").foregroundStyle(.secondary)
+                } else {
+                    ForEach(Array(topArtists.enumerated()), id: \.element.id) { index, item in
+                        HStack(spacing: 12) {
+                            Text("\(index + 1)")
+                                .font(.subheadline.weight(.bold).monospacedDigit())
+                                .foregroundStyle(index < 3 ? theme.accentColor : .secondary)
+                                .frame(width: 24, alignment: .trailing)
+                            Text(item.artist)
+                                .font(.body)
+                                .lineLimit(1)
+                            Spacer()
+                            Text("\(item.count) 次")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        } header: {
+            Text("听歌排行")
+        }
+    }
+}
+
+@MainActor
+struct ListeningReportView: View {
+    @EnvironmentObject private var library: LibraryStore
+    @EnvironmentObject private var theme: ThemeManager
+    @ObservedObject private var eventStore = PlayEventStore.shared
+
+    @State private var period: ReportPeriod = .monthly
+    @State private var renderedImage: UIImage?
+
+    private var knownSongsById: [String: Song] {
+        var map: [String: Song] = [:]
+        for song in library.favorites + library.recentlyPlayed + library.playlists.flatMap(\.songs) {
+            if map[song.id] == nil {
+                map[song.id] = library.displaySong(song)
+            }
+        }
+        return map
+    }
+
+    private var report: ListeningReport {
+        PlayStatsAggregator.periodReport(
+            events: eventStore.events,
+            legacyPlayCounts: library.playCounts,
+            knownSongs: knownSongsById,
+            period: period
+        )
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                Picker("报告周期", selection: $period) {
+                    ForEach(ReportPeriod.allCases) { item in
+                        Text(item.displayName).tag(item)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal)
+
+                if !report.hasEnoughData {
+                    VStack(spacing: 10) {
+                        Image(systemName: "chart.bar.doc.horizontal")
+                            .font(.largeTitle)
+                            .foregroundStyle(.secondary)
+                        Text("数据尚不足以生成完整报告")
+                            .font(.headline)
+                        Text("当前周期记录到 \(report.totalPlays) 次播放，至少需要 3 次播放记录以生成完整统计洞察。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .padding(24)
+                    .frame(maxWidth: .infinity)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .padding(.horizontal)
+                }
+
+                ReportShareCardView(report: report, accent: theme.accentColor)
+                    .padding(.horizontal)
+
+                if let image = renderedImage {
+                    ShareLink(
+                        item: Image(uiImage: image),
+                        preview: SharePreview(report.title, image: Image(uiImage: image))
+                    ) {
+                        Label("分享报告卡片", systemImage: "square.and.arrow.up")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .padding(.horizontal)
+                }
+            }
+            .padding(.vertical)
+        }
+        .background(Color(.systemGroupedBackground).ignoresSafeArea())
+        .navigationTitle("听歌报告")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { renderCard() }
+        .onChange(of: period) { _, _ in renderCard() }
+        .onChange(of: eventStore.events.count) { _, _ in renderCard() }
+    }
+
+    private func renderCard() {
+        let card = ReportShareCardView(report: report, accent: theme.accentColor)
+            .frame(width: 360)
+            .padding(16)
+            .background(Color(.systemBackground))
+        let renderer = ImageRenderer(content: card)
+        renderer.scale = UIScreen.main.scale
+        renderedImage = renderer.uiImage
+    }
+}
+
+private struct ReportShareCardView: View {
+    let report: ListeningReport
+    let accent: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Echo")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(accent)
+                    Text(report.title)
+                        .font(.title3.weight(.bold))
+                }
+                Spacer()
+                Image(systemName: "waveform.circle.fill")
+                    .font(.title2)
+                    .foregroundStyle(accent)
+            }
+
+            HStack(spacing: 12) {
+                metric("播放次数", "\(report.totalPlays)")
+                metric("活跃天数", "\(report.activeDays)")
+                metric("估算分钟", "\(report.estimatedMinutes)")
+            }
+
+            if let hour = report.peakHour {
+                Text(String(format: "最常听歌时段：%02d:00 - %02d:59", hour, hour))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if !report.topSongs.isEmpty {
+                Divider()
+                Text("最常播放歌曲")
+                    .font(.subheadline.weight(.semibold))
+                ForEach(Array(report.topSongs.prefix(3).enumerated()), id: \.element.id) { idx, item in
+                    HStack {
+                        Text("\(idx + 1). \(item.title)")
+                            .font(.subheadline)
+                            .lineLimit(1)
+                        Spacer()
+                        Text("\(item.count) 次")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            if !report.topArtists.isEmpty {
+                Divider()
+                Text("最常听的歌手")
+                    .font(.subheadline.weight(.semibold))
+                ForEach(Array(report.topArtists.prefix(3).enumerated()), id: \.element.id) { idx, item in
+                    HStack {
+                        Text("\(idx + 1). \(item.artist)")
+                            .font(.subheadline)
+                            .lineLimit(1)
+                        Spacer()
+                        Text("\(item.count) 次")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .padding(18)
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(Color(.secondarySystemGroupedBackground))
+        )
+    }
+
+    private func metric(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(value)
+                .font(.headline.monospacedDigit())
+                .foregroundStyle(accent)
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
