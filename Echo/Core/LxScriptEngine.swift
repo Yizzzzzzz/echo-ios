@@ -28,8 +28,10 @@ private func encrypt(_ text: String, _ mode: String, _ key: String, _ iv: String
     var output = [UInt8](repeating: 0, count: capacity)
     var count = 0
     let options = CCOptions(kCCOptionPKCS7Padding | (ecb ? kCCOptionECBMode : 0))
-    let status = CCCrypt(CCOperation(kCCEncrypt), CCAlgorithm(kCCAlgorithmAES), options,
-                         keyBytes, keyBytes.count, ecb ? nil : vector, input, input.count, &output, capacity, &count)
+    let status = vector.withUnsafeBytes { ivBytes in
+        CCCrypt(CCOperation(kCCEncrypt), CCAlgorithm(kCCAlgorithmAES), options,
+                keyBytes, keyBytes.count, ecb ? nil : ivBytes.baseAddress, input, input.count, &output, capacity, &count)
+    }
     return status == kCCSuccess ? Data(output.prefix(count)).base64EncodedString() : ""
 }
 

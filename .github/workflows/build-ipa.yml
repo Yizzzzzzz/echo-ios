@@ -1,14 +1,33 @@
 name: Build unsigned IPA
 on: [push, workflow_dispatch]
+permissions:
+  contents: write
+  issues: write
 jobs:
   build:
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - run: brew install xcodegen && xcodegen generate
-      - run: xcodebuild -project Echo.xcodeproj -scheme Echo -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild -project Echo.xcodeproj -scheme Echo -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build 2>&1 | tee build.log
       - run: |
           APP=$(find ~/Library/Developer/Xcode/DerivedData -name 'Echo.app' -path '*Release-iphoneos*' | head -1)
           mkdir -p Payload && cp -R "$APP" Payload/ && zip -qr Echo-unsigned.ipa Payload
+          shasum -a 256 Echo-unsigned.ipa > SHA256SUMS.txt
+          ls -l Echo-unsigned.ipa
       - uses: actions/upload-artifact@v4
         with: {name: Echo-unsigned-ipa, path: Echo-unsigned.ipa}
+      - name: Publish IPA release
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          TAG="ipa-$(git rev-parse --short HEAD)"
+          gh release create "$TAG" Echo-unsigned.ipa SHA256SUMS.txt --title "Echo iOS unsigned IPA $TAG" --notes "Unsigned IPA for Sideloadly self-signing. Commit $(git rev-parse HEAD)" || gh release upload "$TAG" Echo-unsigned.ipa SHA256SUMS.txt --clobber
+      - name: Report failure as issue
+        if: failure()
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          { echo "Build failed for $(git rev-parse HEAD)"; echo '```'; tail -c 50000 build.log 2>/dev/null || echo "no build.log (failed before build step)"; echo '```'; } > issue-body.md
+          gh issue create --title "IPA build failed $(git rev-parse --short HEAD)" --body-file issue-body.md
