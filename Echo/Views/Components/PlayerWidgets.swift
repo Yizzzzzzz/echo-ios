@@ -479,16 +479,10 @@ struct ArtworkPreviewSheet: View {
 
     private func loadArtwork() async {
         guard let url else { return }
-        if url.isFileURL {
-            loadedImage = UIImage(contentsOfFile: url.path)
-            return
-        }
         isLoading = true
         defer { isLoading = false }
-        if let (data, _) = try? await URLSession.shared.data(from: url),
-           let image = UIImage(data: data) {
-            loadedImage = image
-        }
+        let image = await CoverImageCache.shared.image(for: url)
+        if !Task.isCancelled { loadedImage = image }
     }
 
     private func saveToPhotos(_ image: UIImage) async {
@@ -545,7 +539,7 @@ struct FloatingLyricsOverlay: View {
                 if position == .middle || position == .bottom { Spacer() }
                 Text(text)
                     .font(.system(size: fontSize, weight: .semibold))
-                    .foregroundStyle(preset.resolvedColor(accent: theme.current.accentColor))
+                    .foregroundStyle(preset.resolvedColor(accent: theme.accentColor))
                     .lineLimit(2)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 14)

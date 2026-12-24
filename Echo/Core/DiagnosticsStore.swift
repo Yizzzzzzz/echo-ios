@@ -34,7 +34,7 @@ enum LogSanitizer {
         let patterns: [(String, String)] = [
             ("(?i)(bearer\\s+)[A-Za-z0-9._~+/=-]+", "$1[REDACTED]"),
             ("(?i)(basic\\s+)[A-Za-z0-9+/=]+", "$1[REDACTED]"),
-            ("(?i)(token|password|passwd|secret|cookie|pat)\\s*[:=]\\s*[^\\s,;\"']+", "$1=[REDACTED]")
+            ("(?i)(token|password|passwd|secret|cookie|pat|music_u|sessdata|bili_jct|p_skey|skey|qrsig|qqmusic_key|qm_keyst|musickey|authst)\\s*[:=]\\s*[^\\s,;\"']+", "$1=[REDACTED]")
         ]
         for (pattern, replacement) in patterns {
             if let regex = try? NSRegularExpression(pattern: pattern) {
@@ -94,9 +94,18 @@ final class LogStore: ObservableObject {
         entries = Array(decoded.suffix(Self.maxEntries))
     }
 
+    private let writes = DispatchQueue(label: "echo.entries", qos: .utility)
+    private var pendingSave: Task<Void, Never>?
+
     private func save() {
-        guard let data = try? JSONEncoder().encode(entries) else { return }
-        try? data.write(to: fileURL, options: .atomic)
+        pendingSave?.cancel()
+        pendingSave = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            guard let self else { return }
+            self.writes.async { [snapshot = self.entries, url = self.fileURL] in
+                try? JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
+            }
+        }
     }
 }
 

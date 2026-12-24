@@ -301,18 +301,7 @@ final class CoverColorStore: ObservableObject {
     }
 
     private nonisolated static func loadAndExtract(url: URL) async -> CoverColorPalette? {
-        do {
-            let data: Data
-            if url.isFileURL {
-                data = try Data(contentsOf: url)
-            } else {
-                let (fetched, _) = try await URLSession.shared.data(from: url)
-                data = fetched
-            }
-            guard !Task.isCancelled, let image = UIImage(data: data) else { return nil }
-            return CoverColorExtractor.extractPalette(from: image)
-        } catch {
-            return nil
-        }
+        guard let image = await CoverImageCache.shared.image(for: url), !Task.isCancelled else { return nil }
+        return CoverColorExtractor.extractPalette(from: image)
     }
 }

@@ -1,6 +1,27 @@
 import Foundation
 import CryptoKit
 
+enum CacheBehaviorSettings {
+    static let prefetchNextEnabledKey = "echo.cache.prefetchNext"
+    static let prefetchWifiOnlyKey = "echo.cache.prefetchWifiOnly"
+    static let streamCacheEnabledKey = "echo.cache.streamCache"
+
+    static var prefetchNextEnabled: Bool {
+        get { UserDefaults.standard.object(forKey: prefetchNextEnabledKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: prefetchNextEnabledKey) }
+    }
+
+    static var prefetchWifiOnly: Bool {
+        get { UserDefaults.standard.object(forKey: prefetchWifiOnlyKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: prefetchWifiOnlyKey) }
+    }
+
+    static var streamCacheEnabled: Bool {
+        get { UserDefaults.standard.object(forKey: streamCacheEnabledKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: streamCacheEnabledKey) }
+    }
+}
+
 enum CacheSizeCap: Int64, CaseIterable, Identifiable, Sendable {
     case mb500 = 524_288_000        // 500 MB
     case gb1   = 1_073_741_824      // 1 GB
@@ -37,6 +58,27 @@ struct CacheEntry: Codable, Equatable, Sendable {
     let filename: String
     let size: Int64
     var lastAccessedAt: Date
+}
+
+/// Cross-platform unified identity key for audio caching so the same song
+/// resolved from different platforms shares one cache entry.
+enum AudioCacheKey {
+    static func identityKey(for song: Song) -> String {
+        let title = normalize(song.title)
+        let artist = normalize(song.artist)
+        guard !title.isEmpty, !artist.isEmpty else {
+            return song.id
+        }
+        return "song:\(title)|\(artist)"
+    }
+
+    private static func normalize(_ text: String) -> String {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current)
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 }
 
 /// Pure LRU eviction logic extracted for unit testing.
@@ -93,23 +135,121 @@ actor CacheStore {
         return url
     }
 
-    func cacheRemoteAudio(songId: String, remoteURL: URL, capBytes: Int64? = nil) async {
+    func cachedFileURL(for song: Song) -> URL? {
+        let unifiedKey = AudioCacheKey.identityKey(for: song)
+        if let hit = cachedFileURL(for: unifiedKey) {
+            return hit
+        }
+        if unifiedKey != song.id, let legacyHit = cachedFileURL(for: song.id) {
+            return legacyHit
+        }
+        return nil
+    }
+
+    func partFileURL(for songId: String) -> URL {
+        let digest = SHA256.hash(data: Data(songId.utf8)).map { String(format: "%02x", $0) }.joined()
+        return directory.appendingPathComponent("\(digest).part")
+    }
+
+    static func effectiveDownloadHeaders(
+        for url: URL,
+        baseHeaders: [String: String] = [:],
+        biliCookie: String? = nil
+    ) -> [String: String] {
+        var merged = baseHeaders
+        if BiliStreamPolicy.isBiliStreamURL(url) {
+            let biliHeaders = BiliStreamPolicy.playbackHeaders(for: url, cookie: biliCookie)
+            for (key, value) in biliHeaders {
+                merged[key] = value
+            }
+        }
+        return merged
+    }
+
+    func cacheRemoteAudio(
+        songId: String,
+        remoteURL: URL,
+        headers: [String: String] = [:],
+        biliCookie: String? = nil,
+        capBytes: Int64? = nil
+    ) async {
         guard !remoteURL.isFileURL else { return }
         if cachedFileURL(for: songId) != nil { return }
         guard inFlight.insert(songId).inserted else { return }
         defer { inFlight.remove(songId) }
 
+        let fm = FileManager.default
+        let partURL = partFileURL(for: songId)
+        let existingSize = ((try? fm.attributesOfItem(atPath: partURL.path))?[.size] as? NSNumber)?.int64Value ?? 0
+
         do {
-            let (tempURL, response) = try await URLSession.shared.download(from: remoteURL)
-            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                try? FileManager.default.removeItem(at: tempURL)
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            let effectiveHeaders = Self.effectiveDownloadHeaders(for: remoteURL, baseHeaders: headers, biliCookie: biliCookie)
+            var request = URLRequest(url: remoteURL, timeoutInterval: 30)
+            for (key, value) in effectiveHeaders {
+                request.setValue(value, forHTTPHeaderField: key)
+            }
+            if existingSize > 0 {
+                request.setValue("bytes=\(existingSize)-", forHTTPHeaderField: "Range")
+            }
+
+            let (tempURL, response) = try await URLSession.shared.download(for: request)
+            defer { try? fm.removeItem(at: tempURL) }
+
+            guard let http = response as? HTTPURLResponse else {
+                await MainActor.run {
+                    LogStore.shared.log("音频缓存失败：无效响应 [host=\(remoteURL.host ?? "unknown")]", level: .warning, category: "Cache")
+                }
                 return
             }
-            let ext = Self.fileExtension(for: remoteURL, response: response)
+
+            if !(200...299).contains(http.statusCode) {
+                if http.statusCode == 416 {
+                    try? fm.removeItem(at: partURL)
+                }
+                await MainActor.run {
+                    LogStore.shared.log(
+                        "音频缓存失败：HTTP \(http.statusCode) [host=\(remoteURL.host ?? "unknown")]",
+                        level: .warning,
+                        category: "Cache"
+                    )
+                }
+                return
+            }
+
+            let tempSize = ((try? fm.attributesOfItem(atPath: tempURL.path))?[.size] as? NSNumber)?.int64Value ?? 0
+            guard tempSize > 0 else {
+                await MainActor.run {
+                    LogStore.shared.log("音频缓存失败：返回空文件 [host=\(remoteURL.host ?? "unknown")]", level: .warning, category: "Cache")
+                }
+                return
+            }
+
+            if http.statusCode == 206 && existingSize > 0 && fm.fileExists(atPath: partURL.path) {
+                let data = try Data(contentsOf: tempURL)
+                let handle = try FileHandle(forWritingTo: partURL)
+                defer { try? handle.close() }
+                _ = try handle.seekToEnd()
+                try handle.write(contentsOf: data)
+            } else {
+                if fm.fileExists(atPath: partURL.path) {
+                    try fm.removeItem(at: partURL)
+                }
+                try fm.moveItem(at: tempURL, to: partURL)
+            }
+
+            let ext = Self.fileExtension(for: remoteURL, mimeType: response.mimeType)
             let filename = Self.safeFilename(songId: songId, ext: ext)
-            try storeFile(from: tempURL, songId: songId, filename: filename, capBytes: capBytes ?? CacheSizeCap.current.rawValue)
+            try storeFile(from: partURL, songId: songId, filename: filename, capBytes: capBytes ?? CacheSizeCap.current.rawValue)
         } catch {
-            // Caching is best-effort; ignore failures.
+            let host = remoteURL.host ?? "unknown"
+            await MainActor.run {
+                LogStore.shared.log(
+                    "音频缓存失败 [host=\(host)]: \(error.localizedDescription)",
+                    level: .warning,
+                    category: "Cache"
+                )
+            }
         }
     }
 
@@ -144,8 +284,10 @@ actor CacheStore {
 
     func clearAll() {
         let fm = FileManager.default
-        for entry in index.values {
-            try? fm.removeItem(at: directory.appendingPathComponent(entry.filename))
+        if let files = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+            for file in files where file.lastPathComponent != "index.json" {
+                try? fm.removeItem(at: file)
+            }
         }
         index.removeAll()
         persistIndex()
@@ -190,10 +332,11 @@ actor CacheStore {
         return "\(digest).\(cleanExt.isEmpty ? "mp3" : cleanExt)"
     }
 
-    private static func fileExtension(for url: URL, response: URLResponse) -> String {
+    static func fileExtension(for url: URL, mimeType: String?) -> String {
         let ext = url.pathExtension.lowercased()
+        if ext == "m4s" { return "m4a" }
         if ["mp3", "m4a", "flac", "wav", "aac", "ogg", "mp4"].contains(ext) { return ext }
-        if let mime = response.mimeType?.lowercased() {
+        if let mime = mimeType?.lowercased() {
             if mime.contains("flac") { return "flac" }
             if mime.contains("mp4") || mime.contains("m4a") || mime.contains("aac") { return "m4a" }
             if mime.contains("wav") { return "wav" }

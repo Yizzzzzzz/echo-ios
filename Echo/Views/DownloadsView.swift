@@ -71,7 +71,7 @@ struct DownloadsView: View {
                             HStack(spacing: 12) {
                                 Image(systemName: selectedIds.contains(item.id) ? "checkmark.circle.fill" : "circle")
                                     .font(.title3)
-                                    .foregroundStyle(selectedIds.contains(item.id) ? theme.current.accentColor : .secondary)
+                                    .foregroundStyle(selectedIds.contains(item.id) ? theme.accentColor : .secondary)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(library.displaySong(item.song).title)
                                         .font(.body)

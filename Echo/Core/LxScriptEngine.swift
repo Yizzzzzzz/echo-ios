@@ -54,6 +54,7 @@ struct LxScript: Codable, Identifiable, Sendable {
     let name: String
     let text: String
     var enabled: Bool
+    var sourceURL: String? = nil
     var isEnabled: Bool { enabled }
     var version: String? { metadata("version") }
 
@@ -63,39 +64,262 @@ struct LxScript: Codable, Identifiable, Sendable {
     }
 }
 
+enum LxScriptBatchImporter {
+    static let defaultMaxConcurrency = 5
+    static let defaultPerLinkTimeout: TimeInterval = 15
+
+    static func fetchScriptText(from url: URL, timeout: TimeInterval = defaultPerLinkTimeout) async throws -> String {
+        guard ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
+            throw URLError(.unsupportedURL)
+        }
+        var request = URLRequest(url: url, timeoutInterval: timeout)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let text = String(data: data, encoding: .utf8) else {
+            throw URLError(.badServerResponse)
+        }
+        return text
+    }
+
+    private struct IndexedOutput<Value: Sendable>: Sendable {
+        let index: Int
+        let value: Value
+    }
+
+    static func runBoundedConcurrent<Item: Sendable, Output: Sendable>(
+        items: [Item],
+        maxConcurrency: Int = defaultMaxConcurrency,
+        operation: @escaping @Sendable (Item) async -> Output,
+        onProgress: (@Sendable (Int, Int) async -> Void)? = nil
+    ) async -> [Output] {
+        guard !items.isEmpty else { return [] }
+        let limit = max(1, min(maxConcurrency, items.count))
+        var results = Array<Output?>(repeating: nil, count: items.count)
+        await withTaskGroup(of: IndexedOutput<Output>.self) { group in
+            for idx in 0..<limit {
+                let item = items[idx]
+                group.addTask { IndexedOutput(index: idx, value: await operation(item)) }
+            }
+            var nextIndex = limit
+            var completed = 0
+            for await entry in group {
+                results[entry.index] = entry.value
+                completed += 1
+                if let onProgress {
+                    await onProgress(completed, items.count)
+                }
+                if nextIndex < items.count {
+                    let currentIndex = nextIndex
+                    let item = items[currentIndex]
+                    nextIndex += 1
+                    group.addTask { IndexedOutput(index: currentIndex, value: await operation(item)) }
+                }
+            }
+        }
+        return results.compactMap { $0 }
+    }
+}
+
 @MainActor
 final class LxScriptStore: ObservableObject {
     static let shared = LxScriptStore()
     private static let key = "echo.lx.scripts.v1"
+    private static let handledDefaultsKey = "echo.lx.defaults.handled.v1"
     @Published private(set) var scripts: [LxScript]
+    private var handledDefaultURLs: Set<String>
+    private var isSeedingDefaults = false
 
     init() {
         let data = UserDefaults.standard.data(forKey: Self.key) ?? Data()
         scripts = (try? JSONDecoder().decode([LxScript].self, from: data)) ?? []
+        handledDefaultURLs = Set(UserDefaults.standard.stringArray(forKey: Self.handledDefaultsKey) ?? [])
     }
 
     private func persist() {
         if let data = try? JSONEncoder().encode(scripts) { UserDefaults.standard.set(data, forKey: Self.key) }
     }
 
-    @discardableResult
-    func importFromURL(_ url: URL) async throws -> LxScript {
-        guard ["http","https"].contains(url.scheme?.lowercased() ?? "") else { throw URLError(.unsupportedURL) }
-        let (data, response) = try await URLSession.shared.data(from: url)
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
-              let text = String(data: data, encoding: .utf8) else { throw URLError(.badServerResponse) }
-        return try importScript(text: text, name: url.lastPathComponent)
+    private func persistHandledDefaults() {
+        UserDefaults.standard.set(Array(handledDefaultURLs).sorted(), forKey: Self.handledDefaultsKey)
     }
 
     @discardableResult
-    func importScript(text: String, name: String = "LX") throws -> LxScript {
+    func importFromURL(_ url: URL, timeout: TimeInterval = LxScriptBatchImporter.defaultPerLinkTimeout) async throws -> LxScript {
+        let text = try await LxScriptBatchImporter.fetchScriptText(from: url, timeout: timeout)
+        return try importScript(text: text, name: url.lastPathComponent, sourceURL: url.absoluteString)
+    }
+
+    private struct FetchedScript: Sendable {
+        let name: String
+        let text: String
+        let sourceURL: String
+    }
+
+    func importFromURLs(
+        _ urls: [URL],
+        maxConcurrency: Int = LxScriptBatchImporter.defaultMaxConcurrency,
+        perLinkTimeout: TimeInterval = LxScriptBatchImporter.defaultPerLinkTimeout,
+        onProgress: (@MainActor @Sendable (Int, Int) -> Void)? = nil
+    ) async -> (succeeded: Int, failed: Int) {
+        guard !urls.isEmpty else { return (0, 0) }
+        let fetched: [FetchedScript?] = await LxScriptBatchImporter.runBoundedConcurrent(
+            items: urls,
+            maxConcurrency: maxConcurrency,
+            operation: { (url: URL) -> FetchedScript? in
+                guard let text = try? await LxScriptBatchImporter.fetchScriptText(from: url, timeout: perLinkTimeout),
+                      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return nil
+                }
+                return FetchedScript(name: url.lastPathComponent, text: text, sourceURL: url.absoluteString)
+            },
+            onProgress: { (completed: Int, total: Int) in
+                if let onProgress {
+                    await MainActor.run { onProgress(completed, total) }
+                }
+            }
+        )
+        var succeeded = 0
+        for item in fetched {
+            guard let item else { continue }
+            let draft = LxScript(id: UUID(), name: item.name, text: item.text, enabled: true, sourceURL: item.sourceURL)
+            let title = draft.metadata("name")
+            let script = LxScript(
+                id: draft.id,
+                name: title.isEmpty ? item.name : title,
+                text: item.text,
+                enabled: true,
+                sourceURL: item.sourceURL
+            )
+            scripts.append(script)
+            if LxDefaultSources.isDefaultURL(item.sourceURL) {
+                handledDefaultURLs.insert(item.sourceURL.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            succeeded += 1
+        }
+        if succeeded > 0 {
+            persist()
+            persistHandledDefaults()
+        }
+        return (succeeded, urls.count - succeeded)
+    }
+
+    @discardableResult
+    func importScript(text: String, name: String = "LX", sourceURL: String? = nil) throws -> LxScript {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw URLError(.cannotParseResponse) }
-        let draft = LxScript(id: UUID(), name: name, text: text, enabled: true)
+        let normalizedURL = sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let draft = LxScript(id: UUID(), name: name, text: text, enabled: true, sourceURL: normalizedURL)
         let title = draft.metadata("name")
-        let script = LxScript(id: draft.id, name: title.isEmpty ? name : title, text: text, enabled: true)
+        let script = LxScript(
+            id: draft.id,
+            name: title.isEmpty ? name : title,
+            text: text,
+            enabled: true,
+            sourceURL: normalizedURL
+        )
         scripts.append(script)
+        if let normalizedURL, LxDefaultSources.isDefaultURL(normalizedURL) {
+            handledDefaultURLs.insert(normalizedURL)
+            persistHandledDefaults()
+        }
         persist()
         return script
+    }
+
+    func ensureDefaultSources() async {
+        guard !isSeedingDefaults else { return }
+        isSeedingDefaults = true
+        defer { isSeedingDefaults = false }
+
+        let alreadyPresent = LxDefaultSources.alreadyPresentDefaultURLs(
+            handledURLs: handledDefaultURLs,
+            existingScripts: scripts
+        )
+        if !alreadyPresent.isEmpty {
+            handledDefaultURLs.formUnion(alreadyPresent)
+            persistHandledDefaults()
+        }
+
+        let pending = LxDefaultSources.pendingDefaultSources(
+            handledURLs: handledDefaultURLs,
+            existingScripts: scripts
+        )
+        guard !pending.isEmpty else { return }
+
+        struct SeedResult: Sendable {
+            let source: LxDefaultSource
+            let text: String?
+        }
+
+        let fetched: [SeedResult] = await LxScriptBatchImporter.runBoundedConcurrent(
+            items: pending,
+            maxConcurrency: 4,
+            operation: { source in
+                guard let url = URL(string: source.url),
+                      let text = try? await LxScriptBatchImporter.fetchScriptText(
+                        from: url,
+                        timeout: LxScriptBatchImporter.defaultPerLinkTimeout
+                      ),
+                      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return SeedResult(source: source, text: nil)
+                }
+                return SeedResult(source: source, text: text)
+            }
+        )
+
+        var importedCount = 0
+        var failedCount = 0
+        var handledChanged = false
+        var existingNames = Set(scripts.map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        var existingURLs = Set(
+            scripts.compactMap { $0.sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        )
+
+        for item in fetched {
+            guard let text = item.text else {
+                failedCount += 1
+                continue
+            }
+            let url = item.source.url
+            if handledDefaultURLs.contains(url) || existingURLs.contains(url) {
+                if handledDefaultURLs.insert(url).inserted {
+                    handledChanged = true
+                }
+                continue
+            }
+            let draft = LxScript(id: UUID(), name: item.source.slug, text: text, enabled: true, sourceURL: url)
+            let declaredName = draft.metadata("name").trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedName = declaredName.isEmpty ? item.source.slug : declaredName
+            let nameKey = resolvedName.lowercased()
+            if existingNames.contains(nameKey) {
+                if handledDefaultURLs.insert(url).inserted {
+                    handledChanged = true
+                }
+                continue
+            }
+            let script = LxScript(id: draft.id, name: resolvedName, text: text, enabled: true, sourceURL: url)
+            scripts.append(script)
+            existingNames.insert(nameKey)
+            existingURLs.insert(url)
+            if handledDefaultURLs.insert(url).inserted {
+                handledChanged = true
+            }
+            importedCount += 1
+        }
+
+        if importedCount > 0 {
+            persist()
+        }
+        if handledChanged {
+            persistHandledDefaults()
+        }
+        LogStore.shared.log(
+            "内置 LX 音源初始化完成：成功 \(importedCount)，失败 \(failedCount)（失败项下次启动重试）",
+            level: failedCount > 0 && importedCount == 0 ? .warning : .info,
+            category: "LX"
+        )
     }
 
     func setEnabled(id: UUID, enabled: Bool) {
@@ -113,6 +337,12 @@ final class LxScriptStore: ObservableObject {
     }
 
     func delete(id: UUID) {
+        if let removed = scripts.first(where: { $0.id == id }),
+           let url = removed.sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+           LxDefaultSources.isDefaultURL(url) {
+            handledDefaultURLs.insert(url)
+            persistHandledDefaults()
+        }
         scripts.removeAll { $0.id == id }
         persist()
     }
@@ -130,12 +360,12 @@ struct LxScriptEngine: Sendable {
             var iterator = active.makeIterator()
             for _ in 0..<4 {
                 guard let script = iterator.next() else { break }
-                group.addTask { await Self.run(script, song, quality) }
+                group.addTask { await ScriptSlots.shared.run(script, song, quality, cross: false) }
             }
             for await audio in group {
                 if let audio { group.cancelAll(); return audio as ResolvedAudio? }
                 if !Task.isCancelled, let script = iterator.next() {
-                    group.addTask { await Self.run(script, song, quality) }
+                    group.addTask { await ScriptSlots.shared.run(script, song, quality, cross: false) }
                 }
             }
             return nil
@@ -198,7 +428,10 @@ extension Song {
             "_types": Dictionary(uniqueKeysWithValues: types.map { ($0["type"] ?? "", $0) }),
             "interval": seconds > 0 ? String(format: "%ld:%02ld", seconds/60, seconds%60) : ""]
         info["img"] = coverURL?.absoluteString ?? ""
-        for key in ["hash","copyrightId","contentId"] {
+        if platform == .qq, let numericId = raw["id"], !numericId.isEmpty {
+            info["songId"] = numericId
+        }
+        for key in ["hash","copyrightId","contentId","strMediaMid"] {
             if let value = raw[key], !value.isEmpty { info[key] = value }
         }
         return info
@@ -318,11 +551,18 @@ private final class ScriptRuntime: @unchecked Sendable {
         let aes: @convention(block) (JSValue?, JSValue?, JSValue?, JSValue?) -> String = { textVal, modeVal, keyVal, ivVal in
             encrypt(jsString(textVal), jsString(modeVal), jsString(keyVal), jsString(ivVal))
         }
+        let logError: @convention(block) (JSValue?) -> Void = { value in
+            let message = jsString(value)
+            if !message.isEmpty {
+                lxLog("LX 脚本异常 [\(scriptName)]: \(message)")
+            }
+        }
         js.setObject(done, forKeyedSubscript: "__done" as NSString)
         js.setObject(http, forKeyedSubscript: "__http" as NSString)
         js.setObject(delay, forKeyedSubscript: "__delay" as NSString)
         js.setObject(hash, forKeyedSubscript: "__hash" as NSString)
         js.setObject(aes, forKeyedSubscript: "__aes" as NSString)
+        js.setObject(logError, forKeyedSubscript: "__logError" as NSString)
         js.setObject(["name": script.name, "author": script.metadata("author"), "version": script.metadata("version"),
                       "rawScript": script.text], forKeyedSubscript: "__lxScriptInfo" as NSString)
         js.evaluateScript(Self.shim)
@@ -393,9 +633,17 @@ private final class ScriptRuntime: @unchecked Sendable {
   function noop() {}
   globalThis.console = { log: noop, info: noop, warn: noop, error: noop, debug: noop, trace: noop };
   if (typeof globalThis.window === 'undefined') globalThis.window = globalThis;
-  var handler = null, sources = {}, pending = {}, serial = 0, startRetries = 0;
+  var handler = null, sources = {}, pending = {}, serial = 0, pendingStart = null, resolvedOnce = false;
   function safeDone(val) {
+    if (resolvedOnce) return;
+    resolvedOnce = true;
     try { __done(val == null ? '' : String(val)); } catch (e) {}
+  }
+  function safeLogError(err) {
+    try {
+      var msg = (err && (err.stack || err.message)) ? String(err.stack || err.message) : String(err || 'Unknown JS error');
+      if (typeof __logError === 'function') __logError(msg);
+    } catch (e) {}
   }
   function safeHttp(json, id) {
     try { __http(json == null ? '' : String(json), Number(id) || 0); } catch (e) {
@@ -439,26 +687,48 @@ private final class ScriptRuntime: @unchecked Sendable {
       try { pair[ok ? 0 : 1](body); } catch (e) {}
     }
   };
-  globalThis.__start = (musicInfo,quality) => {
+  function runResolve(musicInfo, quality) {
     try {
       const source = musicInfo && musicInfo.source;
-      if (!source) return safeDone('');
-      if (!handler && Object.keys(pending).length) {
-        if (++startRetries > 50) return safeDone('');
-        globalThis.setTimeout(() => __start(musicInfo,quality), 20);
-        return;
-      }
-      if (!handler) return safeDone('');
+      if (!source || !handler) return safeDone('');
       if (Object.keys(sources).length && !sources[source]) return safeDone('');
       let types = (sources[source] || {}).qualitys;
       if (!Array.isArray(types) || !types.length) types = ['128k','320k','flac'];
       const type = types.includes(quality) ? quality : types[types.length-1];
       __lxResolve(JSON.stringify({source,action:'musicUrl',info:{type,musicInfo}}))
         .then(json => {
-          try { safeDone((JSON.parse(json) || {}).url || ''); } catch (e) { safeDone(''); }
+          try {
+            const value = JSON.parse(json) || {};
+            const flagged = [value.isTrial, value.isPreview, value.is_free_part, value.restricted]
+              .some(flag => flag === true || flag === 1 || flag === '1' || flag === 'true');
+            safeDone(flagged || value.freeTrialInfo ? '' : value.url || '');
+          } catch (e) { safeLogError(e); safeDone(''); }
         })
-        .catch(() => safeDone(''));
+        .catch(err => { safeLogError(err); safeDone(''); });
     } catch (e) {
+      safeLogError(e);
+      safeDone('');
+    }
+  }
+  globalThis.__start = (musicInfo, quality) => {
+    try {
+      const source = musicInfo && musicInfo.source;
+      if (!source) return safeDone('');
+      if (handler) {
+        runResolve(musicInfo, quality);
+        return;
+      }
+      pendingStart = { musicInfo: musicInfo, quality: quality };
+      // Give microtasks a chance to register lx.on('request', ...); if no async work is pending, exit promptly.
+      Promise.resolve().then(function () {
+        if (resolvedOnce || handler) return;
+        if (Object.keys(pending).length === 0 && Object.keys(timers).length === 0) {
+          pendingStart = null;
+          safeDone('');
+        }
+      });
+    } catch (e) {
+      safeLogError(e);
       safeDone('');
     }
   };
@@ -544,7 +814,18 @@ private final class ScriptRuntime: @unchecked Sendable {
     env: 'mobile',
     version: '2.0.0',
     currentScriptInfo: globalThis.__lxScriptInfo || {},
-    on: function (event, fn) { if (event === 'request') handler = fn; },
+    on: function (event, fn) {
+      if (event === 'request' && typeof fn === 'function') {
+        handler = fn;
+        if (pendingStart && !resolvedOnce) {
+          var req = pendingStart;
+          pendingStart = null;
+          Promise.resolve().then(function () {
+            if (!resolvedOnce) runResolve(req.musicInfo, req.quality);
+          });
+        }
+      }
+    },
     send: function (event, data) {
       try {
         if (event === 'inited') __lxOnInited(JSON.stringify(data || {}));
@@ -628,4 +909,67 @@ private final class ScriptRuntime: @unchecked Sendable {
   };
 })();
 """#
+}
+
+// Shared across playback, prefetch and fixed-source resolution. Waiting does not
+// consume the JavaScript timeout. A cancelled waiter never owns a second slot.
+actor ScriptSlots {
+    static let shared = ScriptSlots()
+    private struct Ticket {
+        let id: UUID
+        let continuation: CheckedContinuation<Bool, Never>
+    }
+    private var regular = [Ticket]()
+    private var crossQueue = [Ticket]()
+    private var occupied = 0
+    private var burst = 0
+
+    func run(_ script: LxScript, _ song: Song, _ quality: String, cross: Bool) async -> ResolvedAudio? {
+        guard !Task.isCancelled else { return nil }
+        let id = UUID()
+        let granted = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                    return
+                }
+                let ticket = Ticket(id: id, continuation: continuation)
+                if cross { crossQueue.append(ticket) } else { regular.append(ticket) }
+                grantNext()
+            }
+        } onCancel: {
+            Task { await self.cancel(id) }
+        }
+        guard granted else { return nil }
+        defer {
+            occupied -= 1
+            grantNext()
+        }
+        guard !Task.isCancelled else { return nil }
+        return await LxScriptEngine.run(script, song, quality)
+    }
+
+    private func cancel(_ id: UUID) {
+        if let index = crossQueue.firstIndex(where: { $0.id == id }) {
+            crossQueue.remove(at: index).continuation.resume(returning: false)
+        } else if let index = regular.firstIndex(where: { $0.id == id }) {
+            regular.remove(at: index).continuation.resume(returning: false)
+        }
+    }
+
+    private func grantNext() {
+        guard let lane = ScriptLane.next(occupied: occupied, cross: !crossQueue.isEmpty,
+                                         regular: !regular.isEmpty, burst: burst) else {
+            if occupied < 4 { burst = 0 }
+            return
+        }
+        occupied += 1
+        if lane == .cross {
+            if !regular.isEmpty { burst += 1 }
+            crossQueue.removeFirst().continuation.resume(returning: true)
+        } else {
+            burst = 0
+            regular.removeFirst().continuation.resume(returning: true)
+        }
+    }
 }

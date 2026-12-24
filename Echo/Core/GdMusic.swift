@@ -90,14 +90,27 @@ actor GdMusic {
         return ResolvedAudio(url: url, sourceName: "GD音乐台")
     }
 
-    func resolve(_ song: Song) async -> ResolvedAudio? {
+    func resolve(_ song: Song, excluding attempts: PlaybackAttempts = .init()) async -> ResolvedAudio? {
         guard enabled, !song.title.isEmpty, !song.artist.isEmpty else { return nil }
         return await withTaskGroup(of: ResolvedAudio?.self) { group in
+            defer { group.cancelAll() }
+            var remaining = 0
             for source in ["netease","joox"] {
-                group.addTask { try? await self.lookup(song, source) }
+                let id = "gd:" + source
+                guard !attempts.candidates.contains(id) else { continue }
+                remaining += 1
+                group.addTask { attempts.accept(try? await self.lookup(song, source), id: id) }
+            }
+            guard remaining > 0 else { return nil }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+            group.addTask {
+                try? await Task.sleep(until: deadline, clock: .continuous)
+                return nil
             }
             for await result in group {
-                if let result { group.cancelAll(); return enabled ? result : nil }
+                if let result { return enabled ? result : nil }
+                remaining -= 1
+                if remaining == 0 || ContinuousClock.now >= deadline { break }
             }
             return nil
         }

@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 @main
@@ -10,10 +11,16 @@ struct EchoApp: App {
     @StateObject private var downloadStore = DownloadStore()
     @StateObject private var localMusicStore = LocalMusicStore()
     @ObservedObject private var safeModeManager = CrashAndSafeModeManager.shared
+    @ObservedObject private var coverColor = CoverColorStore.shared
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
     @State private var didRunAutoUpdateCheck = false
     @State private var availableUpdate: UpdateReleaseInfo?
+
+    private var currentCoverURL: URL? {
+        guard let song = playerManager.currentSong else { return nil }
+        return libraryStore.displaySong(song).coverURL
+    }
 
     var body: some Scene {
         WindowGroup {
@@ -32,6 +39,7 @@ struct EchoApp: App {
             .tint(themeManager.accentColor)
             .preferredColorScheme(themeManager.colorSchemePreference.preferredColorScheme)
             .onAppear {
+                _ = NetworkPathObserver.shared
                 safeModeManager.installHandlersAndEvaluateLaunch()
                 playerManager.attachLibraryStore(libraryStore)
                 playerManager.attachDownloadStore(downloadStore)
@@ -39,8 +47,19 @@ struct EchoApp: App {
                 if !safeModeManager.shouldEnterSafeMode {
                     safeModeManager.markLaunchHealthy()
                     LogStore.shared.log("Echo 启动完成", level: .info, category: "App")
+                    Task { await LxScriptStore.shared.ensureDefaultSources() }
                     runAutoUpdateCheckIfNeeded()
                     CloudSyncAutoSync.shared.syncIfConfigured(library: libraryStore)
+                }
+                coverColor.update(coverURL: currentCoverURL)
+                themeManager.coverPalette = coverColor.palette
+            }
+            .onChange(of: currentCoverURL) { _, newURL in
+                coverColor.update(coverURL: newURL)
+            }
+            .onChange(of: coverColor.palette) { _, newPalette in
+                withAnimation(.easeInOut(duration: 0.6)) {
+                    themeManager.coverPalette = newPalette
                 }
             }
             .onChange(of: scenePhase) { _, phase in
@@ -124,12 +143,12 @@ private struct MainTabView: View {
     @EnvironmentObject private var theme: ThemeManager
     @ObservedObject private var router = AppDeepLinkRouter.shared
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(\.colorScheme) private var colorScheme
 
     @AppStorage(EchoAppStorageKeys.onboardingCompleted) private var onboardingCompleted = false
     @AppStorage(EchoAppStorageKeys.hideHomeTab) private var hideHomeTab = false
     @State private var selectedTab: Int = EchoStartTab.resolveInitialTab()
     @State private var showFullPlayer: Bool = false
+    @Namespace private var playerCoverNamespace
 
     private let tabs: [TabItemSpec] = [
         TabItemSpec(index: 0, title: "首页", icon: "house", activeIcon: "house.fill"),
@@ -142,16 +161,37 @@ private struct MainTabView: View {
     }
 
     var body: some View {
-        GeometryReader { geometry in
-            let isWide = horizontalSizeClass == .regular || geometry.size.width > 700
-            if isWide {
-                wideLayout
-            } else {
-                compactLayout
+        ZStack {
+            GeometryReader { geometry in
+                let isWide = horizontalSizeClass == .regular || geometry.size.width > 700
+                if isWide {
+                    wideLayout
+                } else {
+                    compactLayout
+                }
+            }
+
+            if showFullPlayer {
+                FullPlayerView(
+                    coverNamespace: playerCoverNamespace,
+                    onDismiss: {
+                        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                            showFullPlayer = false
+                        }
+                    }
+                )
+                .transition(.asymmetric(
+                    insertion: .opacity.combined(with: .scale(scale: 0.96)),
+                    removal: .opacity.combined(with: .scale(scale: 0.96))
+                ))
+                .zIndex(100)
             }
         }
-        .fullScreenCover(isPresented: $showFullPlayer) { FullPlayerView() }
         .onChange(of: selectedTab) { _, newTab in
+            if hideHomeTab && newTab == 0 {
+                selectedTab = 1
+                return
+            }
             UserDefaults.standard.set(newTab, forKey: EchoStartTab.lastTabKey)
         }
         .onChange(of: player.currentSong?.id) { _, id in
@@ -193,6 +233,20 @@ private struct MainTabView: View {
         } message: { _ in
             Text("一起听功能以后再做，当前版本先保留入口。安卓端可正常使用一起听，iOS 端实现后将支持加入房间。")
         }
+        .alert(
+            "无法播放",
+            isPresented: Binding(
+                get: { player.playbackAlertMessage != nil },
+                set: { if !$0 { player.dismissPlaybackAlert() } }
+            ),
+            presenting: player.playbackAlertMessage
+        ) { _ in
+            Button("知道了", role: .cancel) {
+                player.dismissPlaybackAlert()
+            }
+        } message: { message in
+            Text(message)
+        }
     }
 
     private func consumePendingShortcut() {
@@ -221,16 +275,79 @@ private struct MainTabView: View {
         }
     }
 
+    @ViewBuilder
     private var compactLayout: some View {
-        tabContent
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                VStack(spacing: 8) {
-                    if player.currentSong != nil {
-                        MiniPlayerBar { showFullPlayer = true }
+        #if compiler(>=6.2)
+        if #available(iOS 26, *) {
+            TabView(selection: $selectedTab) {
+                if !hideHomeTab {
+                    Tab("首页", systemImage: "house", value: 0) {
+                        compactTabPage { DiscoverView() }
                     }
-                    floatingCapsuleBar
                 }
-                .padding(.bottom, 6)
+                Tab("搜索", systemImage: "magnifyingglass", value: 1) {
+                    compactTabPage { SearchView(isActive: selectedTab == 1) }
+                }
+                Tab("我的", systemImage: "person.crop.circle", value: 2) {
+                    compactTabPage { MineView() }
+                }
+            }
+            .modifier(TabBarBottomAccessoryModifier(isEnabled: player.currentSong != nil) {
+                MiniPlayerBar(
+                    coverNamespace: playerCoverNamespace,
+                    isExpanded: showFullPlayer,
+                    inBottomAccessory: true
+                ) {
+                    withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                        showFullPlayer = true
+                    }
+                }
+            })
+        } else {
+            legacyCompactTabView
+        }
+        #else
+        legacyCompactTabView
+        #endif
+    }
+
+    private var legacyCompactTabView: some View {
+        TabView(selection: $selectedTab) {
+            if !hideHomeTab {
+                legacyCompactTabPage { DiscoverView() }
+                    .tabItem { Label("首页", systemImage: "house") }
+                    .tag(0)
+            }
+            legacyCompactTabPage { SearchView(isActive: selectedTab == 1) }
+                .tabItem { Label("搜索", systemImage: "magnifyingglass") }
+                .tag(1)
+            legacyCompactTabPage { MineView() }
+                .tabItem { Label("我的", systemImage: "person.crop.circle") }
+                .tag(2)
+        }
+    }
+
+    @ViewBuilder
+    private func compactTabPage<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        ZStack {
+            AppBackgroundLayer()
+            content()
+        }
+        .contentMargins(.bottom, 16, for: .scrollContent)
+    }
+
+    @ViewBuilder
+    private func legacyCompactTabPage<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        compactTabPage(content)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if player.currentSong != nil {
+                    MiniPlayerBar(coverNamespace: playerCoverNamespace, isExpanded: showFullPlayer) {
+                        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                            showFullPlayer = true
+                        }
+                    }
+                    .padding(.bottom, 8)
+                }
             }
     }
 
@@ -242,61 +359,28 @@ private struct MainTabView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     if player.currentSong != nil {
-                        MiniPlayerBar { showFullPlayer = true }
-                            .frame(maxWidth: 560)
-                            .padding(.bottom, 10)
+                        MiniPlayerBar(coverNamespace: playerCoverNamespace, isExpanded: showFullPlayer) {
+                            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                                showFullPlayer = true
+                            }
+                        }
+                        .frame(maxWidth: 560)
+                        .padding(.bottom, 10)
                     }
                 }
         }
-        .background(Color(.systemGroupedBackground).ignoresSafeArea())
+        .background((theme.coverPalette != nil ? Color.clear : Color(.systemGroupedBackground)).ignoresSafeArea())
     }
 
     private var tabContent: some View {
         ZStack {
             AppBackgroundLayer()
-            DiscoverView().tabVisibility(selectedTab == 0)
+            if !hideHomeTab {
+                DiscoverView().tabVisibility(selectedTab == 0)
+            }
             SearchView(isActive: selectedTab == 1).tabVisibility(selectedTab == 1)
             MineView().tabVisibility(selectedTab == 2)
         }
-    }
-
-    private var floatingCapsuleBar: some View {
-        let selectedFill = colorScheme == .dark ? Color.white.opacity(0.9) : Color.black.opacity(0.85)
-        let selectedForeground: Color = colorScheme == .dark ? .black : .white
-
-        return HStack(spacing: 4) {
-            ForEach(visibleTabs, id: \.index) { item in
-                let active = selectedTab == item.index
-                Button {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
-                        selectedTab = item.index
-                    }
-                } label: {
-                    VStack(spacing: 2) {
-                        Image(systemName: active ? item.activeIcon : item.icon)
-                            .font(.system(size: 18, weight: active ? .semibold : .regular))
-                        Text(item.title)
-                            .font(.caption2.weight(active ? .semibold : .medium))
-                    }
-                    .foregroundStyle(active ? selectedForeground : Color.secondary)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-                    .background {
-                        if active {
-                            Capsule()
-                                .fill(selectedFill)
-                        }
-                    }
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(active ? .isSelected : [])
-            }
-        }
-        .padding(5)
-        .echoGlassCapsule()
-        .shadow(color: Color.black.opacity(0.12), radius: 12, x: 0, y: 4)
-        .padding(.horizontal, 16)
     }
 
     private var sidebar: some View {
@@ -344,6 +428,28 @@ private struct MainTabView: View {
         .background(Color(.secondarySystemGroupedBackground).ignoresSafeArea())
     }
 }
+
+#if compiler(>=6.2)
+@available(iOS 26, *)
+private struct TabBarBottomAccessoryModifier<Accessory: View>: ViewModifier {
+    let isEnabled: Bool
+    @ViewBuilder let accessory: () -> Accessory
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26.1, *) {
+            content.tabViewBottomAccessory(isEnabled: isEnabled) {
+                accessory()
+            }
+        } else if isEnabled {
+            content.tabViewBottomAccessory {
+                accessory()
+            }
+        } else {
+            content
+        }
+    }
+}
+#endif
 
 private extension View {
     func tabVisibility(_ active: Bool) -> some View {

@@ -125,6 +125,7 @@ struct BackgroundSettingsView: View {
 @MainActor
 struct AppBackgroundLayer: View {
     @ObservedObject private var store = BackgroundSettingsStore.shared
+    @ObservedObject private var coverColor = CoverColorStore.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var animateScale = false
 
@@ -146,6 +147,16 @@ struct AppBackgroundLayer: View {
                     .onChange(of: shouldAnimate) { _, _ in
                         updateAnimation()
                     }
+            } else if coverColor.isEnabled, let palette = coverColor.palette {
+                LinearGradient(
+                    colors: [
+                        palette.backgroundTopRGB.color.opacity(0.24),
+                        palette.backgroundBottomRGB.color.opacity(0.18)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .animation(.easeInOut(duration: 0.6), value: palette)
             }
         }
         .ignoresSafeArea()
@@ -184,17 +195,17 @@ struct PlayerCoverBackgroundLayer: View {
             )
 
             if store.playerCoverBlurEnabled, let coverURL {
-                AsyncImage(url: coverURL) { phase in
-                    if case .success(let image) = phase {
-                        image
-                            .resizable()
-                            .scaledToFill()
-                            .scaleEffect(shouldAnimate && animateScale ? 1.15 : 1.05)
-                            .blur(radius: max(18, store.blurRadius))
-                            .opacity(max(0.45, store.opacity))
-                            .overlay(Color.black.opacity(max(0.25, store.dimming)))
-                            .clipped()
-                    }
+                CachedImage(url: coverURL) { image in
+                    image
+                        .resizable()
+                        .scaledToFill()
+                        .scaleEffect(shouldAnimate && animateScale ? 1.15 : 1.05)
+                        .blur(radius: max(18, store.blurRadius))
+                        .opacity(max(0.45, store.opacity))
+                        .overlay(Color.black.opacity(max(0.25, store.dimming)))
+                        .clipped()
+                } placeholder: {
+                    Color.clear
                 }
                 .onAppear { updateAnimation() }
                 .onChange(of: shouldAnimate) { _, _ in updateAnimation() }

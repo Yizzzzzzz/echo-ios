@@ -17,11 +17,12 @@ struct EchoChips: View {
                             .font(.subheadline.weight(selected ? .semibold : .medium))
                             .padding(.horizontal, platforms ? 16 : 14)
                             .frame(height: platforms ? 36 : 32)
-                            .foregroundStyle(selected ? .white : .primary)
+                            .foregroundStyle(selected ? theme.accentColor : .primary)
                             .background(
-                                selected ? theme.current.accentColor : Color(.secondarySystemFill),
+                                selected ? theme.accentColor.opacity(0.25) : Color(.secondarySystemGroupedBackground),
                                 in: Capsule()
                             )
+                            .echoPillBorder(selected: selected, accent: theme.accentColor)
                             .accessibilityAddTraits(selected ? .isSelected : [])
                             .id(item)
                     }

@@ -7,9 +7,13 @@ struct StorageSettingsView: View {
     @EnvironmentObject private var theme: ThemeManager
 
     @State private var cacheSize: Int64 = 0
+    @State private var coverCacheSize: Int64 = 0
     @State private var lyricsCacheSize: Int64 = 0
     @State private var capBytes: Int64 = CacheSizeCap.current.rawValue
     @State private var message = ""
+    @AppStorage(CacheBehaviorSettings.streamCacheEnabledKey) private var streamCacheEnabled = true
+    @AppStorage(CacheBehaviorSettings.prefetchNextEnabledKey) private var prefetchNextEnabled = true
+    @AppStorage(CacheBehaviorSettings.prefetchWifiOnlyKey) private var prefetchWifiOnly = true
 
     private var lyricsCacheDir: URL {
         let fm = FileManager.default
@@ -21,9 +25,22 @@ struct StorageSettingsView: View {
         Form {
             Section("占用空间") {
                 LabeledContent("播放缓存", value: formatBytes(cacheSize))
+                LabeledContent("封面缓存", value: formatBytes(coverCacheSize))
                 LabeledContent("已下载音乐", value: formatBytes(downloads.totalDownloadedSize))
                 LabeledContent("本地导入音乐", value: formatBytes(localMusic.totalSize))
                 LabeledContent("歌词缓存", value: formatBytes(lyricsCacheSize))
+            }
+
+            Section {
+                Toggle("边播边存", isOn: $streamCacheEnabled)
+                Toggle("后台预取下一首", isOn: $prefetchNextEnabled)
+                if prefetchNextEnabled {
+                    Toggle("仅在 Wi-Fi 下预取下一首", isOn: $prefetchWifiOnly)
+                }
+            } header: {
+                Text("预取与缓存策略")
+            } footer: {
+                Text("开启「边播边存」后，在线流式播放的音频会自动写入本地缓存，下次同歌优先播放缓存；开启「后台预取下一首」会在播放当前歌曲时提前解析并缓存队列下一首。")
             }
 
             Section {
@@ -49,6 +66,13 @@ struct StorageSettingsView: View {
                     Task {
                         await CacheStore.shared.clearAll()
                         message = "已清理播放缓存"
+                        await refresh()
+                    }
+                }
+                Button("清理封面缓存", role: .destructive) {
+                    Task {
+                        await Task.detached(priority: .utility) { CoverImageCache.shared.clearAll() }.value
+                        message = "已清理封面缓存"
                         await refresh()
                     }
                 }
@@ -87,6 +111,7 @@ struct StorageSettingsView: View {
 
     private func refresh() async {
         cacheSize = await CacheStore.shared.totalSize()
+        coverCacheSize = await Task.detached(priority: .utility) { CoverImageCache.shared.totalSize() }.value
         lyricsCacheSize = directorySize(lyricsCacheDir)
     }
 

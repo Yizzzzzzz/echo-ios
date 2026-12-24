@@ -2,7 +2,6 @@ import Foundation
 // Immutable scaffold value types. Swift 5.9 requires unchecked conformance outside their defining file.
 extension Platform: @unchecked Sendable {}
 extension Song: @unchecked Sendable {}
-extension ResolvedAudio: @unchecked Sendable {}
 
 typealias JSONObject = [String: Any]
 
@@ -148,7 +147,7 @@ struct SearchClient: Sendable {
         try Task.checkCancellation()
         return songs.map { song in
             Song(platform: platform, platformId: song.platformId, title: song.title, artist: song.artist,
-                 album: song.album, coverURL: covers[song.raw["albumId"] ?? ""], duration: song.duration, raw: song.raw)
+                 album: song.album, coverURL: covers[song.raw["albumId"] ?? ""], duration: song.duration, raw: song.raw, artistId: song.artistId)
         }
     }
 
@@ -167,12 +166,15 @@ struct SearchClient: Sendable {
             func names(_ key: String) -> String { row.rows(key).map { $0.string("name") }.joined(separator: "、") }
             let s = row.string
             var id = s("id"), title = s("name"), artist = "", album = "", albumID = "", image = ""
+            var artistID: String? = nil
             var duration = Double(s("duration"))
             var raw = Dictionary(uniqueKeysWithValues: row.keys.map { ($0, s($0)) })
             switch platform {
             case .netease:
                 let al = row.object("al")
                 artist = names("ar"); album = al.string("name"); albumID = al.string("id")
+                let firstArId = row.rows("ar").first?.string("id") ?? ""
+                if !firstArId.isEmpty { artistID = firstArId }
                 image = al.string("picUrl")
                 if !image.isEmpty && !image.contains("?") { image += "?param=300y300" }
                 duration = Double(s("dt")).map { $0 / 1000 }
@@ -195,11 +197,15 @@ struct SearchClient: Sendable {
                 raw["formats"] = row.rows("rateFormats").map { $0.string("formatType") }.joined(separator: ",")
             case .bilibili:
                 id = s("bvid"); title = s("title"); artist = s("author"); image = s("pic")
+                let mid = s("mid")
+                if !mid.isEmpty { artistID = mid }
                 duration = s("duration").split(separator: ":").compactMap { Double($0) }.reduce(0) { $0 * 60 + $1 }
             case .qq:
                 id = s("mid").isEmpty ? s("songmid") : s("mid")
                 title = s("title").isEmpty ? (title.isEmpty ? s("songname") : title) : s("title")
                 artist = names("singer"); duration = Double(s("interval"))
+                let firstSingerMid = row.rows("singer").first?.string("mid") ?? ""
+                if !firstSingerMid.isEmpty { artistID = firstSingerMid }
                 album = row.object("album").string("name"); albumID = row.object("album").string("mid")
                 if albumID.isEmpty { albumID = s("albummid"); album = s("albumname") }
                 if !albumID.isEmpty { image = "https://y.qq.com/music/photo_new/T002R800x800M000" + albumID + ".jpg" }
@@ -207,7 +213,7 @@ struct SearchClient: Sendable {
             raw["albumId"] = albumID
             guard !id.isEmpty, !clean(title).isEmpty else { return nil }
             return Song(platform: platform, platformId: id, title: clean(title), artist: clean(artist),
-                        album: clean(album), coverURL: cover(image), duration: duration, raw: raw)
+                        album: clean(album), coverURL: cover(image), duration: duration, raw: raw, artistId: artistID)
         }
         if songs.isEmpty && !rows.isEmpty { throw URLError(.cannotParseResponse) }
         return songs

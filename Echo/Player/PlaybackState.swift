@@ -65,12 +65,16 @@ struct PlaybackStore {
     private let queueURL = URL.applicationSupportDirectory.appending(path: "playback-queue.json")
     private let cursorKey = "playback.cursor"
 
+    private static let writes = DispatchQueue(label: "echo.playback.queue", qos: .utility)
+
     func saveQueue(_ queue: [Song]) {
-        do {
-            try FileManager.default.createDirectory(at: queueURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try JSONEncoder().encode(queue).write(to: queueURL, options: .atomic)
-        } catch {
-            try? FileManager.default.removeItem(at: queueURL)
+        Self.writes.async { [queueURL] in
+            do {
+                try FileManager.default.createDirectory(at: queueURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try JSONEncoder().encode(queue).write(to: queueURL, options: .atomic)
+            } catch {
+                try? FileManager.default.removeItem(at: queueURL)
+            }
         }
     }
 

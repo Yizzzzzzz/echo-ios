@@ -254,6 +254,28 @@ enum ThemeColorHelper {
             onContainerVariant: fallback.onContainerVariant
         )
     }
+
+    static func derivedPalette(from cover: CoverColorPalette, fallback: PlatformPalette) -> PlatformPalette {
+        let primary = cover.primary
+        let secondary = cover.secondary
+        return PlatformPalette(
+            primary: primary,
+            onPrimary: .white,
+            background: fallback.background,
+            onSurface: fallback.onSurface,
+            onSurfaceVariant: fallback.onSurfaceVariant,
+            surfaceContainerLow: fallback.surfaceContainerLow,
+            primaryContainer: primary.opacity(0.22),
+            onPrimaryContainer: fallback.onPrimaryContainer,
+            surfaceContainerHigh: fallback.surfaceContainerHigh,
+            secondaryContainer: secondary.opacity(0.18),
+            onSecondaryContainer: fallback.onSecondaryContainer,
+            container: primary.opacity(0.26),
+            containerEnd: secondary.opacity(0.10),
+            onContainer: fallback.onContainer,
+            onContainerVariant: fallback.onContainerVariant
+        )
+    }
 }
 
 @MainActor
@@ -298,7 +320,12 @@ final class ThemeManager: ObservableObject {
         }
     }
 
+    @Published var coverPalette: CoverColorPalette?
+
     var accentColor: Color {
+        if let cover = coverPalette {
+            return cover.primary
+        }
         if useCustomSeedColor, let custom = ThemeColorHelper.color(fromHex: seedColorHex) {
             return custom
         }
@@ -306,6 +333,9 @@ final class ThemeManager: ObservableObject {
     }
 
     var activePalette: PlatformPalette {
+        if let cover = coverPalette {
+            return ThemeColorHelper.derivedPalette(from: cover, fallback: current.palette)
+        }
         if useCustomSeedColor {
             return ThemeColorHelper.derivedPalette(fromHex: seedColorHex, fallback: current.palette)
         }
@@ -335,5 +365,55 @@ final class ThemeManager: ObservableObject {
         colorSchemePreference = .system
         useCustomSeedColor = false
         seedColorHex = "#146B41"
+    }
+}
+
+/// Centralized light-mode border & outline tokens for controls, cards, pills, and glass surfaces.
+/// Dark mode stays at original subtle values (or clear where previously unbordered).
+enum EchoBorderTokens {
+    /// Glass capsules & cards (mini-player, search bar, full-player pills, glass cards).
+    static func glassBorderColor(for colorScheme: ColorScheme) -> Color {
+        colorScheme == .light ? Color.primary.opacity(0.20) : Color.primary.opacity(0.08)
+    }
+
+    static func glassBorderWidth(for colorScheme: ColorScheme) -> CGFloat {
+        colorScheme == .light ? 1.0 : 0.5
+    }
+
+    /// Selected glass button capsule.
+    static func selectedGlassBorderColor(for colorScheme: ColorScheme) -> Color {
+        colorScheme == .light ? Color.primary.opacity(0.24) : Color.primary.opacity(0.10)
+    }
+
+    /// Standard grouped cards (Mine cards, Discover cards, Search result cards).
+    static func cardBorderColor(for colorScheme: ColorScheme) -> Color {
+        colorScheme == .light ? Color.primary.opacity(0.14) : Color.clear
+    }
+
+    static func cardBorderWidth(for colorScheme: ColorScheme) -> CGFloat {
+        colorScheme == .light ? 0.8 : 0
+    }
+
+    /// Unselected pills / chips / history tags / local search pill.
+    static func pillBorderColor(for colorScheme: ColorScheme) -> Color {
+        colorScheme == .light ? Color.primary.opacity(0.18) : Color.clear
+    }
+
+    static func pillBorderWidth(for colorScheme: ColorScheme) -> CGFloat {
+        colorScheme == .light ? 0.9 : 0
+    }
+
+    /// Selected pills / chips (respects accent & cover-color theme).
+    static func selectedPillBorderColor(accent: Color, colorScheme: ColorScheme) -> Color {
+        colorScheme == .light ? accent.opacity(0.40) : Color.clear
+    }
+
+    /// Segmented control track & selected thumb.
+    static func segmentedTrackBorderColor(for colorScheme: ColorScheme) -> Color {
+        colorScheme == .light ? Color.primary.opacity(0.16) : Color.clear
+    }
+
+    static func segmentedThumbBorderColor(for colorScheme: ColorScheme) -> Color {
+        colorScheme == .light ? Color.primary.opacity(0.14) : Color.clear
     }
 }

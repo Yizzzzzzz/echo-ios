@@ -7,23 +7,41 @@ struct SongRowView: View {
     let isCurrent: Bool
     @EnvironmentObject private var library: LibraryStore
     @State private var editing: Song?
+    @State private var addingToPlaylist: Song?
+    @State private var viewingArtist = false
+    @AppStorage(EchoAppStorageKeys.listDensity) private var listDensityRaw = EchoListDensity.comfortable.rawValue
     let onTap: () -> Void
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var theme: ThemeManager
 
+    private var density: EchoListDensity {
+        EchoListDensity(rawValue: listDensityRaw) ?? .comfortable
+    }
+
     var body: some View {
         let display = library.displaySong(song)
+        let storedMood = MoodChorusStore.storedMoodTag(for: song.id)
         HStack(spacing: 10) {
             Button(action: onTap) {
-                HStack(spacing: 12) {
-                    SongArtworkView(url: song.coverURL, size: 48, cornerRadius: 8)
-                    VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: density.rowSpacing) {
+                    SongArtworkView(url: display.coverURL, size: density.artworkSize, cornerRadius: 8)
+                    VStack(alignment: .leading, spacing: density == .compact ? 1 : 3) {
                         Text(display.title)
-                            .font(.body.weight(.medium))
-                            .foregroundStyle(isCurrent ? theme.current.accentColor : .primary)
-                        Text([display.artist, display.album ?? ""].filter { !$0.isEmpty }.joined(separator: " · "))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(density == .compact ? .subheadline.weight(.medium) : .body.weight(.medium))
+                            .foregroundStyle(isCurrent ? theme.accentColor : .primary)
+                        HStack(spacing: 6) {
+                            Text([display.artist, display.album ?? ""].filter { !$0.isEmpty }.joined(separator: " · "))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            if let storedMood {
+                                Text(storedMood)
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(theme.accentColor)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(theme.accentColor.opacity(0.12), in: Capsule())
+                            }
+                        }
                     }
                     .lineLimit(1)
                     Spacer(minLength: 0)
@@ -33,22 +51,58 @@ struct SongRowView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+                .padding(.vertical, density.verticalPadding)
                 .contentShape(Rectangle())
             }
             Menu {
                 Button("播放（保留队列）") { player.play(song: song) }
                 Button("接下来播放…") { player.enqueue(song, next: true) }
                 Button("添加到当前播放列表") { player.enqueue(song, next: false) }
-                SongActions(onEdit: { editing = song }, song: song)
+                if !display.artist.isEmpty {
+                    Button("查看歌手") { viewingArtist = true }
+                }
+                SongActions(
+                    onEdit: { editing = song },
+                    onAddToPlaylist: { addingToPlaylist = song },
+                    song: song
+                )
             } label: {
                 Image(systemName: "ellipsis")
                     .foregroundStyle(.secondary)
-                    .frame(width: 32, height: 40)
+                    .frame(width: 32, height: density == .compact ? 34 : 40)
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("更多操作")
         }
+        .contextMenu {
+            Button("播放（保留队列）") { player.play(song: song) }
+            Button("接下来播放…") { player.enqueue(song, next: true) }
+            if !display.artist.isEmpty {
+                Button("查看歌手") { viewingArtist = true }
+            }
+            SongActions(
+                onEdit: { editing = song },
+                onAddToPlaylist: { addingToPlaylist = song },
+                song: song
+            )
+        }
         .sheet(item: $editing) { TrackEditor(song: $0) }
+        .sheet(item: $addingToPlaylist) { PlaylistInsertPreviewSheet(song: $0) }
+        .sheet(isPresented: $viewingArtist) {
+            NavigationStack {
+                ArtistDetailView(
+                    platform: song.platform,
+                    artistId: song.artistId,
+                    name: display.artist,
+                    initialSongs: [song]
+                )
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("完成") { viewingArtist = false }
+                    }
+                }
+            }
+        }
         .buttonStyle(.plain)
     }
 }
@@ -56,6 +110,7 @@ struct SongRowView: View {
 @MainActor
 struct SongActions: View {
     var onEdit: (() -> Void)? = nil
+    var onAddToPlaylist: (() -> Void)? = nil
     let song: Song
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var downloads: DownloadStore
@@ -63,12 +118,17 @@ struct SongActions: View {
     var body: some View {
         Button(library.isFavorite(song) ? "取消收藏" : "收藏") { library.toggleFavorite(song) }
         Button(library.isDisliked(song) ? "取消不喜欢" : "不喜欢") { library.toggleDislike(song) }
-        if let onEdit { Button("编辑歌曲信息", action: onEdit) }
-        Menu("添加到歌单") {
-            ForEach(library.playlists) { list in
-                Button(list.name) { library.addSong(song, to: list.id) }
-            }
-        }.disabled(library.playlists.isEmpty)
+        if let onEdit { Button("编辑信息", action: onEdit) }
+        if let onAddToPlaylist {
+            Button("插入到歌单…", action: onAddToPlaylist)
+                .disabled(library.playlists.isEmpty)
+        } else {
+            Menu("添加到歌单") {
+                ForEach(library.playlists) { list in
+                    Button(list.name) { library.addSong(song, to: list.id) }
+                }
+            }.disabled(library.playlists.isEmpty)
+        }
         if let localURL = downloads.localFileURL(for: song.id) {
             ShareLink(item: localURL) {
                 Label("导出已下载音频文件", systemImage: "square.and.arrow.up")
@@ -91,28 +151,238 @@ struct SongActions: View {
 }
 
 @MainActor
-struct TrackEditor: View {
+struct PlaylistInsertPreviewSheet: View {
     let song: Song
     @EnvironmentObject private var library: LibraryStore
+    @EnvironmentObject private var player: AudioPlayerManager
     @Environment(\.dismiss) private var dismiss
-    @State private var title = ""
-    @State private var artist = ""
-    @State private var album = ""
+
+    @State private var selectedPlaylistId: UUID?
+    @State private var position: PlaylistInsertPosition = .end
+
+    private var selectedPlaylist: UserPlaylist? {
+        if let id = selectedPlaylistId {
+            return library.playlists.first { $0.id == id }
+        }
+        return library.playlists.first
+    }
+
+    private var currentPlayingInSelected: Song? {
+        guard let list = selectedPlaylist, let current = player.currentSong else { return nil }
+        return list.songs.first { $0.id == current.id }
+    }
+
+    private var alreadyExists: Bool {
+        selectedPlaylist?.songs.contains(where: { $0.id == song.id }) ?? false
+    }
+
+    private var targetIndex: Int {
+        guard let list = selectedPlaylist else { return 0 }
+        return library.insertionIndex(
+            for: list.id,
+            position: position,
+            currentPlayingSongId: player.currentSong?.id
+        )
+    }
+
+    private var positionSummary: String {
+        guard let list = selectedPlaylist else { return "" }
+        if alreadyExists {
+            return "该歌曲已存在于「\(list.name)」中"
+        }
+        let oneBased = targetIndex + 1
+        if targetIndex == list.songs.count {
+            if position == .afterCurrentPlaying && currentPlayingInSelected == nil {
+                return "当前播放歌曲不在此歌单中，将插入到末尾（第 \(oneBased) 首）"
+            }
+            return "将插入到「\(list.name)」末尾（第 \(oneBased) 首）"
+        }
+        if position == .afterCurrentPlaying, let current = currentPlayingInSelected {
+            return "将插入到第 \(oneBased) 首（《\(library.displaySong(current).title)》之后）"
+        }
+        return "将插入到「\(list.name)」第 \(oneBased) 首"
+    }
 
     var body: some View {
         NavigationStack {
             Form {
-                TextField("歌曲名", text: $title)
-                TextField("歌手", text: $artist)
-                TextField("专辑", text: $album)
-                if library.overrides[song.id] != nil {
-                    Button("恢复原始信息", role: .destructive) {
-                        library.restore(song)
-                        dismiss()
+                if library.playlists.isEmpty {
+                    Text("暂无本地歌单，请先在「我的」中新建歌单。")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Section("目标歌单") {
+                        Picker("选择歌单", selection: Binding(
+                            get: { selectedPlaylist?.id ?? library.playlists[0].id },
+                            set: { selectedPlaylistId = $0 }
+                        )) {
+                            ForEach(library.playlists) { list in
+                                Text("\(list.name)（\(list.songs.count) 首）").tag(list.id)
+                            }
+                        }
+                    }
+
+                    Section("插入位置") {
+                        Picker("位置", selection: $position) {
+                            ForEach(PlaylistInsertPosition.allCases) { pos in
+                                Text(pos.displayName).tag(pos)
+                            }
+                        }
+                        .pickerStyle(.inline)
+                        .labelsHidden()
+                    }
+
+                    if let list = selectedPlaylist {
+                        Section("插入预览") {
+                            Text(positionSummary)
+                                .font(.subheadline)
+                                .foregroundStyle(alreadyExists ? .orange : .primary)
+
+                            if !alreadyExists {
+                                let prevSong = targetIndex > 0 && targetIndex - 1 < list.songs.count ? list.songs[targetIndex - 1] : nil
+                                let nextSong = targetIndex < list.songs.count ? list.songs[targetIndex] : nil
+                                VStack(alignment: .leading, spacing: 6) {
+                                    if let prevSong {
+                                        Text("\(targetIndex). \(library.displaySong(prevSong).title)")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "arrow.right.circle.fill")
+                                            .foregroundStyle(.tint)
+                                        Text("\(targetIndex + 1). \(library.displaySong(song).title)")
+                                            .font(.subheadline.weight(.semibold))
+                                    }
+                                    if let nextSong {
+                                        Text("\(targetIndex + 2). \(library.displaySong(nextSong).title)")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .padding(.vertical, 4)
+                            }
+                        }
                     }
                 }
             }
-            .navigationTitle("编辑歌曲信息")
+            .navigationTitle("插入到歌单")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("确认插入") {
+                        if let list = selectedPlaylist {
+                            library.addSong(song, to: list.id, at: position, currentPlayingSongId: player.currentSong?.id)
+                        }
+                        dismiss()
+                    }
+                    .disabled(selectedPlaylist == nil || alreadyExists)
+                }
+            }
+            .onAppear {
+                if selectedPlaylistId == nil {
+                    selectedPlaylistId = library.playlists.first?.id
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+struct TrackEditor: View {
+    let song: Song
+    @EnvironmentObject private var library: LibraryStore
+    @EnvironmentObject private var player: AudioPlayerManager
+    @Environment(\.dismiss) private var dismiss
+    @State private var title = ""
+    @State private var artist = ""
+    @State private var album = ""
+    @State private var rematchCandidates: [Song] = []
+    @State private var isSearchingRematch = false
+    @State private var isApplyingRematch = false
+    @State private var rematchStatus: String?
+
+    private let searchClient = SearchClient()
+    private let lyricsClient = LyricsClient()
+
+    private var hasAnyOverride: Bool {
+        library.overrides[song.id] != nil
+            || CoverUrlMappingStore.shared.url(for: song.id) != nil
+            || LyricsOverrideStore.hasOverride(for: song.id)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("元数据（仅覆盖本地展示）") {
+                    TextField("歌曲名", text: $title)
+                    TextField("歌手", text: $artist)
+                    TextField("专辑", text: $album)
+                }
+
+                Section {
+                    Button {
+                        Task { await searchRematchCandidates() }
+                    } label: {
+                        HStack {
+                            Label("在线重配候选", systemImage: "sparkle.magnifyingglass")
+                            Spacer()
+                            if isSearchingRematch || isApplyingRematch {
+                                ProgressView()
+                            }
+                        }
+                    }
+                    .disabled(isSearchingRematch || isApplyingRematch || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if let rematchStatus {
+                        Text(rematchStatus)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    ForEach(rematchCandidates) { candidate in
+                        Button {
+                            Task { await applyRematchCandidate(candidate) }
+                        } label: {
+                            HStack(spacing: 10) {
+                                SongArtworkView(url: candidate.coverURL, size: 40, cornerRadius: 6)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(candidate.title)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text([candidate.artist, candidate.album ?? "", candidate.platform.displayName]
+                                        .filter { !$0.isEmpty }
+                                        .joined(separator: " · "))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                        }
+                        .disabled(isApplyingRematch)
+                    }
+                } header: {
+                    Text("在线重配")
+                } footer: {
+                    Text("使用当前歌曲名与歌手搜索在线候选，选中后应用其元数据、封面与歌词覆盖。")
+                }
+
+                if hasAnyOverride {
+                    Section {
+                        Button("恢复原值", role: .destructive) {
+                            library.restore(song)
+                            if player.currentSong?.id == song.id {
+                                player.reloadLyrics()
+                            }
+                            dismiss()
+                        }
+                    }
+                }
+            }
+            .navigationTitle("编辑信息")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
@@ -130,5 +400,61 @@ struct TrackEditor: View {
                 album = item.album ?? ""
             }
         }
+    }
+
+    private func searchRematchCandidates() async {
+        let keyword = [title, artist]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !keyword.isEmpty else { return }
+        isSearchingRematch = true
+        rematchStatus = nil
+        rematchCandidates = []
+
+        var collected: [Song] = []
+        var seen = Set<String>()
+        for platform in Platform.searchOrder.prefix(4) {
+            if let results = try? await searchClient.search(platform: platform, keyword: keyword, page: 1, pageSize: 5) {
+                for item in results where seen.insert(item.id).inserted {
+                    collected.append(item)
+                }
+            }
+            if collected.count >= 12 { break }
+        }
+        rematchCandidates = Array(collected.prefix(12))
+        if rematchCandidates.isEmpty {
+            rematchStatus = "未找到匹配的在线候选"
+        } else {
+            rematchStatus = "找到 \(rematchCandidates.count) 个候选，点击应用元数据、封面与歌词"
+        }
+        isSearchingRematch = false
+    }
+
+    private func applyRematchCandidate(_ candidate: Song) async {
+        isApplyingRematch = true
+        title = candidate.title
+        artist = candidate.artist
+        album = candidate.album ?? ""
+        library.edit(song, title: candidate.title, artist: candidate.artist, album: candidate.album ?? "")
+        if let coverURL = candidate.coverURL {
+            CoverUrlMappingStore.shared.set(url: coverURL, for: song.id)
+        }
+        var appliedParts = ["元数据"]
+        if candidate.coverURL != nil {
+            appliedParts.append("封面")
+        }
+        if let lines = try? await lyricsClient.lyrics(candidate, preferWords: false), !lines.isEmpty {
+            let lrc = LyricsClient.formatLRC(lines)
+            if !lrc.isEmpty {
+                LyricsOverrideStore.saveOverride(lrc, for: song.id)
+                appliedParts.append("歌词")
+                if player.currentSong?.id == song.id {
+                    player.reloadLyrics()
+                }
+            }
+        }
+        rematchStatus = "已应用：\(appliedParts.joined(separator: "、"))"
+        isApplyingRematch = false
     }
 }
