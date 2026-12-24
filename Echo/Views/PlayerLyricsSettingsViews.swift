@@ -260,10 +260,6 @@ struct FloatingLyricsSettingsView: View {
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .fill(Color(.systemBackground).opacity(bgOpacity))
                         )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
-                        )
                 }
                 .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
             }

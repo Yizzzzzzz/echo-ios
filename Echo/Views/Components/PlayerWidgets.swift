@@ -563,10 +563,6 @@ struct FloatingLyricsOverlay: View {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .fill(Color(.systemBackground).opacity(bgOpacity))
                     )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
-                    )
                     .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
                     .padding(.horizontal, 20)
                     .padding(.top, position == .top ? 12 : 0)

@@ -21,7 +21,7 @@ struct ListenTogetherView: View {
                 .padding(.horizontal, 32)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(.systemGroupedBackground).ignoresSafeArea())
+        .background(EchoSurfaceTokens.level0.ignoresSafeArea())
         .navigationTitle("一起听")
         .navigationBarTitleDisplayMode(.inline)
     }

@@ -10,6 +10,19 @@ struct CoverColorRGB: Equatable, Sendable {
     var color: Color {
         Color(red: r, green: g, blue: b)
     }
+
+    func clampedBrightness(min minB: CGFloat, max maxB: CGFloat) -> Color {
+        let uiColor = UIColor(red: r, green: g, blue: b, alpha: 1)
+        var h: CGFloat = 0
+        var s: CGFloat = 0
+        var v: CGFloat = 0
+        var a: CGFloat = 0
+        guard uiColor.getHue(&h, saturation: &s, brightness: &v, alpha: &a) else {
+            return color
+        }
+        let clampedV = Swift.min(maxB, Swift.max(minB, v))
+        return Color(uiColor: UIColor(hue: h, saturation: s, brightness: clampedV, alpha: a))
+    }
 }
 
 /// 148 封面取色调色板

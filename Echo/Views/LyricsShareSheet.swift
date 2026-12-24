@@ -43,7 +43,7 @@ struct LyricsShareSheet: View {
                             Label(copied ? "已复制文本" : "复制文本", systemImage: copied ? "checkmark" : "doc.on.doc")
                                 .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.echoBorderlessCapsule)
 
                         if let renderedImage {
                             ShareLink(
@@ -59,7 +59,7 @@ struct LyricsShareSheet: View {
                     .padding(.horizontal, 20)
                 }
             }
-            .background(Color(.systemGroupedBackground).ignoresSafeArea())
+            .background(EchoSurfaceTokens.level0.ignoresSafeArea())
             .navigationTitle("歌词分享卡")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

@@ -210,7 +210,7 @@ struct MineView: View {
                     .padding(.bottom, 16)
                 }
             }
-            .background(theme.coverPalette != nil ? Color.clear : Color(.systemGroupedBackground))
+            .background(theme.coverPalette != nil ? Color.clear : EchoSurfaceTokens.level0)
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
             .navigationDestination(item: $route) { destination in
@@ -462,8 +462,7 @@ struct MineView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .echoCardBorder(cornerRadius: 14)
+        .echoCardSurface(cornerRadius: 14, coverActive: theme.coverPalette != nil)
         .padding(.horizontal, 16)
     }
 
@@ -507,8 +506,7 @@ struct MineView: View {
             .buttonStyle(.plain)
         }
         .padding(14)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .echoCardBorder(cornerRadius: 16)
+        .echoCardSurface(cornerRadius: 16, coverActive: theme.coverPalette != nil)
         .padding(.horizontal, 16)
     }
 
@@ -584,8 +582,7 @@ struct MineView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 14)
-                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .echoCardBorder(cornerRadius: 14)
+                    .echoCardSurface(cornerRadius: 14, coverActive: theme.coverPalette != nil)
                 }
                 .buttonStyle(.plain)
             }
@@ -715,34 +712,13 @@ struct MineView: View {
     }
 
     private var localSegmentedControl: some View {
-        HStack(spacing: 4) {
+        Picker("本地音乐分类", selection: $localSubTab) {
             ForEach(["歌单", "歌手"], id: \.self) { tab in
-                let selected = localSubTab == tab
-                Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        localSubTab = tab
-                    }
-                } label: {
-                    Text(tab)
-                        .font(.subheadline.weight(selected ? .semibold : .medium))
-                        .foregroundStyle(selected ? .primary : .secondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .background {
-                            if selected {
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(Color(.secondarySystemGroupedBackground))
-                                    .echoSegmentedThumbBorder(cornerRadius: 10)
-                                    .shadow(color: .black.opacity(0.06), radius: 2, y: 1)
-                            }
-                        }
-                }
-                .buttonStyle(.plain)
+                Text(tab).tag(tab)
             }
         }
-        .padding(4)
-        .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .echoSegmentedTrackBorder(cornerRadius: 12)
+        .pickerStyle(.segmented)
+        .labelsHidden()
         .padding(.horizontal, 16)
     }
 
@@ -769,8 +745,8 @@ struct MineView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(Color(.tertiarySystemFill), in: Capsule())
-        .echoPillBorder()
+        .background(EchoSurfaceTokens.level2, in: Capsule())
+        .echoAccessibilityStroke(in: Capsule())
         .padding(.horizontal, 16)
     }
 
@@ -873,8 +849,7 @@ struct MineView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .echoCardBorder(cornerRadius: 14)
+        .echoCardSurface(cornerRadius: 14, coverActive: theme.coverPalette != nil)
         .padding(.horizontal, 16)
     }
 
@@ -933,8 +908,7 @@ struct MineView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .echoCardBorder(cornerRadius: 14)
+        .echoCardSurface(cornerRadius: 14, coverActive: theme.coverPalette != nil)
         .padding(.horizontal, 16)
     }
 
@@ -990,8 +964,7 @@ struct MineView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .echoCardBorder(cornerRadius: 14)
+        .echoCardSurface(cornerRadius: 14, coverActive: theme.coverPalette != nil)
         .padding(.horizontal, 16)
     }
 
@@ -1050,14 +1023,13 @@ struct MineView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .echoCardBorder(cornerRadius: 14)
+        .echoCardSurface(cornerRadius: 14, coverActive: theme.coverPalette != nil)
         .padding(.horizontal, 16)
     }
 
     private var favoritesCategoryContent: some View {
         VStack(alignment: .leading, spacing: 14) {
-            subTabBar(items: ["歌单", "歌手", "热点"], selection: $favSubTab)
+            subTabBar(items: ["歌单", "歌手", "热点"], selection: $favSubTab, label: "收藏分类")
 
             if favSubTab == "歌单" {
                 plainCard {
@@ -1099,7 +1071,7 @@ struct MineView: View {
     private var neteaseCategoryContent: some View {
         let loggedIn = isPlatformLoggedIn(.netease)
         return VStack(alignment: .leading, spacing: 14) {
-            subTabBar(items: ["歌单", "专辑"], selection: $neteaseSubTab)
+            subTabBar(items: ["歌单", "专辑"], selection: $neteaseSubTab, label: "网易云音乐分类")
 
             if neteaseSubTab == "歌单" {
                 remotePlatformCategoryContent(
@@ -1563,28 +1535,14 @@ struct MineView: View {
 
     // MARK: - Helpers (No Chevrons)
 
-    private func subTabBar(items: [String], selection: Binding<String>) -> some View {
-        HStack(spacing: 8) {
+    private func subTabBar(items: [String], selection: Binding<String>, label: String) -> some View {
+        Picker(label, selection: selection) {
             ForEach(items, id: \.self) { item in
-                let isSelected = selection.wrappedValue == item
-                Button {
-                    selection.wrappedValue = item
-                } label: {
-                    Text(item)
-                        .font(.subheadline.weight(isSelected ? .semibold : .regular))
-                        .foregroundStyle(isSelected ? theme.accentColor : .secondary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(
-                            isSelected ? theme.accentColor.opacity(0.14) : Color(.secondarySystemGroupedBackground),
-                            in: Capsule()
-                        )
-                        .echoPillBorder(selected: isSelected, accent: theme.accentColor)
-                }
-                .buttonStyle(.plain)
+                Text(item).tag(item)
             }
-            Spacer(minLength: 0)
         }
+        .pickerStyle(.segmented)
+        .labelsHidden()
         .padding(.horizontal, 16)
     }
 
@@ -1592,8 +1550,7 @@ struct MineView: View {
         VStack(spacing: 0) {
             content()
         }
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .echoCardBorder(cornerRadius: 14)
+        .echoCardSurface(cornerRadius: 14, coverActive: theme.coverPalette != nil)
         .padding(.horizontal, 16)
     }
 
@@ -1607,8 +1564,7 @@ struct MineView: View {
             VStack(spacing: 0) {
                 content()
             }
-            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .echoCardBorder(cornerRadius: 14)
+            .echoCardSurface(cornerRadius: 14, coverActive: theme.coverPalette != nil)
             .padding(.horizontal, 16)
         }
     }
@@ -1846,7 +1802,7 @@ private struct BiliFavSongsView: View {
                     Button("重试") {
                         Task { await load() }
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.echoBorderlessCapsule)
                 }
                 .padding(.vertical, 8)
             } else if songs.isEmpty {

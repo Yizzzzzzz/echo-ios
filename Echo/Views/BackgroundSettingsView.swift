@@ -127,11 +127,12 @@ struct AppBackgroundLayer: View {
     @ObservedObject private var store = BackgroundSettingsStore.shared
     @ObservedObject private var coverColor = CoverColorStore.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     @State private var animateScale = false
 
     var body: some View {
         ZStack {
-            Color(.systemGroupedBackground)
+            EchoSurfaceTokens.level0
             if let image = store.customImage {
                 Image(uiImage: image)
                     .resizable()
@@ -149,10 +150,7 @@ struct AppBackgroundLayer: View {
                     }
             } else if coverColor.isEnabled, let palette = coverColor.palette {
                 LinearGradient(
-                    colors: [
-                        palette.backgroundTopRGB.color.opacity(0.24),
-                        palette.backgroundBottomRGB.color.opacity(0.18)
-                    ],
+                    colors: coverGradientColors(for: palette),
                     startPoint: .top,
                     endPoint: .bottom
                 )
@@ -160,6 +158,19 @@ struct AppBackgroundLayer: View {
             }
         }
         .ignoresSafeArea()
+    }
+
+    private func coverGradientColors(for palette: CoverColorPalette) -> [Color] {
+        if colorScheme == .light {
+            return [
+                palette.backgroundTopRGB.clampedBrightness(min: 0.78, max: 0.90).opacity(0.45),
+                palette.backgroundBottomRGB.clampedBrightness(min: 0.78, max: 0.90).opacity(0.35)
+            ]
+        }
+        return [
+            palette.backgroundTopRGB.color.opacity(0.24),
+            palette.backgroundBottomRGB.color.opacity(0.18)
+        ]
     }
 
     private var shouldAnimate: Bool {

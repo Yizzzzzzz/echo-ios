@@ -54,7 +54,7 @@ struct OnboardingView: View {
             .padding(.horizontal, 24)
             .padding(.bottom, 28)
         }
-        .background(Color(.systemGroupedBackground).ignoresSafeArea())
+        .background(EchoSurfaceTokens.level0.ignoresSafeArea())
     }
 
     private var welcomePage: some View {

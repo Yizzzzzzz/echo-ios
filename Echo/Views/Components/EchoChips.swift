@@ -6,8 +6,11 @@ struct EchoChips: View {
     @Binding var selection: String
     var platforms = false
     @EnvironmentObject private var theme: ThemeManager
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
+        let palette = theme.activePalette
+        let coverActive = theme.coverPalette != nil
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -17,12 +20,14 @@ struct EchoChips: View {
                             .font(.subheadline.weight(selected ? .semibold : .medium))
                             .padding(.horizontal, platforms ? 16 : 14)
                             .frame(height: platforms ? 36 : 32)
-                            .foregroundStyle(selected ? theme.accentColor : .primary)
+                            .foregroundStyle(selected ? EchoSurfaceTokens.selectedForeground(palette: palette) : .primary)
                             .background(
-                                selected ? theme.accentColor.opacity(0.25) : Color(.secondarySystemGroupedBackground),
+                                selected
+                                    ? EchoSurfaceTokens.selectedBackground(palette: palette)
+                                    : EchoSurfaceTokens.unselectedCapsule(coverActive: coverActive, reduceTransparency: reduceTransparency),
                                 in: Capsule()
                             )
-                            .echoPillBorder(selected: selected, accent: theme.accentColor)
+                            .echoAccessibilityStroke(in: Capsule())
                             .accessibilityAddTraits(selected ? .isSelected : [])
                             .id(item)
                     }

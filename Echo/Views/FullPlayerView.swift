@@ -1,10 +1,10 @@
-import AVKit
 import SwiftUI
 import UIKit
 
 @MainActor
 struct FullPlayerView: View {
-    var coverNamespace: Namespace.ID? = nil
+    var presentation: PlayerPresentation = .settled
+    var onCollapseAnchorChange: (HeroAnchorID) -> Void = { _ in }
     var onDismiss: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
@@ -20,8 +20,14 @@ struct FullPlayerView: View {
     @AppStorage(EchoPlayerStorageKeys.coverLyricFontSize) private var coverLyricFontSize: Double = 16
     @AppStorage(QualitySettings.playQualityKey) private var playQualityRaw = AudioQuality.high.rawValue
 
+    private enum LyricsPhase { case cover, enteringLyrics, lyrics, returningToCover, draggingReturn }
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isImmersive = false
-    @State private var isShowingLyrics = false
+    @State private var lyricsPhase: LyricsPhase = .cover
+    @State private var lyricsProgress = 0.0
+    @State private var lyricsToken = 0
+    @State private var anchors: [HeroAnchorID: HeroCoverFrame] = [:]
     @State private var showQueueSheet = false
     @State private var showQualitySheet = false
     @State private var showSourceSwitchSheet = false
@@ -34,15 +40,14 @@ struct FullPlayerView: View {
     @State private var showArtistDetail = false
     @State private var showSongWiki = false
 
-    private var colors: PlatformPalette { theme.activePalette }
+    private var isShowingLyrics: Bool {
+        lyricsPhase == .lyrics || lyricsPhase == .enteringLyrics || lyricsPhase == .draggingReturn
+    }
+    private var lyricsTransitioning: Bool { lyricsPhase != .cover && lyricsPhase != .lyrics }
+    private var lyricsInteractive: Bool { lyricsPhase == .lyrics || lyricsPhase == .draggingReturn }
+
     private var displayedCoverURL: URL? {
         player.currentSong.map { library.displaySong($0).coverURL } ?? nil
-    }
-    private var playerAccent: Color {
-        if coverColor.isEnabled, let palette = coverColor.palette {
-            return palette.primary
-        }
-        return theme.accentColor
     }
     private var playerForeground: Color { .white }
     private var playerSecondary: Color { Color.white.opacity(0.74) }
@@ -56,6 +61,7 @@ struct FullPlayerView: View {
     private var toolbarPosition: PlayerToolbarPosition { PlayerToolbarPosition(rawValue: toolbarPositionRaw) ?? .bottom }
 
     private func closePlayer() {
+        guard !presentation.isTransitioning, !lyricsTransitioning else { return }
         if let onDismiss {
             onDismiss()
         } else {
@@ -64,9 +70,40 @@ struct FullPlayerView: View {
     }
 
     private func setShowingLyrics(_ show: Bool) {
-        withAnimation(.spring(response: 0.38, dampingFraction: 0.88)) {
-            isShowingLyrics = show
+        guard !isImmersive, !presentation.isTransitioning, !lyricsTransitioning,
+              show != isShowingLyrics else { return }
+        animateLyrics(show)
+    }
+
+    private func animateLyrics(_ show: Bool) {
+        lyricsToken += 1
+        let request = lyricsToken
+        lyricsPhase = show ? .enteringLyrics : .returningToCover
+        let animation: Animation = reduceMotion
+            ? .easeInOut(duration: 0.2)
+            : .spring(response: 0.4, dampingFraction: 0.88)
+        withAnimation(animation, completionCriteria: .logicallyComplete) {
+            lyricsProgress = show ? 1 : 0
+        } completion: {
+            guard request == lyricsToken else { return }
+            lyricsPhase = show ? .lyrics : .cover
         }
+    }
+
+    private func returnProgress(dx: CGFloat, width: CGFloat) -> Double {
+        Double(min(1, max(0, dx / max(220, width * 0.6))))
+    }
+
+    private func dragReturn(dx: CGFloat, width: CGFloat) {
+        guard lyricsInteractive, !presentation.isTransitioning else { return }
+        lyricsPhase = .draggingReturn
+        lyricsProgress = 1 - returnProgress(dx: dx, width: width)
+    }
+
+    private func endReturn(dx: CGFloat, velocity: CGFloat, width: CGFloat) {
+        guard lyricsPhase == .draggingReturn else { return }
+        let commit = returnProgress(dx: dx, width: width) >= 0.32 || velocity > 450
+        animateLyrics(!commit)
     }
 
     var body: some View {
@@ -77,66 +114,45 @@ struct FullPlayerView: View {
                 || (geometry.size.width > geometry.size.height && geometry.size.width >= 560)
 
             ZStack {
-                // Blurred cover background + rich dark vertical gradient
-                PlayerCoverBackgroundLayer(
-                    coverURL: displayedCoverURL,
-                    fallbackColors: playerBackgroundColors
-                )
-                LinearGradient(
-                    stops: [
-                        .init(color: Color.black.opacity(0.28), location: 0.0),
-                        .init(color: Color.black.opacity(0.48), location: 0.48),
-                        .init(color: Color.black.opacity(0.76), location: 1.0)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .ignoresSafeArea()
-
-                if isImmersive {
-                    immersiveLayout(size: geometry.size)
-                        .transition(.opacity)
-                } else if isShowingLyrics {
-                    LyricsView(
-                        embedded: true,
-                        isCompact: isCompact,
-                        onBackToCover: { setShowingLyrics(false) },
-                        onDismissPlayer: { closePlayer() },
-                        onShowTimer: { showTimer = true },
-                        onShowSourceSwitch: { showSourceSwitchSheet = true },
-                        onShowAddToPlaylist: {
-                            if let song = player.currentSong {
-                                addingToPlaylist = song
-                            }
-                        },
-                        onShowQueue: { showQueueSheet = true },
-                        onShowQuality: { showQualitySheet = true },
-                        onShowArtist: { showArtistDetail = true },
-                        onShowSongWiki: { showSongWiki = true },
-                        onShowTogether: { together = true },
-                        onShowArtwork: { showArtworkPreview = true },
-                        onEditSong: {
-                            if let song = player.currentSong {
-                                editing = song
-                            }
-                        }
+                ZStack {
+                    PlayerCoverBackgroundLayer(
+                        coverURL: displayedCoverURL,
+                        fallbackColors: playerBackgroundColors
                     )
-                    .transition(.asymmetric(
-                        insertion: .opacity.combined(with: .move(edge: .trailing)),
-                        removal: .opacity.combined(with: .move(edge: .trailing))
-                    ))
-                } else if isLandscape {
-                    landscapeLayout(size: geometry.size, isCompact: isCompact)
-                        .transition(.opacity)
-                } else {
-                    portraitLayout(size: geometry.size, isCompact: isCompact)
-                        .transition(.opacity)
+                    LinearGradient(
+                        stops: [
+                            .init(color: Color.black.opacity(0.28), location: 0.0),
+                            .init(color: Color.black.opacity(0.48), location: 0.48),
+                            .init(color: Color.black.opacity(0.76), location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .ignoresSafeArea()
                 }
+                .opacity(presentation.backgroundOpacity)
+
+                AnimatableProgressReader(progress: lyricsProgress) { interpolated in
+                    // 弹簧逻辑完成后直接使用端点，避免接管时仍有残余透明度。
+                    let p = lyricsTransitioning ? interpolated : lyricsProgress
+                    if isImmersive {
+                        immersiveLayout(size: geometry.size)
+                            .transition(.opacity)
+                    } else if isLandscape {
+                        landscapeLayout(size: geometry.size, isCompact: isCompact, progress: p)
+                    } else {
+                        portraitPlayer(size: geometry.size, isCompact: isCompact, progress: p)
+                    }
+                }
+            }
+            .onPreferenceChange(HeroAnchorKey.self) { anchors = $0 }
+            .onChange(of: isShowingLyrics && !isLandscape && !isImmersive, initial: true) { _, small in
+                onCollapseAnchorChange(small ? .lyricsSmall : .large)
             }
             .foregroundStyle(playerForeground)
             .simultaneousGesture(
                 DragGesture(minimumDistance: 32).onEnded { gesture in
-                    guard !isShowingLyrics, !isImmersive else { return }
+                    guard lyricsPhase == .cover else { return }
                     let dx = gesture.translation.width
                     let dy = gesture.translation.height
                     if dy > 90 && dy > abs(dx) * 1.2 {
@@ -197,25 +213,97 @@ struct FullPlayerView: View {
 
     // MARK: - Layouts
 
-    private func portraitLayout(size: CGSize, isCompact: Bool) -> some View {
+    private func portraitPlayer(size: CGSize, isCompact: Bool, progress p: Double) -> some View {
+        let hero = lyricsTransitioning && !reduceMotion && anchors[.large] != nil && anchors[.lyricsSmall] != nil
+        let coverChrome = reduceMotion ? 1 - p : max(0, 1 - p / 0.65)
+        let lyricsChrome = reduceMotion ? p : max(0, (p - 0.35) / 0.65)
+        // 进入时歌词稍晚淡入上升；返回/跟手时提前淡出，让封面成为焦点。
+        let returning = lyricsPhase == .returningToCover || lyricsPhase == .draggingReturn
+        let lyricsContent = reduceMotion ? p
+            : returning ? min(1, p / 0.45)
+            : max(0, (p - 0.15) / 0.85)
+        return ZStack {
+            portraitLayout(
+                size: size, isCompact: isCompact,
+                coverOpacity: hero ? 0 : (1 - p) * presentation.coverOpacity,
+                chrome: coverChrome * presentation.chromeOpacity
+            )
+            .allowsHitTesting(lyricsPhase == .cover)
+            .accessibilityHidden(lyricsPhase != .cover)
+
+            lyricsLayout(
+                size: size, isCompact: isCompact, landscape: false,
+                coverOpacity: hero ? 0 : p * presentation.coverOpacity,
+                chrome: lyricsChrome * presentation.chromeOpacity,
+                content: lyricsContent * presentation.chromeOpacity,
+                offset: reduceMotion ? 0 : 18 * CGFloat(1 - p)
+            )
+
+            if hero, let large = anchors[.large], let small = anchors[.lyricsSmall] {
+                HeroCoverOverlay(url: displayedCoverURL, from: large, to: small, progress: p)
+            }
+        }
+    }
+
+    private func lyricsLayout(
+        size: CGSize, isCompact: Bool, landscape: Bool, coverOpacity: Double,
+        chrome: Double, content: Double, offset: CGFloat
+    ) -> some View {
+        LyricsView(
+            embedded: true,
+            isCompact: isCompact,
+            coverOpacity: coverOpacity,
+            headerOpacity: chrome,
+            contentOpacity: content,
+            contentOffsetY: offset + (landscape ? 0 : presentation.chromeOffsetY),
+            bottomOpacity: chrome,
+            bottomOffsetY: presentation.chromeOffsetY,
+            showsHeader: !landscape,
+            showsBottom: !landscape,
+            isActive: isShowingLyrics,
+            onReturnDragChanged: { dragReturn(dx: $0, width: size.width) },
+            onReturnDragEnded: { endReturn(dx: $0, velocity: $1, width: size.width) },
+            onBackToCover: { setShowingLyrics(false) },
+            onDismissPlayer: closePlayer,
+            onShowTimer: { showTimer = true },
+            onShowSourceSwitch: { showSourceSwitchSheet = true },
+            onShowAddToPlaylist: { addingToPlaylist = player.currentSong },
+            onShowQueue: { showQueueSheet = true },
+            onShowQuality: { showQualitySheet = true },
+            onShowArtist: { showArtistDetail = true },
+            onShowSongWiki: { showSongWiki = true },
+            onShowTogether: { together = true },
+            onShowArtwork: { showArtworkPreview = true },
+            onEditSong: { editing = player.currentSong }
+        )
+        .allowsHitTesting(lyricsInteractive)
+        .accessibilityHidden(!lyricsInteractive)
+    }
+
+    private func portraitLayout(size: CGSize, isCompact: Bool, coverOpacity: Double, chrome: Double) -> some View {
         let horizontalPad: CGFloat = isCompact ? 20 : 24
         let coverSize = min(
             size.width - (isCompact ? 64 : 48),
             max(160, size.height * (isCompact ? 0.34 : 0.42))
         )
         return VStack(spacing: isCompact ? 10 : 14) {
-            topBar
+            topBar.opacity(chrome)
             Spacer(minLength: isCompact ? 4 : 8)
-            coverView(size: coverSize, cornerRadius: isCompact ? 20 : 26)
+            coverView(size: coverSize, cornerRadius: isCompact ? 20 : 26, opacity: coverOpacity)
             if toolbarPosition == .belowCover {
                 bottomGlassCapsule(isCompact: isCompact)
+                    .opacity(chrome).offset(y: presentation.chromeOffsetY)
             }
             Spacer(minLength: isCompact ? 2 : 6)
             identitySection(isCompact: isCompact)
+                .opacity(chrome).offset(y: presentation.chromeOffsetY)
             lyricPreviewButton(isCompact: isCompact)
+                .opacity(chrome).offset(y: presentation.chromeOffsetY)
             transportSection(isCompact: isCompact)
+                .opacity(chrome).offset(y: presentation.chromeOffsetY)
             if toolbarPosition == .bottom {
                 bottomGlassCapsule(isCompact: isCompact)
+                    .opacity(chrome).offset(y: presentation.chromeOffsetY)
             }
         }
         .padding(.horizontal, horizontalPad)
@@ -224,24 +312,55 @@ struct FullPlayerView: View {
     }
 
     /// 003 / 041 横屏双栏布局（左封面、右信息与控制，无视频）
-    private func landscapeLayout(size: CGSize, isCompact: Bool) -> some View {
+    private func landscapeLayout(size: CGSize, isCompact: Bool, progress p: Double) -> some View {
         let coverSize = min(size.height - 96, size.width * 0.36)
         return VStack(spacing: 8) {
-            topBar
+            topBar.opacity(presentation.chromeOpacity)
+                .allowsHitTesting(!lyricsTransitioning)
             HStack(spacing: 28) {
                 VStack(spacing: 12) {
-                    coverView(size: max(120, coverSize), cornerRadius: 22)
+                    coverView(size: max(120, coverSize), cornerRadius: 22, opacity: presentation.coverOpacity)
                 }
                 .frame(maxWidth: size.width * 0.42)
+                .allowsHitTesting(!lyricsTransitioning)
 
                 VStack(spacing: 12) {
-                    identitySection(isCompact: isCompact)
-                    lyricPreviewButton(isCompact: isCompact)
-                    Spacer(minLength: 0)
+                    ZStack(alignment: .top) {
+                        VStack(spacing: 12) {
+                            identitySection(isCompact: isCompact)
+                            lyricPreviewButton(isCompact: isCompact)
+                            Spacer(minLength: 0)
+                        }
+                        .opacity(1 - p)
+                        .allowsHitTesting(lyricsPhase == .cover)
+                        .accessibilityHidden(lyricsPhase != .cover)
+
+                        HStack(alignment: .top, spacing: 8) {
+                            Button { setShowingLyrics(false) } label: {
+                                Image(systemName: "chevron.left")
+                                    .frame(width: 40, height: 40)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("返回封面")
+                            .opacity(p)
+
+                            GeometryReader { column in
+                                lyricsLayout(
+                                    size: column.size, isCompact: isCompact, landscape: true,
+                                    coverOpacity: 0, chrome: p, content: p, offset: 0
+                                )
+                            }
+                        }
+                        .allowsHitTesting(lyricsInteractive)
+                        .accessibilityHidden(!lyricsInteractive)
+                    }
                     transportSection(isCompact: isCompact)
                     bottomGlassCapsule(isCompact: isCompact)
                 }
                 .frame(maxWidth: .infinity)
+                .opacity(presentation.chromeOpacity)
+                .offset(y: presentation.chromeOffsetY)
             }
             .frame(maxHeight: .infinity)
         }
@@ -254,16 +373,17 @@ struct FullPlayerView: View {
         let coverSize = min(size.width - 64, size.height * 0.48)
         return VStack(spacing: 28) {
             Spacer()
-            SongArtworkView(url: displayedCoverURL, size: max(160, coverSize), cornerRadius: 28)
-                .shadow(color: .black.opacity(0.38), radius: 28, y: 14)
+            largeArtwork(size: max(160, coverSize), cornerRadius: 28, opacity: presentation.coverOpacity)
             Text(currentLine)
                 .font(.system(size: coverLyricFontSize + 2, weight: .semibold))
                 .multilineTextAlignment(.center)
                 .lineLimit(3)
                 .padding(.horizontal, 28)
+                .opacity(presentation.chromeOpacity).offset(y: presentation.chromeOffsetY)
             Text("轻点任意处退出沉浸")
                 .font(.caption)
                 .foregroundStyle(playerSecondary)
+                .opacity(presentation.chromeOpacity).offset(y: presentation.chromeOffsetY)
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -322,8 +442,8 @@ struct FullPlayerView: View {
                         song: song
                     )
                     Divider()
-                    Button { setShowingLyrics(true) } label: {
-                        Label("查看歌词", systemImage: "quote.bubble")
+                    Button { setShowingLyrics(!isShowingLyrics) } label: {
+                        Label(isShowingLyrics ? "返回封面" : "查看歌词", systemImage: "quote.bubble")
                     }
                     Button { showLyricsEditor = true } label: {
                         Label("编辑与匹配歌词", systemImage: "square.and.pencil")
@@ -344,6 +464,7 @@ struct FullPlayerView: View {
                     } label: {
                         Label("沉浸模式", systemImage: "arrow.up.left.and.arrow.down.right")
                     }
+                    .disabled(isShowingLyrics)
                     Divider()
                     Button { showSongWiki = true } label: {
                         Label("歌曲百科", systemImage: "book.pages")
@@ -364,21 +485,18 @@ struct FullPlayerView: View {
         .buttonStyle(.plain)
     }
 
-    @ViewBuilder
-    private func matchedCoverArtwork(size: CGFloat, cornerRadius: CGFloat) -> some View {
-        if let ns = coverNamespace {
-            SongArtworkView(url: displayedCoverURL, size: max(1, size), cornerRadius: cornerRadius)
-                .matchedGeometryEffect(id: "sharedPlayerCover", in: ns)
-        } else {
-            SongArtworkView(url: displayedCoverURL, size: max(1, size), cornerRadius: cornerRadius)
-        }
+    private func largeArtwork(size: CGFloat, cornerRadius: CGFloat, opacity: Double) -> some View {
+        SongArtworkView(url: displayedCoverURL, size: max(1, size), cornerRadius: cornerRadius)
+            .shadow(color: .black.opacity(0.38), radius: 28, y: 14)
+            .opacity(opacity)
+            .transaction { $0.animation = nil }
+            .heroAnchor(.large, cornerRadius: cornerRadius, shadowOpacity: 0.38, shadowRadius: 28, shadowY: 14)
     }
 
-    private func coverView(size: CGFloat, cornerRadius: CGFloat) -> some View {
-        matchedCoverArtwork(size: size, cornerRadius: cornerRadius)
-            .shadow(color: .black.opacity(0.38), radius: 28, y: 14)
+    private func coverView(size: CGFloat, cornerRadius: CGFloat, opacity: Double) -> some View {
+        largeArtwork(size: size, cornerRadius: cornerRadius, opacity: opacity)
             .onTapGesture {
-                setShowingLyrics(true)
+                setShowingLyrics(!isShowingLyrics)
             }
             .onLongPressGesture {
                 showArtworkPreview = true
@@ -387,18 +505,15 @@ struct FullPlayerView: View {
                 DragGesture(minimumDistance: 24).onEnded { gesture in
                     let dx = gesture.translation.width
                     let dy = gesture.translation.height
-                    if abs(dx) >= abs(dy) {
-                        if dx < -44 {
-                            setShowingLyrics(true)
-                        }
-                    } else if dy < -44 {
+                    guard abs(dy) > abs(dx) else { return }
+                    if dy < -44 {
                         setShowingLyrics(true)
                     } else if dy > 80 {
                         closePlayer()
                     }
                 }
             )
-            .accessibilityHint("轻点、左滑或上滑查看歌词，长按查看封面原图，下滑收起播放器")
+            .accessibilityHint("轻点切换封面与歌词，上滑查看歌词，长按查看封面原图，下滑收起播放器")
     }
 
     private func identitySection(isCompact: Bool) -> some View {
@@ -568,7 +683,7 @@ struct FullPlayerView: View {
         }
     }
 
-    /// Bottom wide dark translucent Liquid Glass capsule: timer / source / AirPlay / add
+    /// 定时、音源和添加到歌单
     private func bottomGlassCapsule(isCompact: Bool) -> some View {
         let iconSize: CGFloat = isCompact ? 17 : 19
         let minHeight = max(isCompact ? 42 : 48, controlSize.toolbarButtonSize + (isCompact ? 2 : 6))
@@ -589,13 +704,6 @@ struct FullPlayerView: View {
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel("切换音源")
-
-                AudioRoutePickerButton(
-                    tintColor: UIColor(white: 1.0, alpha: 0.92),
-                    activeTintColor: UIColor(playerAccent)
-                )
-                .frame(maxWidth: .infinity, minHeight: minHeight)
-                .accessibilityLabel("投屏与音频输出")
 
                 Button {
                     if let song = player.currentSong {
@@ -689,6 +797,8 @@ private struct SourceSwitchSheet: View {
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var theme: ThemeManager
 
+    @State private var showCastingNotice = false
+
     private var currentFixed: FixedAudioSource {
         guard let song = player.currentSong else { return .auto }
         return FixedAudioSourceStore.source(for: song)
@@ -726,6 +836,17 @@ private struct SourceSwitchSheet: View {
                 } footer: {
                     Text("按歌名与歌手记住固定音源；“本平台直链”仅尝试原平台直链，指定其他平台解析失败时将自动回退至常规竞速。选择“自动竞速”可清除固定设置。")
                 }
+
+                Section("投屏") {
+                    Button { showCastingNotice = true } label: {
+                        Label("DLNA 投屏", systemImage: "tv")
+                    }
+                }
+            }
+            .alert("DLNA 投屏", isPresented: $showCastingNotice) {
+                Button("知道了", role: .cancel) {}
+            } message: {
+                Text("DLNA 投屏以后做，当前版本暂不支持。")
             }
             .listStyle(.insetGrouped)
             .navigationTitle("切换音源")
@@ -737,24 +858,5 @@ private struct SourceSwitchSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
-    }
-}
-
-/// 069 系统音频输出路由选择器（AirPlay / 蓝牙设备）
-private struct AudioRoutePickerButton: UIViewRepresentable {
-    var tintColor: UIColor
-    var activeTintColor: UIColor
-
-    func makeUIView(context: Context) -> AVRoutePickerView {
-        let view = AVRoutePickerView()
-        view.prioritizesVideoDevices = false
-        view.tintColor = tintColor
-        view.activeTintColor = activeTintColor
-        return view
-    }
-
-    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {
-        uiView.tintColor = tintColor
-        uiView.activeTintColor = activeTintColor
     }
 }

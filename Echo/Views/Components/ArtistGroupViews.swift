@@ -306,7 +306,7 @@ struct ArtistDetailView: View {
                                 .font(.subheadline.weight(.semibold))
                                 .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.echoBorderlessCapsule)
                     }
                 }
                 .padding(.vertical, 4)
@@ -329,7 +329,7 @@ struct ArtistDetailView: View {
                             .foregroundStyle(.secondary)
                         if platform == .netease || platform == .bilibili {
                             Button("重试") { reloadToken += 1 }
-                                .buttonStyle(.bordered)
+                                .buttonStyle(.echoBorderlessCapsule)
                         }
                     }
                 }
@@ -482,7 +482,7 @@ struct RemotePlaylistSongsView: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                     Button("重试") { retry += 1 }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.echoBorderlessCapsule)
                 }
             } else {
                 HStack(spacing: 10) {

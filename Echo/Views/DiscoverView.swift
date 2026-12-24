@@ -45,7 +45,7 @@ struct DiscoverView: View {
                 .padding(.vertical, 12)
                 .id(refresh)
             }
-            .background(theme.coverPalette != nil ? Color.clear : Color(.systemGroupedBackground))
+            .background(theme.coverPalette != nil ? Color.clear : EchoSurfaceTokens.level0)
             .refreshable {
                 refresh += 1
             }
@@ -161,8 +161,7 @@ struct DiscoverView: View {
             }
             .frame(width: 92, alignment: .leading)
             .padding(12)
-            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .echoCardBorder(cornerRadius: 14)
+            .echoCardSurface(cornerRadius: 14, coverActive: theme.coverPalette != nil)
         }
         .buttonStyle(.plain)
     }
@@ -275,7 +274,7 @@ private struct HomePlaylists: View {
             if let lists {
                 if lists.isEmpty {
                     Button("重试") { retry += 1 }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.echoBorderlessCapsule)
                         .padding(.horizontal)
                 }
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -318,6 +317,7 @@ private struct HomeSongs: View {
     let id: String
     var expanded = false
     @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var theme: ThemeManager
     @State private var songs: [Song]?
     @State private var retry = 0
     @State private var mirrorSaved = false
@@ -344,7 +344,7 @@ private struct HomeSongs: View {
             if let songs {
                 if songs.isEmpty {
                     Button("重试") { retry += 1 }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.echoBorderlessCapsule)
                 } else if expanded {
                     allSongs
                 } else {
@@ -357,8 +357,7 @@ private struct HomeSongs: View {
                                     }
                                 }
                                 .padding(12)
-                                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                .echoCardBorder(cornerRadius: 14)
+                                .echoCardSurface(cornerRadius: 14, coverActive: theme.coverPalette != nil)
                                 .containerRelativeFrame(.horizontal)
                             }
                         }
@@ -461,7 +460,7 @@ private struct NeteaseDailyRecommendView: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                     Button("重试") { retry += 1 }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.echoBorderlessCapsule)
                 }
             } else {
                 HStack(spacing: 10) {
@@ -524,7 +523,7 @@ private struct NeteaseToplistView: View {
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                     Button("重试") { retry += 1 }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.echoBorderlessCapsule)
                 }
             } else {
                 HStack(spacing: 10) {
@@ -557,6 +556,7 @@ private struct NeteaseAuthHomeSection: View {
     let isPersonalFm: Bool
 
     @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var theme: ThemeManager
     @ObservedObject private var credentials = PlatformCredentialStore.shared
     @State private var songs: [Song] = []
     @State private var isLoading = true
@@ -592,7 +592,7 @@ private struct NeteaseAuthHomeSection: View {
                     Button("重试") {
                         retryToken += 1
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.echoBorderlessCapsule)
                 }
                 .padding(.horizontal)
             } else if songs.isEmpty {
@@ -632,8 +632,7 @@ private struct NeteaseAuthHomeSection: View {
                                 }
                             }
                             .padding(12)
-                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            .echoCardBorder(cornerRadius: 14)
+                            .echoCardSurface(cornerRadius: 14, coverActive: theme.coverPalette != nil)
                             .containerRelativeFrame(.horizontal)
                         }
                     }

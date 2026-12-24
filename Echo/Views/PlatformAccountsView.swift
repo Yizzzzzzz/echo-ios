@@ -62,7 +62,7 @@ struct PlatformAccountsView: View {
                             draftCookie = ""
                             editingPlatform = platform
                         }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.echoBorderlessCapsule)
                     }
 
                     if platform == .bilibili {
@@ -284,7 +284,7 @@ private struct BiliQrLoginSheet: View {
                     } label: {
                         Label("重新获取二维码", systemImage: "arrow.clockwise")
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.echoBorderlessCapsule)
                     .disabled(isLoading)
                 }
 

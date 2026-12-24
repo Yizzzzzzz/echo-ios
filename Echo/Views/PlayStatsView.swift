@@ -482,7 +482,7 @@ struct ListeningReportView: View {
             }
             .padding(.vertical)
         }
-        .background(Color(.systemGroupedBackground).ignoresSafeArea())
+        .background(EchoSurfaceTokens.level0.ignoresSafeArea())
         .navigationTitle("听歌报告")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { renderCard() }

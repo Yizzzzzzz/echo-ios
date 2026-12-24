@@ -47,6 +47,7 @@ struct SearchView: View {
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var theme: ThemeManager
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     @AppStorage(EchoAppStorageKeys.recordSearchHistory) private var recordHistory = true
 
@@ -165,7 +166,7 @@ struct SearchView: View {
                 }
                 .scrollDismissesKeyboard(.immediately)
             }
-            .background(theme.coverPalette != nil ? Color.clear : Color(.systemGroupedBackground))
+            .background(theme.coverPalette != nil ? Color.clear : EchoSurfaceTokens.level0)
             .navigationTitle("搜索")
             .navigationBarTitleDisplayMode(.large)
             .navigationDestination(item: $linkDestination) { dest in
@@ -235,15 +236,18 @@ struct SearchView: View {
                             triggerSearch(reset: true)
                         }
                     } label: {
+                        let palette = theme.activePalette
                         Label(cat.label(for: selectedPlatform), systemImage: cat.systemImage)
                             .padding(.horizontal, 12)
                             .frame(height: 30)
-                            .foregroundStyle(isSelected ? theme.accentColor : .secondary)
+                            .foregroundStyle(isSelected ? EchoSurfaceTokens.selectedForeground(palette: palette) : .secondary)
                             .background(
-                                isSelected ? theme.accentColor.opacity(0.14) : Color(.secondarySystemFill),
+                                isSelected
+                                    ? EchoSurfaceTokens.selectedBackground(palette: palette)
+                                    : EchoSurfaceTokens.unselectedCapsule(coverActive: theme.coverPalette != nil, reduceTransparency: reduceTransparency),
                                 in: Capsule()
                             )
-                            .echoPillBorder(selected: isSelected, accent: theme.accentColor)
+                            .echoAccessibilityStroke(in: Capsule())
                     }
                     .buttonStyle(.plain)
                 }
@@ -267,8 +271,7 @@ struct SearchView: View {
                             }
                         }
                     }
-                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .echoCardBorder(cornerRadius: 14)
+                    .echoCardSurface(cornerRadius: 14, coverActive: theme.coverPalette != nil)
                 }
 
             case .playlist:
@@ -304,8 +307,7 @@ struct SearchView: View {
                             }
                         }
                     }
-                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .echoCardBorder(cornerRadius: 14)
+                    .echoCardSurface(cornerRadius: 14, coverActive: theme.coverPalette != nil)
                 }
 
             case .creator:
@@ -346,8 +348,7 @@ struct SearchView: View {
                             }
                         }
                     }
-                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .echoCardBorder(cornerRadius: 14)
+                    .echoCardSurface(cornerRadius: 14, coverActive: theme.coverPalette != nil)
                 }
             }
 
@@ -358,7 +359,7 @@ struct SearchView: View {
                     Text("处理搜索结果时出错")
                         .foregroundStyle(.secondary)
                     Button("重试") { triggerSearch(reset: currentResultCount == 0) }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.echoBorderlessCapsule)
                 }
                 .padding()
             } else if currentResultCount == 0 {
@@ -366,7 +367,7 @@ struct SearchView: View {
                     .padding(.top, 20)
             } else if hasMore {
                 Button("加载更多") { triggerSearch(reset: false) }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.echoBorderlessCapsule)
                     .padding()
             }
         }
@@ -406,8 +407,11 @@ struct SearchView: View {
                         .font(.subheadline)
                         .padding(.horizontal, 12)
                         .frame(height: 32)
-                        .background(Color(.secondarySystemGroupedBackground), in: Capsule())
-                        .echoPillBorder()
+                        .background(
+                            EchoSurfaceTokens.unselectedCapsule(coverActive: theme.coverPalette != nil, reduceTransparency: reduceTransparency),
+                            in: Capsule()
+                        )
+                        .echoAccessibilityStroke(in: Capsule())
                     }
                 }
                 .buttonStyle(.plain)

@@ -147,8 +147,20 @@ private struct MainTabView: View {
     @AppStorage(EchoAppStorageKeys.onboardingCompleted) private var onboardingCompleted = false
     @AppStorage(EchoAppStorageKeys.hideHomeTab) private var hideHomeTab = false
     @State private var selectedTab: Int = EchoStartTab.resolveInitialTab()
-    @State private var showFullPlayer: Bool = false
-    @Namespace private var playerCoverNamespace
+    private enum Phase { case collapsed, expanding, expanded, collapsing }
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var phase: Phase = .collapsed
+    @State private var progress = 0.0
+    @State private var token = 0
+    @State private var miniAnchor: HeroCoverFrame?
+    @State private var playerAnchors: [HeroAnchorID: HeroCoverFrame] = [:]
+    @State private var collapseAnchor: HeroAnchorID = .large
+    @State private var heroFrom: HeroCoverFrame?
+    @State private var heroTo: HeroCoverFrame?
+    @State private var fadeOnly = false
+
+    private var transitioning: Bool { phase == .expanding || phase == .collapsing }
 
     private let tabs: [TabItemSpec] = [
         TabItemSpec(index: 0, title: "首页", icon: "house", activeIcon: "house.fill"),
@@ -170,21 +182,13 @@ private struct MainTabView: View {
                     compactLayout
                 }
             }
+            .allowsHitTesting(phase == .collapsed)
+            .accessibilityHidden(phase != .collapsed)
 
-            if showFullPlayer {
-                FullPlayerView(
-                    coverNamespace: playerCoverNamespace,
-                    onDismiss: {
-                        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                            showFullPlayer = false
-                        }
-                    }
-                )
-                .transition(.asymmetric(
-                    insertion: .opacity.combined(with: .scale(scale: 0.96)),
-                    removal: .opacity.combined(with: .scale(scale: 0.96))
-                ))
-                .zIndex(100)
+            if phase != .collapsed {
+                playerLayer
+                    .transition(.identity)
+                    .zIndex(100)
             }
         }
         .onChange(of: selectedTab) { _, newTab in
@@ -195,7 +199,15 @@ private struct MainTabView: View {
             UserDefaults.standard.set(newTab, forKey: EchoStartTab.lastTabKey)
         }
         .onChange(of: player.currentSong?.id) { _, id in
-            if id == nil { showFullPlayer = false }
+            if id == nil {
+                token += 1
+                phase = .collapsed
+                progress = 0
+                miniAnchor = nil
+                playerAnchors = [:]
+                heroFrom = nil
+                heroTo = nil
+            }
         }
         .fullScreenCover(isPresented: Binding(
             get: { !onboardingCompleted },
@@ -249,6 +261,106 @@ private struct MainTabView: View {
         }
     }
 
+    private var playerLayer: some View {
+        AnimatableProgressReader(progress: progress) { p in
+            ZStack {
+                FullPlayerView(
+                    presentation: transitioning ? PlayerPresentation(progress: p, reduceMotion: fadeOnly) : .settled,
+                    onCollapseAnchorChange: { collapseAnchor = $0 },
+                    onDismiss: collapse
+                )
+                .allowsHitTesting(!transitioning)
+                .accessibilityHidden(transitioning)
+
+                if transitioning {
+                    Color.clear.ignoresSafeArea().contentShape(Rectangle()).onTapGesture {}
+                    if !fadeOnly, let heroFrom, let heroTo, let song = player.currentSong {
+                        HeroCoverOverlay(url: library.displaySong(song).coverURL, from: heroFrom, to: heroTo, progress: p)
+                    }
+                }
+            }
+        }
+        .onPreferenceChange(HeroAnchorKey.self) { anchors in
+            playerAnchors = anchors
+            if let large = anchors[.large] {
+                startExpansion(destination: large)
+            }
+        }
+        .onAppear {
+            if fadeOnly { startExpansion(destination: nil) }
+        }
+    }
+
+    private func expand() {
+        guard phase == .collapsed, player.currentSong != nil else { return }
+        token += 1
+        let request = token
+        heroFrom = miniAnchor
+        heroTo = nil
+        collapseAnchor = .large
+        fadeOnly = reduceMotion || heroFrom == nil
+        phase = .expanding
+
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard token == request else { return }
+            startExpansion(destination: nil)
+        }
+    }
+
+    private func startExpansion(destination: HeroCoverFrame?) {
+        // 目标进度一经写入，后续布局回报和超时任务都不能重复启动。
+        guard phase == .expanding, progress == 0 else { return }
+        heroTo = destination
+        fadeOnly = fadeOnly || destination == nil
+        animatePlayer(expanding: true)
+    }
+
+    private func collapse() {
+        guard phase == .expanded else { return }
+        token += 1
+        heroFrom = miniAnchor
+        heroTo = playerAnchors[collapseAnchor]
+        fadeOnly = reduceMotion || heroFrom == nil || heroTo == nil
+        phase = .collapsing
+        animatePlayer(expanding: false)
+    }
+
+    private func animatePlayer(expanding: Bool) {
+        let request = token
+        let animation: Animation = fadeOnly
+            ? .easeInOut(duration: 0.22)
+            : .spring(response: expanding ? 0.42 : 0.36, dampingFraction: 0.86)
+        withAnimation(animation, completionCriteria: .logicallyComplete) {
+            progress = expanding ? 1 : 0
+        } completion: {
+            guard token == request else { return }
+            phase = expanding ? .expanded : .collapsed
+            heroFrom = nil
+            heroTo = nil
+            if !expanding { playerAnchors = [:] }
+        }
+    }
+
+    // 在 Tab 或底部附件内部接收偏好值，避免依赖跨容器传播。
+    private func miniPlayer(tab: Int? = nil, accessory: Bool = false) -> some View {
+        let active = tab == nil || tab == selectedTab
+        return AnimatableProgressReader(progress: progress) { p in
+            let visible = phase == .collapsed || (phase == .expanding && heroTo == nil && !fadeOnly)
+            MiniPlayerBar(
+                coverOpacity: visible ? 1 : (fadeOnly ? 1 - p : 0),
+                isAnchorActive: active,
+                inBottomAccessory: accessory,
+                onExpand: expand
+            )
+        }
+        .onPreferenceChange(HeroAnchorKey.self) { anchors in
+            if tab == nil || tab == selectedTab {
+                miniAnchor = anchors[.mini]
+            }
+        }
+    }
+
     private func consumePendingShortcut() {
         guard let shortcut = router.pendingShortcut else { return }
         router.pendingShortcut = nil
@@ -293,15 +405,7 @@ private struct MainTabView: View {
                 }
             }
             .modifier(TabBarBottomAccessoryModifier(isEnabled: player.currentSong != nil) {
-                MiniPlayerBar(
-                    coverNamespace: playerCoverNamespace,
-                    isExpanded: showFullPlayer,
-                    inBottomAccessory: true
-                ) {
-                    withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                        showFullPlayer = true
-                    }
-                }
+                miniPlayer(accessory: true)
             })
         } else {
             legacyCompactTabView
@@ -314,14 +418,14 @@ private struct MainTabView: View {
     private var legacyCompactTabView: some View {
         TabView(selection: $selectedTab) {
             if !hideHomeTab {
-                legacyCompactTabPage { DiscoverView() }
+                legacyCompactTabPage(tab: 0) { DiscoverView() }
                     .tabItem { Label("首页", systemImage: "house") }
                     .tag(0)
             }
-            legacyCompactTabPage { SearchView(isActive: selectedTab == 1) }
+            legacyCompactTabPage(tab: 1) { SearchView(isActive: selectedTab == 1) }
                 .tabItem { Label("搜索", systemImage: "magnifyingglass") }
                 .tag(1)
-            legacyCompactTabPage { MineView() }
+            legacyCompactTabPage(tab: 2) { MineView() }
                 .tabItem { Label("我的", systemImage: "person.crop.circle") }
                 .tag(2)
         }
@@ -337,16 +441,12 @@ private struct MainTabView: View {
     }
 
     @ViewBuilder
-    private func legacyCompactTabPage<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+    private func legacyCompactTabPage<Content: View>(tab: Int, @ViewBuilder _ content: () -> Content) -> some View {
         compactTabPage(content)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if player.currentSong != nil {
-                    MiniPlayerBar(coverNamespace: playerCoverNamespace, isExpanded: showFullPlayer) {
-                        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                            showFullPlayer = true
-                        }
-                    }
-                    .padding(.bottom, 8)
+                    miniPlayer(tab: tab)
+                        .padding(.bottom, 8)
                 }
             }
     }
@@ -359,17 +459,13 @@ private struct MainTabView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     if player.currentSong != nil {
-                        MiniPlayerBar(coverNamespace: playerCoverNamespace, isExpanded: showFullPlayer) {
-                            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                                showFullPlayer = true
-                            }
-                        }
-                        .frame(maxWidth: 560)
-                        .padding(.bottom, 10)
+                        miniPlayer()
+                            .frame(maxWidth: 560)
+                            .padding(.bottom, 10)
                     }
                 }
         }
-        .background((theme.coverPalette != nil ? Color.clear : Color(.systemGroupedBackground)).ignoresSafeArea())
+        .background((theme.coverPalette != nil ? Color.clear : EchoSurfaceTokens.level0).ignoresSafeArea())
     }
 
     private var tabContent: some View {
@@ -425,7 +521,7 @@ private struct MainTabView: View {
         }
         .padding(.horizontal, 12)
         .frame(width: 220)
-        .background(Color(.secondarySystemGroupedBackground).ignoresSafeArea())
+        .background(EchoSurfaceTokens.level1.ignoresSafeArea())
     }
 }
 

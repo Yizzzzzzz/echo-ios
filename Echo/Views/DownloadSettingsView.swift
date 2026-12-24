@@ -40,7 +40,7 @@ struct DownloadSettingsView: View {
                             Button(token) {
                                 template += token
                             }
-                            .buttonStyle(.bordered)
+                            .buttonStyle(.echoBorderlessCapsule)
                             .font(.caption.monospaced())
                         }
                     }

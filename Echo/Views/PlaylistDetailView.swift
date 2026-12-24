@@ -51,7 +51,7 @@ struct PlaylistDetailView: View {
                             .padding(.vertical, 16)
                     }
                     .frame(width: min(340, max(260, geometry.size.width * 0.36)))
-                    .background(Color(.systemGroupedBackground))
+                    .background(EchoSurfaceTokens.level0)
 
                     Divider()
 
@@ -163,7 +163,7 @@ struct PlaylistDetailView: View {
                         .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.echoBorderlessCapsule)
                 .controlSize(.large)
                 .disabled(songs.isEmpty)
             }

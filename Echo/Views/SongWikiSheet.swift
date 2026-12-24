@@ -31,7 +31,7 @@ struct SongWikiSheet: View {
                         Text(errorMessage)
                     } actions: {
                         Button("重试") { retry += 1 }
-                            .buttonStyle(.bordered)
+                            .buttonStyle(.echoBorderlessCapsule)
                     }
                 } else if let detail {
                     wikiContent(detail)

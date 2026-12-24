@@ -5,6 +5,17 @@ import UIKit
 struct LyricsView: View {
     var embedded: Bool = false
     var isCompact: Bool = false
+    var coverOpacity: Double = 1
+    var headerOpacity: Double = 1
+    var contentOpacity: Double = 1
+    var contentOffsetY: CGFloat = 0
+    var bottomOpacity: Double = 1
+    var bottomOffsetY: CGFloat = 0
+    var showsHeader = true
+    var showsBottom = true
+    var isActive = true
+    var onReturnDragChanged: ((CGFloat) -> Void)? = nil
+    var onReturnDragEnded: ((CGFloat, CGFloat) -> Void)? = nil
     var onBackToCover: (() -> Void)? = nil
     var onDismissPlayer: (() -> Void)? = nil
     var onShowTimer: (() -> Void)? = nil
@@ -30,6 +41,12 @@ struct LyricsView: View {
     @AppStorage(EchoPlayerStorageKeys.inactiveLyricBlurRadius) private var inactiveBlurRadius: Double = 1.6
     @AppStorage(EchoPlayerStorageKeys.lyricsHapticsEnabled) private var hapticsEnabled = true
 
+    private enum DragDirection { case undecided, returning, ignored }
+    @GestureState private var dragActive = false
+    @State private var direction: DragDirection = .undecided
+    @State private var lastSample: DragGesture.Value?
+    @State private var velocityX: CGFloat = 0
+    @State private var suppressLineTapUntil = Date.distantPast
     @State private var isSelectingLines = false
     @State private var selectedLineIds = Set<Int>()
     @State private var showShareSheet = false
@@ -99,25 +116,50 @@ struct LyricsView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let horizontalSwipeZoneMaxY = geo.size.height - (isCompact ? 156 : 176)
             VStack(spacing: isCompact ? 10 : 14) {
-                topHeader
-
-                if player.lyrics.isEmpty {
-                    emptyLyricsView
-                } else {
-                    linesList
+                if showsHeader {
+                    topHeader
+                        .allowsHitTesting(direction != .returning)
                 }
 
-                if isSelectingLines {
-                    selectionBar
-                } else {
-                    bottomSection
+                // 手势区保持不动，内容完全淡出后仍能继续拖动和松手。
+                ZStack {
+                    Color.clear
+                    Group {
+                        if player.lyrics.isEmpty {
+                            emptyLyricsView
+                        } else {
+                            linesList
+                        }
+                    }
+                    .opacity(contentOpacity)
+                    .offset(y: contentOffsetY)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .scrollDisabled(direction == .returning)
+                .contentShape(Rectangle())
+                .simultaneousGesture(returnGesture)
+                .onChange(of: dragActive) { _, active in
+                    if !active { cancelDrag() }
+                }
+                .onDisappear { cancelDrag() }
+
+                if showsBottom {
+                    Group {
+                        if isSelectingLines {
+                            selectionBar
+                        } else {
+                            bottomSection
+                        }
+                    }
+                    .opacity(bottomOpacity)
+                    .offset(y: bottomOffsetY)
+                    .allowsHitTesting(direction != .returning)
                 }
             }
-            .padding(.horizontal, isCompact ? 20 : 24)
-            .padding(.top, isCompact ? 6 : 10)
-            .padding(.bottom, isCompact ? 8 : 14)
+            .padding(.horizontal, showsHeader ? (isCompact ? 20 : 24) : 0)
+            .padding(.top, showsHeader ? (isCompact ? 6 : 10) : 0)
+            .padding(.bottom, showsBottom ? (isCompact ? 8 : 14) : 0)
             .frame(width: geo.size.width, height: geo.size.height)
             .foregroundStyle(.white)
             .background {
@@ -125,18 +167,19 @@ struct LyricsView: View {
                     Color.black.ignoresSafeArea()
                 }
             }
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 32).onEnded { gesture in
-                    let dx = gesture.translation.width
-                    let dy = gesture.translation.height
-                    // Horizontal right swipe above bottom transport returns to cover without conflicting with progress bar scrubbing
-                    if gesture.startLocation.y < horizontalSwipeZoneMaxY,
-                       dx > 56,
-                       abs(dx) > abs(dy) * 1.35 {
-                        handleBack()
-                    }
-                }
-            )
+        }
+        .onChange(of: isActive) { _, active in
+            if !active {
+                isSelectingLines = false
+                selectedLineIds.removeAll()
+            }
+        }
+        .onChange(of: showsHeader) { _, shows in
+            // 横屏没有选行栏，旋转过去时退出选行，避免卡在选行状态。
+            if !shows {
+                isSelectingLines = false
+                selectedLineIds.removeAll()
+            }
         }
         .sheet(isPresented: $showEditorSheet) { LyricsEditorSheet() }
         .sheet(isPresented: $showLocalTimerSheet) { SleepTimerSheet() }
@@ -156,6 +199,71 @@ struct LyricsView: View {
         }
     }
 
+    // 用全局位移采样，歌词自身的上移不参与方向判定。
+    private var returnGesture: some Gesture {
+        DragGesture(minimumDistance: 12, coordinateSpace: .global)
+            .updating($dragActive) { _, active, _ in active = true }
+            .onChanged { value in
+                guard !isSelectingLines, isActive, direction != .ignored else { return }
+                let dx = value.translation.width
+                let dy = abs(value.translation.height)
+                if direction == .undecided {
+                    // 纵向位移已明显但横向仍未占优时尽早放行给歌词滚动，
+                    // 避免 ScrollView 已起滚后再中途抢占导致列表跳动。
+                    if dy >= abs(dx) || dx < 0 || (dy > 24 && dx <= dy * 1.4) {
+                        direction = .ignored
+                        return
+                    }
+                    guard dx > dy * 1.4 else { return }
+                    direction = .returning
+                }
+                if let lastSample {
+                    let dt = value.time.timeIntervalSince(lastSample.time)
+                    if dt > 0 {
+                        velocityX = (value.location.x - lastSample.location.x) / CGFloat(dt)
+                    }
+                }
+                lastSample = value
+                onReturnDragChanged?(dx)
+            }
+            .onEnded { value in
+                defer { resetDrag() }
+                guard direction == .returning else { return }
+                // 拖动松手可能顺带触发行按钮，短暂抑制点按 seek。
+                suppressLineTapUntil = Date().addingTimeInterval(0.35)
+                let dx = value.translation.width
+                let recent = lastSample.map { value.time.timeIntervalSince($0.time) < 0.1 } ?? false
+                let speed = recent ? velocityX : 0
+                if let onReturnDragEnded {
+                    onReturnDragEnded(dx, speed)
+                } else if dx > 56 || speed > 450 {
+                    handleBack()
+                }
+            }
+    }
+
+    private func cancelDrag() {
+        // 系统中断手势时不会调用 onEnded，通知父视图回弹。
+        // 延迟一个 runloop 再判定：正常松手时 onEnded 会先 resetDrag，
+        // 避免 @GestureState 复位与 onEnded 的回调顺序差异误触发回弹。
+        guard direction == .returning else {
+            resetDrag()
+            return
+        }
+        DispatchQueue.main.async {
+            guard direction == .returning else { return }
+            suppressLineTapUntil = Date().addingTimeInterval(0.35)
+            onReturnDragEnded?(0, 0)
+            resetDrag()
+        }
+    }
+
+    private func resetDrag() {
+        direction = .undecided
+        lastSample = nil
+        velocityX = 0
+    }
+
     // MARK: - Top Header (Small Cover + Title/Artist + Menu)
 
     private var topHeader: some View {
@@ -167,6 +275,7 @@ struct LyricsView: View {
                 }
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.white)
+                .opacity(headerOpacity)
                 Spacer()
             } else {
                 Button { handleBack() } label: {
@@ -177,6 +286,9 @@ struct LyricsView: View {
                             cornerRadius: 10
                         )
                         .shadow(color: .black.opacity(0.32), radius: 8, y: 4)
+                        .opacity(coverOpacity)
+                        .transaction { $0.animation = nil }
+                        .heroAnchor(.lyricsSmall, cornerRadius: 10, shadowOpacity: 0.32, shadowRadius: 8, shadowY: 4)
 
                         VStack(alignment: .leading, spacing: 2) {
                             Text(player.currentSong.map { library.displaySong($0).title } ?? "")
@@ -188,6 +300,7 @@ struct LyricsView: View {
                                 .foregroundStyle(Color.white.opacity(0.72))
                                 .lineLimit(1)
                         }
+                        .opacity(headerOpacity)
                     }
                     .contentShape(Rectangle())
                 }
@@ -206,6 +319,7 @@ struct LyricsView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(library.isFavorite(song) ? "取消收藏" : "收藏")
+                    .opacity(headerOpacity)
                 }
 
                 Button {
@@ -219,6 +333,7 @@ struct LyricsView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("切换歌词显示模式，当前\(displayMode.displayName)")
+                .opacity(headerOpacity)
 
                 Menu {
                     lyricsMenuContent
@@ -230,6 +345,7 @@ struct LyricsView: View {
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel("歌词选项")
+                .opacity(headerOpacity)
                 .popover(isPresented: $showQuickPreferences, arrowEdge: .top) {
                     quickPreferencesPopover
                         .presentationCompactAdaptation(.popover)
@@ -241,7 +357,7 @@ struct LyricsView: View {
             DragGesture(minimumDistance: 24).onEnded { gesture in
                 let dx = gesture.translation.width
                 let dy = gesture.translation.height
-                if dy > 44 && dy > abs(dx) * 1.2 {
+                if !isSelectingLines && dy > 44 && dy > abs(dx) * 1.2 {
                     if dy > 110 {
                         handleDismissPlayer()
                     } else {
@@ -254,6 +370,11 @@ struct LyricsView: View {
 
     @ViewBuilder
     private var lyricsMenuContent: some View {
+        if onBackToCover != nil {
+            Button { handleBack() } label: {
+                Label("返回封面", systemImage: "chevron.left")
+            }
+        }
         Picker("显示模式", selection: $displayModeRaw) {
             ForEach(LyricDisplayMode.allCases) { mode in
                 Text(mode.displayName).tag(mode.rawValue)
@@ -344,6 +465,15 @@ struct LyricsView: View {
     // MARK: - Empty State
 
     private var emptyLyricsView: some View {
+        ViewThatFits(in: .vertical) {
+            emptyLyricsDetails
+            Button("暂无歌词 · 编辑与匹配歌词") { showEditorSheet = true }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+        }
+    }
+
+    private var emptyLyricsDetails: some View {
         VStack(spacing: 14) {
             Spacer()
             Image(systemName: "text.bubble")
@@ -352,7 +482,7 @@ struct LyricsView: View {
             Text("暂无歌词")
                 .font(.title3.weight(.semibold))
                 .foregroundStyle(Color.white.opacity(0.85))
-            Text("可点击右上角编辑或重新匹配歌词")
+            Text(showsHeader ? "可点击右上角编辑或重新匹配歌词" : "可编辑或重新匹配歌词")
                 .font(.subheadline)
                 .foregroundStyle(Color.white.opacity(0.55))
             Button("编辑与匹配歌词") { showEditorSheet = true }
@@ -376,6 +506,7 @@ struct LyricsView: View {
                         let active = player.currentLyricIndex == line.id
                         let selected = selectedLineIds.contains(line.id)
                         Button {
+                            guard direction != .returning, Date() >= suppressLineTapUntil else { return }
                             if isSelectingLines {
                                 toggleSelection(line.id)
                             } else {
@@ -434,8 +565,15 @@ struct LyricsView: View {
                     endPoint: .bottom
                 )
             )
+            .onChange(of: isActive) { _, active in
+                if active {
+                    withAnimation(nil) {
+                        proxy.scrollTo(player.currentLyricIndex ?? 0, anchor: .center)
+                    }
+                }
+            }
             .onChange(of: player.currentLyricIndex, initial: true) { oldIndex, newIndex in
-                guard !isSelectingLines else { return }
+                guard isActive, !isSelectingLines, direction != .returning else { return }
                 if oldIndex != nil && oldIndex != newIndex {
                     triggerSelectionHaptic()
                 }
@@ -555,18 +693,6 @@ struct LyricsView: View {
 
                     Spacer()
                 }
-
-                Button {
-                    openQueue()
-                } label: {
-                    Image(systemName: "music.note.list")
-                        .font(.system(size: isCompact ? 17 : 19, weight: .medium))
-                        .frame(width: 44, height: 40)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel("播放队列")
-
-                Spacer()
 
                 Button {
                     openAddToPlaylist()

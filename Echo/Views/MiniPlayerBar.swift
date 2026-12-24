@@ -2,8 +2,8 @@ import SwiftUI
 
 @MainActor
 struct MiniPlayerBar: View {
-    var coverNamespace: Namespace.ID? = nil
-    var isExpanded: Bool = false
+    var coverOpacity: Double = 1
+    var isAnchorActive: Bool = true
     var inBottomAccessory: Bool = false
     let onExpand: () -> Void
     @EnvironmentObject private var library: LibraryStore
@@ -81,11 +81,9 @@ struct MiniPlayerBar: View {
     private func artworkView(url: URL?) -> some View {
         let size: CGFloat = inBottomAccessory ? 36 : 44
         let cornerRadius: CGFloat = inBottomAccessory ? 8 : 10
-        if let ns = coverNamespace, !isExpanded {
-            SongArtworkView(url: url, size: size, cornerRadius: cornerRadius)
-                .matchedGeometryEffect(id: "sharedPlayerCover", in: ns)
-        } else {
-            SongArtworkView(url: url, size: size, cornerRadius: cornerRadius)
-        }
+        SongArtworkView(url: url, size: size, cornerRadius: cornerRadius)
+            .opacity(coverOpacity)
+            .transaction { $0.animation = nil }
+            .heroAnchor(.mini, cornerRadius: cornerRadius, active: isAnchorActive)
     }
 }

@@ -15,6 +15,48 @@ enum EchoGlassSettings {
     }
 }
 
+/// Centralized stroke modifier: 0pt in normal mode, 1pt for Increased Contrast,
+/// and 0.5pt subtle highlight for dark-mode glass surfaces. Always 0pt when Reduce Transparency is on.
+/// `darkGlassHighlight` is only for the pre-iOS 26 blur fallbacks that already had
+/// that highlight; native iOS 26 glass never had an explicit dark stroke.
+struct EchoAccessibilityStrokeModifier<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let darkGlassHighlight: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    private var strokeWidth: CGFloat {
+        if reduceTransparency {
+            return 0
+        }
+        let a11yWidth = EchoBorderTokens.strokeWidth(contrast: contrast, reduceTransparency: reduceTransparency)
+        if a11yWidth > 0 {
+            return a11yWidth
+        }
+        if darkGlassHighlight && colorScheme == .dark {
+            return 0.5
+        }
+        return 0
+    }
+
+    private var strokeColor: Color {
+        if contrast == .increased {
+            return EchoBorderTokens.strokeColor
+        }
+        return EchoBorderTokens.darkGlassHighlightColor
+    }
+
+    func body(content: Content) -> some View {
+        content.overlay {
+            if strokeWidth > 0 {
+                shape.strokeBorder(strokeColor, lineWidth: strokeWidth)
+            }
+        }
+    }
+}
+
 /// Wraps iOS 26 `GlassEffectContainer` with a transparent fallback for iOS 17–25,
 /// and disables glass/blur when Reduce Transparency is active.
 struct EchoGlassContainer<Content: View>: View {
@@ -52,10 +94,6 @@ struct EchoGlassModifier: ViewModifier {
     let isCapsule: Bool
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorScheme) private var colorScheme
-
-    private var borderColor: Color { EchoBorderTokens.glassBorderColor(for: colorScheme) }
-    private var borderWidth: CGFloat { EchoBorderTokens.glassBorderWidth(for: colorScheme) }
 
     @ViewBuilder
     func body(content: Content) -> some View {
@@ -65,20 +103,14 @@ struct EchoGlassModifier: ViewModifier {
                 if isCapsule {
                     content
                         .glassEffect(.regular, in: .capsule)
-                        .overlay {
-                            if colorScheme == .light {
-                                Capsule().strokeBorder(borderColor, lineWidth: borderWidth)
-                            }
-                        }
+                        .echoAccessibilityStroke(in: Capsule(), darkGlassHighlight: false)
                 } else {
                     content
                         .glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
-                        .overlay {
-                            if colorScheme == .light {
-                                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                                    .strokeBorder(borderColor, lineWidth: borderWidth)
-                            }
-                        }
+                        .echoAccessibilityStroke(
+                            in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous),
+                            darkGlassHighlight: false
+                        )
                 }
             } else {
                 blurFallback(content)
@@ -96,16 +128,13 @@ struct EchoGlassModifier: ViewModifier {
         if isCapsule {
             content
                 .background(.ultraThinMaterial, in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(borderColor, lineWidth: borderWidth)
-                )
+                .echoAccessibilityStroke(in: Capsule(), darkGlassHighlight: true)
         } else {
             content
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .strokeBorder(borderColor, lineWidth: borderWidth)
+                .echoAccessibilityStroke(
+                    in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous),
+                    darkGlassHighlight: true
                 )
         }
     }
@@ -114,18 +143,10 @@ struct EchoGlassModifier: ViewModifier {
     private func solidFallback(_ content: Content) -> some View {
         if isCapsule {
             content
-                .background(Color(.secondarySystemBackground), in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(borderColor, lineWidth: borderWidth)
-                )
+                .background(EchoSurfaceTokens.level1, in: Capsule())
         } else {
             content
-                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .strokeBorder(borderColor, lineWidth: borderWidth)
-                )
+                .background(EchoSurfaceTokens.level1, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         }
     }
 }
@@ -140,10 +161,6 @@ struct EchoGlassButtonCapsuleModifier: ViewModifier {
         colorScheme == .dark ? Color.black.opacity(0.55) : Color.primary.opacity(0.12)
     }
 
-    private var selectedBorderColor: Color { EchoBorderTokens.selectedGlassBorderColor(for: colorScheme) }
-    private var unselectedBorderColor: Color { EchoBorderTokens.pillBorderColor(for: colorScheme) }
-    private var borderWidth: CGFloat { EchoBorderTokens.glassBorderWidth(for: colorScheme) }
-
     @ViewBuilder
     func body(content: Content) -> some View {
         if !reduceTransparency {
@@ -152,19 +169,11 @@ struct EchoGlassButtonCapsuleModifier: ViewModifier {
                 if selected {
                     content
                         .glassEffect(.regular.tint(selectedTint).interactive(), in: .capsule)
-                        .overlay {
-                            if colorScheme == .light {
-                                Capsule().strokeBorder(selectedBorderColor, lineWidth: borderWidth)
-                            }
-                        }
+                        .echoAccessibilityStroke(in: Capsule(), darkGlassHighlight: false)
                 } else {
                     content
                         .glassEffect(.regular.interactive(), in: .capsule)
-                        .overlay {
-                            if colorScheme == .light {
-                                Capsule().strokeBorder(unselectedBorderColor, lineWidth: EchoBorderTokens.pillBorderWidth(for: colorScheme))
-                            }
-                        }
+                        .echoAccessibilityStroke(in: Capsule(), darkGlassHighlight: false)
                 }
             } else {
                 blurFallback(content)
@@ -183,20 +192,11 @@ struct EchoGlassButtonCapsuleModifier: ViewModifier {
             content
                 .background(.ultraThinMaterial, in: Capsule())
                 .background(selectedTint, in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(selectedBorderColor, lineWidth: borderWidth)
-                )
+                .echoAccessibilityStroke(in: Capsule(), darkGlassHighlight: true)
         } else {
             content
                 .background(.ultraThinMaterial.opacity(0.01), in: Capsule())
-                .overlay {
-                    let width = EchoBorderTokens.pillBorderWidth(for: colorScheme)
-                    if width > 0 {
-                        Capsule()
-                            .strokeBorder(unselectedBorderColor, lineWidth: width)
-                    }
-                }
+                .echoAccessibilityStroke(in: Capsule(), darkGlassHighlight: false)
         }
     }
 
@@ -208,28 +208,16 @@ struct EchoGlassButtonCapsuleModifier: ViewModifier {
                     colorScheme == .dark ? Color.black.opacity(0.65) : Color(.secondarySystemFill),
                     in: Capsule()
                 )
-                .overlay {
-                    if colorScheme == .light {
-                        Capsule().strokeBorder(selectedBorderColor, lineWidth: borderWidth)
-                    }
-                }
+                .background(EchoSurfaceTokens.level1, in: Capsule())
         } else {
             content
-                .overlay {
-                    if colorScheme == .light {
-                        Capsule().strokeBorder(unselectedBorderColor, lineWidth: EchoBorderTokens.pillBorderWidth(for: colorScheme))
-                    }
-                }
+                .background(EchoSurfaceTokens.level1, in: Capsule())
         }
     }
 }
 
 struct EchoInteractiveGlassCapsuleModifier: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorScheme) private var colorScheme
-
-    private var borderColor: Color { EchoBorderTokens.glassBorderColor(for: colorScheme) }
-    private var borderWidth: CGFloat { EchoBorderTokens.glassBorderWidth(for: colorScheme) }
 
     @ViewBuilder
     func body(content: Content) -> some View {
@@ -238,11 +226,7 @@ struct EchoInteractiveGlassCapsuleModifier: ViewModifier {
             if #available(iOS 26, *) {
                 content
                     .glassEffect(.regular.interactive(), in: .capsule)
-                    .overlay {
-                        if colorScheme == .light {
-                            Capsule().strokeBorder(borderColor, lineWidth: borderWidth)
-                        }
-                    }
+                    .echoAccessibilityStroke(in: Capsule(), darkGlassHighlight: false)
             } else {
                 blurFallback(content)
             }
@@ -257,19 +241,12 @@ struct EchoInteractiveGlassCapsuleModifier: ViewModifier {
     private func blurFallback(_ content: Content) -> some View {
         content
             .background(.ultraThinMaterial, in: Capsule())
-            .overlay(
-                Capsule()
-                    .strokeBorder(borderColor, lineWidth: borderWidth)
-            )
+            .echoAccessibilityStroke(in: Capsule(), darkGlassHighlight: true)
     }
 
     private func solidFallback(_ content: Content) -> some View {
         content
-            .background(Color(.secondarySystemBackground), in: Capsule())
-            .overlay(
-                Capsule()
-                    .strokeBorder(borderColor, lineWidth: borderWidth)
-            )
+            .background(EchoSurfaceTokens.level1, in: Capsule())
     }
 }
 
@@ -279,10 +256,6 @@ struct EchoTabHighlightGlassModifier<ID: Hashable & Sendable>: ViewModifier {
     let namespace: Namespace.ID
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorScheme) private var colorScheme
-
-    private var borderColor: Color { EchoBorderTokens.glassBorderColor(for: colorScheme) }
-    private var borderWidth: CGFloat { EchoBorderTokens.glassBorderWidth(for: colorScheme) }
 
     @ViewBuilder
     func body(content: Content) -> some View {
@@ -292,11 +265,7 @@ struct EchoTabHighlightGlassModifier<ID: Hashable & Sendable>: ViewModifier {
                 content
                     .glassEffect(.regular.tint(tint).interactive(), in: .capsule)
                     .glassEffectID(id, in: namespace)
-                    .overlay {
-                        if colorScheme == .light {
-                            Capsule().strokeBorder(borderColor, lineWidth: borderWidth)
-                        }
-                    }
+                    .echoAccessibilityStroke(in: Capsule(), darkGlassHighlight: false)
             } else {
                 blurFallback(content)
             }
@@ -312,81 +281,84 @@ struct EchoTabHighlightGlassModifier<ID: Hashable & Sendable>: ViewModifier {
         content
             .background(.thinMaterial, in: Capsule())
             .background(tint, in: Capsule())
-            .overlay(
-                Capsule()
-                    .strokeBorder(borderColor, lineWidth: borderWidth)
-            )
+            .echoAccessibilityStroke(in: Capsule(), darkGlassHighlight: true)
     }
 
     private func solidFallback(_ content: Content) -> some View {
         content
             .background(tint, in: Capsule())
-            .background(Color(.secondarySystemFill), in: Capsule())
-            .overlay(
-                Capsule()
-                    .strokeBorder(borderColor, lineWidth: borderWidth)
+            .background(EchoSurfaceTokens.level1, in: Capsule())
+    }
+}
+
+struct EchoCardSurfaceModifier: ViewModifier {
+    let cornerRadius: CGFloat
+    let coverActive: Bool
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content
+            .background(
+                EchoSurfaceTokens.card(coverActive: coverActive, reduceTransparency: reduceTransparency),
+                in: shape
             )
+            .echoAccessibilityStroke(in: shape)
     }
 }
 
-struct EchoCardBorderModifier: ViewModifier {
-    let cornerRadius: CGFloat
-    @Environment(\.colorScheme) private var colorScheme
+/// Borderless color-difference capsule button style (replaces `.bordered`).
+struct EchoBorderlessCapsuleButtonStyle: ButtonStyle {
+    @EnvironmentObject private var theme: ThemeManager
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.controlSize) private var controlSize
 
-    func body(content: Content) -> some View {
-        content.overlay {
-            let width = EchoBorderTokens.cardBorderWidth(for: colorScheme)
-            if width > 0 {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(EchoBorderTokens.cardBorderColor(for: colorScheme), lineWidth: width)
-            }
+    private var horizontalPadding: CGFloat {
+        switch controlSize {
+        case .mini: return 8
+        case .small: return 10
+        case .large: return 18
+        default: return 14
         }
+    }
+
+    private var verticalPadding: CGFloat {
+        switch controlSize {
+        case .mini: return 4
+        case .small: return 5
+        case .large: return 11
+        default: return 8
+        }
+    }
+
+    func makeBody(configuration: Configuration) -> some View {
+        let palette = theme.activePalette
+        configuration.label
+            .padding(.horizontal, horizontalPadding)
+            .padding(.vertical, verticalPadding)
+            .foregroundStyle(EchoSurfaceTokens.selectedForeground(palette: palette))
+            .background(EchoSurfaceTokens.selectedBackground(palette: palette), in: Capsule())
+            .echoAccessibilityStroke(in: Capsule())
+            .contentShape(Capsule())
+            .opacity(!isEnabled ? 0.45 : (configuration.isPressed ? 0.72 : 1.0))
     }
 }
 
-struct EchoPillBorderModifier: ViewModifier {
-    let selected: Bool
-    let accent: Color?
-    @Environment(\.colorScheme) private var colorScheme
-
-    private var borderColor: Color {
-        if selected, let accent {
-            return EchoBorderTokens.selectedPillBorderColor(accent: accent, colorScheme: colorScheme)
-        }
-        return EchoBorderTokens.pillBorderColor(for: colorScheme)
-    }
-
-    func body(content: Content) -> some View {
-        content.overlay {
-            let width = EchoBorderTokens.pillBorderWidth(for: colorScheme)
-            if width > 0 {
-                Capsule()
-                    .strokeBorder(borderColor, lineWidth: width)
-            }
-        }
-    }
-}
-
-struct EchoSegmentedBorderModifier: ViewModifier {
-    let cornerRadius: CGFloat
-    let isThumb: Bool
-    @Environment(\.colorScheme) private var colorScheme
-
-    func body(content: Content) -> some View {
-        content.overlay {
-            let width = EchoBorderTokens.cardBorderWidth(for: colorScheme)
-            if width > 0 {
-                let color = isThumb
-                    ? EchoBorderTokens.segmentedThumbBorderColor(for: colorScheme)
-                    : EchoBorderTokens.segmentedTrackBorderColor(for: colorScheme)
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(color, lineWidth: width)
-            }
-        }
+extension ButtonStyle where Self == EchoBorderlessCapsuleButtonStyle {
+    static var echoBorderlessCapsule: EchoBorderlessCapsuleButtonStyle {
+        EchoBorderlessCapsuleButtonStyle()
     }
 }
 
 extension View {
+    func echoAccessibilityStroke<S: InsettableShape>(
+        in shape: S,
+        darkGlassHighlight: Bool = false
+    ) -> some View {
+        modifier(EchoAccessibilityStrokeModifier(shape: shape, darkGlassHighlight: darkGlassHighlight))
+    }
+
     func echoGlass(cornerRadius: CGFloat = 20) -> some View {
         modifier(EchoGlassModifier(cornerRadius: cornerRadius, isCapsule: false))
     }
@@ -411,19 +383,7 @@ extension View {
         modifier(EchoGlassButtonCapsuleModifier(selected: selected))
     }
 
-    func echoCardBorder(cornerRadius: CGFloat = 14) -> some View {
-        modifier(EchoCardBorderModifier(cornerRadius: cornerRadius))
-    }
-
-    func echoPillBorder(selected: Bool = false, accent: Color? = nil) -> some View {
-        modifier(EchoPillBorderModifier(selected: selected, accent: accent))
-    }
-
-    func echoSegmentedTrackBorder(cornerRadius: CGFloat = 12) -> some View {
-        modifier(EchoSegmentedBorderModifier(cornerRadius: cornerRadius, isThumb: false))
-    }
-
-    func echoSegmentedThumbBorder(cornerRadius: CGFloat = 10) -> some View {
-        modifier(EchoSegmentedBorderModifier(cornerRadius: cornerRadius, isThumb: true))
+    func echoCardSurface(cornerRadius: CGFloat = 14, coverActive: Bool) -> some View {
+        modifier(EchoCardSurfaceModifier(cornerRadius: cornerRadius, coverActive: coverActive))
     }
 }

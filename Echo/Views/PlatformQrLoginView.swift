@@ -122,7 +122,7 @@ struct PlatformQrLoginSheet: View {
                     } label: {
                         Label("重新获取二维码", systemImage: "arrow.clockwise")
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.echoBorderlessCapsule)
                     .disabled(isLoading)
                 }
 

@@ -233,6 +233,37 @@ enum ThemeColorHelper {
         )
     }
 
+    /// Opaque selected-capsule container for derived palettes: the seed blended
+    /// at 22% over the card surface (white in light, #1C1C1E in dark). Unlike a
+    /// translucent `seed.opacity(0.22)`, the result does not depend on whatever
+    /// is behind the capsule, so the fallback `onPrimaryContainer` foreground
+    /// keeps its contrast and Reduce Transparency is honored.
+    static func opaquePrimaryContainer(seed: Color) -> Color {
+        Color(uiColor: UIColor { traits in
+            let base: UIColor = traits.userInterfaceStyle == .dark
+                ? UIColor(red: 28.0 / 255.0, green: 28.0 / 255.0, blue: 30.0 / 255.0, alpha: 1)
+                : .white
+            let resolved = UIColor(seed).resolvedColor(with: traits)
+            var sr: CGFloat = 0
+            var sg: CGFloat = 0
+            var sb: CGFloat = 0
+            var br: CGFloat = 0
+            var bg: CGFloat = 0
+            var bb: CGFloat = 0
+            guard resolved.getRed(&sr, green: &sg, blue: &sb, alpha: nil),
+                  base.getRed(&br, green: &bg, blue: &bb, alpha: nil) else {
+                return base
+            }
+            let t: CGFloat = 0.22
+            return UIColor(
+                red: sr * t + br * (1 - t),
+                green: sg * t + bg * (1 - t),
+                blue: sb * t + bb * (1 - t),
+                alpha: 1
+            )
+        })
+    }
+
     static func derivedPalette(fromHex hex: String, fallback: PlatformPalette) -> PlatformPalette {
         guard let rgb = parseHexRGB(hex) else { return fallback }
         let seed = Color(red: rgb.r, green: rgb.g, blue: rgb.b)
@@ -243,7 +274,7 @@ enum ThemeColorHelper {
             onSurface: fallback.onSurface,
             onSurfaceVariant: fallback.onSurfaceVariant,
             surfaceContainerLow: fallback.surfaceContainerLow,
-            primaryContainer: seed.opacity(0.22),
+            primaryContainer: opaquePrimaryContainer(seed: seed),
             onPrimaryContainer: fallback.onPrimaryContainer,
             surfaceContainerHigh: fallback.surfaceContainerHigh,
             secondaryContainer: seed.opacity(0.16),
@@ -265,7 +296,7 @@ enum ThemeColorHelper {
             onSurface: fallback.onSurface,
             onSurfaceVariant: fallback.onSurfaceVariant,
             surfaceContainerLow: fallback.surfaceContainerLow,
-            primaryContainer: primary.opacity(0.22),
+            primaryContainer: opaquePrimaryContainer(seed: primary),
             onPrimaryContainer: fallback.onPrimaryContainer,
             surfaceContainerHigh: fallback.surfaceContainerHigh,
             secondaryContainer: secondary.opacity(0.18),
@@ -368,52 +399,62 @@ final class ThemeManager: ObservableObject {
     }
 }
 
-/// Centralized light-mode border & outline tokens for controls, cards, pills, and glass surfaces.
-/// Dark mode stays at original subtle values (or clear where previously unbordered).
+/// Centralized surface hierarchy tokens: separates surfaces by color difference instead of gray borders.
+enum EchoSurfaceTokens {
+    /// Page background: light #F2F3F5; dark keeps the system grouped background
+    /// (including its elevated-sheet variant) so dark mode is unchanged.
+    static let level0: Color = Color(uiColor: UIColor { traits in
+        if traits.userInterfaceStyle == .dark {
+            return UIColor.systemGroupedBackground.resolvedColor(with: traits)
+        }
+        return UIColor(red: 0xF2 / 255.0, green: 0xF3 / 255.0, blue: 0xF5 / 255.0, alpha: 1)
+    })
+
+    /// Elevated cards and unselected capsules: white in light mode, #1C1C1E in dark mode.
+    static let level1: Color = Color(.secondarySystemGroupedBackground)
+
+    /// Nested surfaces and segment tracks.
+    static let level2: Color = Color(.tertiarySystemFill)
+
+    static func selectedBackground(palette: PlatformPalette) -> Color {
+        palette.primaryContainer
+    }
+
+    static func selectedForeground(palette: PlatformPalette) -> Color {
+        palette.onPrimaryContainer
+    }
+
+    /// Card fill: opaque level1 normally or with Reduce Transparency. Over cover
+    /// gradients only light mode goes translucent; dark stays opaque level1 so
+    /// dark mode matches the pre-border-removal appearance.
+    static func card(coverActive: Bool, reduceTransparency: Bool) -> Color {
+        if reduceTransparency || !coverActive {
+            return level1
+        }
+        return Color(uiColor: UIColor { traits in
+            if traits.userInterfaceStyle == .dark {
+                return UIColor.secondarySystemGroupedBackground.resolvedColor(with: traits)
+            } else {
+                return UIColor(white: 1.0, alpha: 0.84)
+            }
+        })
+    }
+
+    /// Unselected capsule / chip fill: matches card surface hierarchy.
+    static func unselectedCapsule(coverActive: Bool, reduceTransparency: Bool) -> Color {
+        card(coverActive: coverActive, reduceTransparency: reduceTransparency)
+    }
+}
+
+/// Accessibility-only border tokens. Normal mode uses 0pt stroke (surfaces separated by color difference).
 enum EchoBorderTokens {
-    /// Glass capsules & cards (mini-player, search bar, full-player pills, glass cards).
-    static func glassBorderColor(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .light ? Color.primary.opacity(0.20) : Color.primary.opacity(0.08)
-    }
+    static let strokeColor: Color = Color.primary.opacity(0.35)
+    static let darkGlassHighlightColor: Color = Color.primary.opacity(0.08)
 
-    static func glassBorderWidth(for colorScheme: ColorScheme) -> CGFloat {
-        colorScheme == .light ? 1.0 : 0.5
-    }
-
-    /// Selected glass button capsule.
-    static func selectedGlassBorderColor(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .light ? Color.primary.opacity(0.24) : Color.primary.opacity(0.10)
-    }
-
-    /// Standard grouped cards (Mine cards, Discover cards, Search result cards).
-    static func cardBorderColor(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .light ? Color.primary.opacity(0.14) : Color.clear
-    }
-
-    static func cardBorderWidth(for colorScheme: ColorScheme) -> CGFloat {
-        colorScheme == .light ? 0.8 : 0
-    }
-
-    /// Unselected pills / chips / history tags / local search pill.
-    static func pillBorderColor(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .light ? Color.primary.opacity(0.18) : Color.clear
-    }
-
-    static func pillBorderWidth(for colorScheme: ColorScheme) -> CGFloat {
-        colorScheme == .light ? 0.9 : 0
-    }
-
-    /// Selected pills / chips (respects accent & cover-color theme).
-    static func selectedPillBorderColor(accent: Color, colorScheme: ColorScheme) -> Color {
-        colorScheme == .light ? accent.opacity(0.40) : Color.clear
-    }
-
-    /// Segmented control track & selected thumb.
-    static func segmentedTrackBorderColor(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .light ? Color.primary.opacity(0.16) : Color.clear
-    }
-
-    static func segmentedThumbBorderColor(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .light ? Color.primary.opacity(0.14) : Color.clear
+    static func strokeWidth(contrast: ColorSchemeContrast, reduceTransparency: Bool) -> CGFloat {
+        if reduceTransparency {
+            return 0
+        }
+        return contrast == .increased ? 1.0 : 0
     }
 }
