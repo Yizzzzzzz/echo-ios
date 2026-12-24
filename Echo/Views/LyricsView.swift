@@ -86,7 +86,7 @@ struct LyricsView: View {
                                 Text(displayMode.shortName)
                                     .font(.caption.weight(.bold))
                                     .frame(width: 28, height: 28)
-                                    .background(theme.current.accentColor.opacity(0.16), in: Circle())
+                                    .background(theme.accentColor.opacity(0.16), in: Circle())
                             }
                             .accessibilityLabel("切换歌词显示模式，当前\(displayMode.displayName)")
 
@@ -158,7 +158,7 @@ struct LyricsView: View {
                         songArtist: display.artist,
                         coverURL: song.coverURL,
                         selectedLines: selectedLines,
-                        accentColor: theme.current.accentColor
+                        accentColor: theme.accentColor
                     )
                 }
             }
@@ -185,7 +185,7 @@ struct LyricsView: View {
                             HStack(spacing: 12) {
                                 if isSelectingLines {
                                     Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                                        .foregroundStyle(selected ? theme.current.accentColor : .secondary)
+                                        .foregroundStyle(selected ? theme.accentColor : .secondary)
                                         .font(.title3)
                                 }
                                 VStack(spacing: 6) {
@@ -197,7 +197,7 @@ struct LyricsView: View {
                                     if let secondary = secondaryLineText(for: line), !secondary.isEmpty {
                                         Text(secondary)
                                             .font(.system(size: translationFontSize, weight: .regular))
-                                            .foregroundStyle(active ? theme.current.accentColor.opacity(0.85) : .secondary)
+                                            .foregroundStyle(active ? theme.accentColor.opacity(0.85) : .secondary)
                                             .multilineTextAlignment(isSelectingLines ? .leading : .center)
                                             .frame(maxWidth: .infinity, alignment: isSelectingLines ? .leading : .center)
                                     }
@@ -210,7 +210,7 @@ struct LyricsView: View {
                             .padding(.horizontal, isSelectingLines ? 12 : 0)
                             .background(
                                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .fill(selected ? theme.current.accentColor.opacity(0.12) : .clear)
+                                    .fill(selected ? theme.accentColor.opacity(0.12) : .clear)
                             )
                             .contentShape(Rectangle())
                         }
@@ -247,7 +247,7 @@ struct LyricsView: View {
         guard active else {
             return Text(primaryString).foregroundColor(.secondary)
         }
-        let accent = theme.current.accentColor
+        let accent = theme.accentColor
         guard (displayMode == .original || displayMode == .bilingual), !line.words.isEmpty else {
             return Text(primaryString).foregroundColor(accent)
         }

@@ -253,7 +253,7 @@ struct FloatingLyricsSettingsView: View {
 
                     Text("这是应用内浮词实时预览效果")
                         .font(.system(size: fontSize, weight: .semibold))
-                        .foregroundStyle(colorPreset.resolvedColor(accent: theme.current.accentColor))
+                        .foregroundStyle(colorPreset.resolvedColor(accent: theme.accentColor))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
                         .background(

@@ -7,6 +7,7 @@ struct MiniPlayerBar: View {
     let onExpand: () -> Void
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var theme: ThemeManager
 
     var body: some View {
         if let song = player.currentSong {
@@ -43,7 +44,7 @@ struct MiniPlayerBar: View {
                 Button(action: player.togglePlayPause) {
                     Image(systemName: player.isPlaying || player.isLoading ? "pause.fill" : "play.fill")
                         .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(theme.coverPalette != nil ? theme.accentColor : .primary)
                         .frame(width: 40, height: 40)
                         .contentShape(Circle())
                 }

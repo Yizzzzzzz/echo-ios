@@ -11,10 +11,16 @@ struct EchoApp: App {
     @StateObject private var downloadStore = DownloadStore()
     @StateObject private var localMusicStore = LocalMusicStore()
     @ObservedObject private var safeModeManager = CrashAndSafeModeManager.shared
+    @ObservedObject private var coverColor = CoverColorStore.shared
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
     @State private var didRunAutoUpdateCheck = false
     @State private var availableUpdate: UpdateReleaseInfo?
+
+    private var currentCoverURL: URL? {
+        guard let song = playerManager.currentSong else { return nil }
+        return libraryStore.displaySong(song).coverURL
+    }
 
     var body: some Scene {
         WindowGroup {
@@ -43,6 +49,16 @@ struct EchoApp: App {
                     LogStore.shared.log("Echo 启动完成", level: .info, category: "App")
                     runAutoUpdateCheckIfNeeded()
                     CloudSyncAutoSync.shared.syncIfConfigured(library: libraryStore)
+                }
+                coverColor.update(coverURL: currentCoverURL)
+                themeManager.coverPalette = coverColor.palette
+            }
+            .onChange(of: currentCoverURL) { _, newURL in
+                coverColor.update(coverURL: newURL)
+            }
+            .onChange(of: coverColor.palette) { _, newPalette in
+                withAnimation(.easeInOut(duration: 0.6)) {
+                    themeManager.coverPalette = newPalette
                 }
             }
             .onChange(of: scenePhase) { _, phase in
@@ -282,7 +298,7 @@ private struct MainTabView: View {
                     }
                 }
         }
-        .background(Color(.systemGroupedBackground).ignoresSafeArea())
+        .background((theme.coverPalette != nil ? Color.clear : Color(.systemGroupedBackground)).ignoresSafeArea())
     }
 
     private var tabContent: some View {
@@ -318,8 +334,12 @@ private struct MainTabView: View {
     }
 
     private var floatingCapsuleBar: some View {
-        let selectedFill = colorScheme == .dark ? Color.white.opacity(0.9) : Color.black.opacity(0.85)
-        let selectedForeground: Color = colorScheme == .dark ? .black : .white
+        let selectedTint: Color = {
+            if let cover = theme.coverPalette {
+                return cover.primary.opacity(colorScheme == .dark ? 0.18 : 0.14)
+            }
+            return colorScheme == .dark ? Color.white.opacity(0.16) : Color.primary.opacity(0.10)
+        }()
         let tabsList = visibleTabs
         let tabCount = max(tabsList.count, 1)
         let maxVisibleIndex = Double(max(tabCount - 1, 0))
@@ -386,17 +406,17 @@ private struct MainTabView: View {
                 }
             }
 
-        return EchoGlassContainer(spacing: 0) {
+        return EchoGlassContainer(spacing: 8) {
             ZStack(alignment: .leading) {
                 if segmentWidth > 0 && pillHeight > 0 {
                     Color.clear
                         .frame(width: segmentWidth, height: pillHeight)
                         .echoTabHighlightGlass(
-                            tint: selectedFill,
+                            tint: selectedTint,
                             id: "tabHighlight",
                             namespace: tabGlassNamespace
                         )
-                        .scaleEffect(isPressingTabBar ? 1.06 : 1.0)
+                        .scaleEffect(isPressingTabBar ? 1.08 : 1.0)
                         .offset(x: CGFloat(continuousPos) * segmentWidth)
                         .animation(.spring(response: 0.35, dampingFraction: 0.78), value: selectedVisiblePosition)
                         .allowsHitTesting(false)
@@ -411,7 +431,7 @@ private struct MainTabView: View {
                             Text(item.title)
                                 .font(.caption2.weight(active ? .semibold : .medium))
                         }
-                        .foregroundStyle(active ? selectedForeground : Color.secondary)
+                        .foregroundStyle(active ? Color.primary : Color.secondary)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
                         .contentShape(Rectangle())

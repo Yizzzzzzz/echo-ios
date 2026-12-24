@@ -123,10 +123,10 @@ struct SearchView: View {
                                 .font(.caption.weight(.semibold))
                         }
                         .font(.subheadline)
-                        .foregroundStyle(theme.current.accentColor)
+                        .foregroundStyle(theme.accentColor)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
-                        .background(theme.current.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .background(theme.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .padding(.horizontal)
                         .padding(.bottom, 8)
                     }
@@ -165,7 +165,7 @@ struct SearchView: View {
                 }
                 .scrollDismissesKeyboard(.immediately)
             }
-            .background(Color(.systemGroupedBackground))
+            .background(theme.coverPalette != nil ? Color.clear : Color(.systemGroupedBackground))
             .navigationTitle("搜索")
             .navigationBarTitleDisplayMode(.large)
             .navigationDestination(item: $linkDestination) { dest in
@@ -238,9 +238,9 @@ struct SearchView: View {
                         Label(cat.label(for: selectedPlatform), systemImage: cat.systemImage)
                             .padding(.horizontal, 12)
                             .frame(height: 30)
-                            .foregroundStyle(isSelected ? theme.current.accentColor : .secondary)
+                            .foregroundStyle(isSelected ? theme.accentColor : .secondary)
                             .background(
-                                isSelected ? theme.current.accentColor.opacity(0.14) : Color(.secondarySystemFill),
+                                isSelected ? theme.accentColor.opacity(0.14) : Color(.secondarySystemFill),
                                 in: Capsule()
                             )
                     }

@@ -134,10 +134,6 @@ struct FullPlayerView: View {
             if keepScreenOn {
                 UIApplication.shared.isIdleTimerDisabled = true
             }
-            coverColor.update(coverURL: displayedCoverURL)
-        }
-        .onChange(of: displayedCoverURL) { _, newURL in
-            coverColor.update(coverURL: newURL)
         }
         .onChange(of: keepScreenOn) { _, newValue in
             UIApplication.shared.isIdleTimerDisabled = newValue
@@ -580,13 +576,13 @@ struct PlayQueueSheet: View {
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(library.displaySong(song).title)
-                                        .foregroundStyle(song.id == player.currentSong?.id ? theme.current.accentColor : .primary)
+                                        .foregroundStyle(song.id == player.currentSong?.id ? theme.accentColor : .primary)
                                     Text(library.displaySong(song).artist)
                                         .font(.caption).foregroundStyle(.secondary)
                                 }.lineLimit(1)
                                 Spacer()
                                 if song.id == player.currentSong?.id {
-                                    Image(systemName: "waveform").foregroundStyle(theme.current.accentColor)
+                                    Image(systemName: "waveform").foregroundStyle(theme.accentColor)
                                 }
                             }.contentShape(Rectangle())
                         }
@@ -655,7 +651,7 @@ private struct SourceSwitchSheet: View {
                                 Spacer()
                                 if currentFixed == source {
                                     Image(systemName: "checkmark")
-                                        .foregroundStyle(theme.current.accentColor)
+                                        .foregroundStyle(theme.accentColor)
                                 }
                             }
                         }

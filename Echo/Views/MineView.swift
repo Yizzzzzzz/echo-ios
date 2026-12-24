@@ -22,6 +22,7 @@ private enum MineRoute: Hashable {
 @MainActor
 struct MineView: View {
     @EnvironmentObject private var library: LibraryStore
+    @EnvironmentObject private var localMusic: LocalMusicStore
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var theme: ThemeManager
     @ObservedObject private var credentials = PlatformCredentialStore.shared
@@ -43,6 +44,7 @@ struct MineView: View {
     @State private var route: MineRoute?
     @State private var category = "本地"
     @State private var localSubTab = "歌单"
+    @State private var localSearchQuery = ""
     @State private var favSubTab = "歌单"
     @State private var neteaseSubTab = "歌单"
     @State private var creating = false
@@ -154,12 +156,14 @@ struct MineView: View {
         PlayStatsAggregator.uniqueSongCount(events: eventStore.events, legacyPlayCounts: library.playCounts)
     }
 
+    private var totalEstimatedMinutes: Int {
+        let totalSeconds = eventStore.events.reduce(0.0) { $0 + max(0, $1.estimatedDuration) }
+        return Int((totalSeconds / 60.0).rounded())
+    }
+
     private func profileSubtitle(for profile: ResolvedProfile) -> String {
-        if totalPlays > 0 {
-            return "累计播放 \(totalPlays) 次 · \(uniquePlayedSongs) 首歌曲"
-        }
-        if let platform = profile.platform {
-            return "已登录 \(platformStorageKey(platform))"
+        if uniquePlayedSongs > 0 || totalEstimatedMinutes > 0 || profile.platform != nil {
+            return "听过 \(uniquePlayedSongs) 首 · \(totalEstimatedMinutes) 分钟"
         }
         return "登录平台账号以同步歌单"
     }
@@ -167,7 +171,7 @@ struct MineView: View {
     private var allLibrarySongs: [Song] {
         var seen = Set<String>()
         var result: [Song] = []
-        for song in library.favorites + library.playlists.flatMap(\.songs) {
+        for song in library.favorites + library.playlists.flatMap(\.songs) + localMusic.songs {
             if seen.insert(song.id).inserted {
                 result.append(song)
             }
@@ -205,28 +209,42 @@ struct MineView: View {
                     .padding(.bottom, 120)
                 }
             }
-            .background(Color(.systemGroupedBackground))
+            .background(theme.coverPalette != nil ? Color.clear : Color(.systemGroupedBackground))
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
             .navigationDestination(item: $route) { destination in
                 destinationView(for: destination)
             }
             .toolbar {
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
-                        route = .stats
-                    } label: {
-                        Image(systemName: "chart.bar.fill")
+                #if compiler(>=6.2)
+                if #available(iOS 26, *) {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            route = .stats
+                        } label: {
+                            Image(systemName: "chart.bar")
+                                .foregroundStyle(.primary)
+                        }
+                        .accessibilityLabel("播放统计")
                     }
-                    .accessibilityLabel("播放统计")
+                    .sharedBackgroundVisibility(.hidden)
 
-                    Button {
-                        route = .settings
-                    } label: {
-                        Image(systemName: "gearshape")
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            route = .settings
+                        } label: {
+                            Image(systemName: "gearshape")
+                                .foregroundStyle(.primary)
+                        }
+                        .accessibilityLabel("设置")
                     }
-                    .accessibilityLabel("设置")
+                    .sharedBackgroundVisibility(.hidden)
+                } else {
+                    legacyToolbarItems
                 }
+                #else
+                legacyToolbarItems
+                #endif
             }
             .alert("新建歌单", isPresented: $creating) {
                 TextField("输入歌单名称", text: $newPlaylistName)
@@ -345,6 +363,31 @@ struct MineView: View {
         }
     }
 
+    // MARK: - Toolbar
+
+    @ToolbarContentBuilder
+    private var legacyToolbarItems: some ToolbarContent {
+        ToolbarItem(placement: .topBarTrailing) {
+            Button {
+                route = .stats
+            } label: {
+                Image(systemName: "chart.bar")
+                    .foregroundStyle(.primary)
+            }
+            .accessibilityLabel("播放统计")
+        }
+
+        ToolbarItem(placement: .topBarTrailing) {
+            Button {
+                route = .settings
+            } label: {
+                Image(systemName: "gearshape")
+                    .foregroundStyle(.primary)
+            }
+            .accessibilityLabel("设置")
+        }
+    }
+
     // MARK: - Destination Routing
 
     @ViewBuilder
@@ -375,8 +418,18 @@ struct MineView: View {
         case .playlist(let id):
             PlaylistDetailView(playlistId: id)
         case .deleted:
-            List(deleted) { entry in
-                Button("恢复「\(entry.playlist.name)」") { library.rollback(entry) }
+            List {
+                if deleted.isEmpty {
+                    ContentUnavailableView(
+                        "暂无操作记录",
+                        systemImage: "clock.arrow.circlepath",
+                        description: Text("删除的歌单会显示在这里以便恢复")
+                    )
+                } else {
+                    ForEach(deleted) { entry in
+                        Button("恢复「\(entry.playlist.name)」") { library.rollback(entry) }
+                    }
+                }
             }
             .listStyle(.insetGrouped)
             .navigationTitle("已删除的歌单")
@@ -473,7 +526,7 @@ struct MineView: View {
                 Circle()
                     .fill(
                         LinearGradient(
-                            colors: [theme.current.accentColor, theme.current.accentColor.opacity(0.65)],
+                            colors: [theme.accentColor, theme.accentColor.opacity(0.65)],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         )
@@ -486,44 +539,34 @@ struct MineView: View {
         }
     }
 
-    private var pinnedShortcuts: [MineShortcut] {
-        MineShortcut.decode(from: pinnedShortcutsRaw)
+    private struct PrimaryShortcutItem: Identifiable {
+        let shortcut: MineShortcut
+        let title: String
+        let systemImage: String
+        var id: MineShortcut { shortcut }
     }
 
-    private var orderedShortcuts: [MineShortcut] {
-        let pinned = pinnedShortcuts
-        let pinnedSet = Set(pinned)
-        let unpinned = MineShortcut.allCases.filter { !pinnedSet.contains($0) }
-        return pinned + unpinned
-    }
-
-    private func togglePin(for shortcut: MineShortcut) {
-        var current = pinnedShortcuts
-        if let idx = current.firstIndex(of: shortcut) {
-            current.remove(at: idx)
-        } else {
-            guard current.count < 8 else { return }
-            current.insert(shortcut, at: 0)
-        }
-        pinnedShortcutsRaw = MineShortcut.encode(current)
-        EchoHaptics.impact(.light)
+    private var primaryShortcuts: [PrimaryShortcutItem] {
+        [
+            PrimaryShortcutItem(shortcut: .favorites, title: "我喜欢", systemImage: "heart.fill"),
+            PrimaryShortcutItem(shortcut: .downloads, title: "下载", systemImage: "arrow.down.to.line"),
+            PrimaryShortcutItem(shortcut: .local, title: "本地", systemImage: "folder.fill"),
+            PrimaryShortcutItem(shortcut: .sources, title: "音源", systemImage: "waveform")
+        ]
     }
 
     private func shortcutsSection(scrollProxy: ScrollViewProxy) -> some View {
-        let pinnedSet = Set(pinnedShortcuts)
-        let items = orderedShortcuts
         let columns = Array(repeating: GridItem(.flexible(), spacing: 10), count: 4)
         return LazyVGrid(columns: columns, spacing: 10) {
-            ForEach(items) { item in
-                let isPinned = pinnedSet.contains(item)
+            ForEach(primaryShortcuts) { item in
                 Button {
-                    if item == .local {
+                    if item.shortcut == .local {
                         category = "本地"
                         withAnimation(.easeInOut(duration: 0.2)) {
                             scrollProxy.scrollTo("mine_category_anchor", anchor: .top)
                         }
                     } else {
-                        route = .shortcut(item)
+                        route = .shortcut(item.shortcut)
                     }
                 } label: {
                     VStack(spacing: 6) {
@@ -539,25 +582,8 @@ struct MineView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 14)
                     .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(alignment: .topTrailing) {
-                        if isPinned {
-                            Image(systemName: "pin.fill")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(theme.accentColor.opacity(0.85))
-                                .padding(6)
-                        }
-                    }
                 }
                 .buttonStyle(.plain)
-                .contextMenu {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            togglePin(for: item)
-                        }
-                    } label: {
-                        Label(isPinned ? "取消置顶" : "置顶到最前", systemImage: isPinned ? "pin.slash" : "pin")
-                    }
-                }
             }
         }
         .padding(.horizontal, 16)
@@ -591,15 +617,16 @@ struct MineView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("最近播放")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(.primary)
                 Spacer()
-                Button("全部") {
+                Button("全部 >") {
                     route = .recentAll
                 }
-                .font(.caption.weight(.medium))
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 20)
+            .padding(.horizontal, 16)
 
             SongStrip(songs: library.recentlyPlayed)
         }
@@ -637,55 +664,132 @@ struct MineView: View {
         }
     }
 
+    private var trimmedLocalQuery: String {
+        localSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func songsMatchLocalQuery(_ songs: [Song], query: String) -> Bool {
+        songs.contains { song in
+            let displayed = library.displaySong(song)
+            return displayed.title.localizedCaseInsensitiveContains(query)
+                || displayed.artist.localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    private var showFavoritesInLocal: Bool {
+        let q = trimmedLocalQuery
+        guard !q.isEmpty else { return true }
+        return "我喜欢的音乐".localizedCaseInsensitiveContains(q)
+            || "我喜欢".localizedCaseInsensitiveContains(q)
+            || songsMatchLocalQuery(library.favorites, query: q)
+    }
+
+    private var filteredLocalPlaylists: [UserPlaylist] {
+        let q = trimmedLocalQuery
+        guard !q.isEmpty else { return library.playlists }
+        return library.playlists.filter { list in
+            list.name.localizedCaseInsensitiveContains(q)
+                || songsMatchLocalQuery(list.songs, query: q)
+        }
+    }
+
+    private var showLocalFilesInLocal: Bool {
+        let q = trimmedLocalQuery
+        guard !q.isEmpty else { return true }
+        return "本地文件".localizedCaseInsensitiveContains(q)
+            || "本地音乐".localizedCaseInsensitiveContains(q)
+            || songsMatchLocalQuery(localMusic.songs, query: q)
+    }
+
+    private var filteredLibraryArtistGroups: [ArtistGroup] {
+        let q = trimmedLocalQuery
+        guard !q.isEmpty else { return libraryArtistGroups }
+        return libraryArtistGroups.filter { group in
+            group.name.localizedCaseInsensitiveContains(q)
+                || songsMatchLocalQuery(group.songs, query: q)
+        }
+    }
+
+    private var localSegmentedControl: some View {
+        HStack(spacing: 4) {
+            ForEach(["歌单", "歌手"], id: \.self) { tab in
+                let selected = localSubTab == tab
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        localSubTab = tab
+                    }
+                } label: {
+                    Text(tab)
+                        .font(.subheadline.weight(selected ? .semibold : .medium))
+                        .foregroundStyle(selected ? .primary : .secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background {
+                            if selected {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(Color(.secondarySystemGroupedBackground))
+                                    .shadow(color: .black.opacity(0.06), radius: 2, y: 1)
+                            }
+                        }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(4)
+        .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(.horizontal, 16)
+    }
+
+    private var localSearchPill: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            TextField("搜索本地歌单 / 歌曲", text: $localSearchQuery)
+                .font(.subheadline)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            if !localSearchQuery.isEmpty {
+                Button {
+                    localSearchQuery = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除搜索")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(Color(.tertiarySystemFill), in: Capsule())
+        .padding(.horizontal, 16)
+    }
+
     private var localCategoryContent: some View {
         VStack(alignment: .leading, spacing: 14) {
-            subTabBar(items: ["歌单", "歌手"], selection: $localSubTab)
+            localSegmentedControl
+            localSearchPill
 
             if localSubTab == "歌单" {
-                plainCard {
-                    HStack(spacing: 0) {
-                        Button {
-                            newPlaylistName = ""
-                            creating = true
-                        } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: "plus")
-                                    .font(.body)
-                                    .foregroundStyle(theme.current.accentColor)
-                                    .frame(width: 24, alignment: .center)
-                                Text("新建歌单")
-                                    .font(.body)
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                Spacer(minLength: 0)
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 13)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-
-                        if !deleted.isEmpty {
-                            Button("歌单操作记录") {
-                                route = .deleted
-                            }
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.trailing, 16)
-                        }
+                VStack(spacing: 10) {
+                    if trimmedLocalQuery.isEmpty {
+                        createPlaylistCardRow
                     }
-
-                    Divider().padding(.leading, 68)
-                    favoritesPlaylistRow
-
-                    ForEach(library.playlists) { list in
-                        Divider().padding(.leading, 68)
-                        playlistRow(list)
+                    if showFavoritesInLocal {
+                        favoritesPlaylistCardRow
                     }
-
-                    Divider().padding(.leading, 52)
-                    actionRow(title: "本地音乐", systemImage: "folder") {
-                        route = .localMusic
+                    ForEach(filteredLocalPlaylists) { list in
+                        playlistCardRow(list)
+                    }
+                    if showLocalFilesInLocal {
+                        localFilesCardRow
+                    }
+                    if !trimmedLocalQuery.isEmpty && !showFavoritesInLocal && filteredLocalPlaylists.isEmpty && !showLocalFilesInLocal {
+                        plainCard {
+                            emptyInfoRow("未找到匹配的本地歌单或歌曲")
+                        }
                     }
                 }
 
@@ -713,9 +817,231 @@ struct MineView: View {
                     }
                 }
             } else {
-                artistListCard(groups: libraryArtistGroups, emptyMessage: "收藏或添加歌曲后将自动按歌手聚合")
+                artistListCard(
+                    groups: filteredLibraryArtistGroups,
+                    emptyMessage: trimmedLocalQuery.isEmpty ? "收藏或添加歌曲后将自动按歌手聚合" : "未找到匹配的歌手或歌曲"
+                )
             }
         }
+    }
+
+    private var createPlaylistCardRow: some View {
+        HStack(spacing: 12) {
+            Button {
+                newPlaylistName = ""
+                creating = true
+            } label: {
+                HStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(theme.accentColor.opacity(0.20))
+                        Image(systemName: "plus")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(theme.accentColor)
+                    }
+                    .frame(width: 44, height: 44)
+
+                    Text("新建歌单")
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(theme.accentColor)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                route = .deleted
+            } label: {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("歌单操作记录")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(.horizontal, 16)
+    }
+
+    private var favoritesPlaylistCardRow: some View {
+        HStack(spacing: 12) {
+            Button {
+                route = .shortcut(.favorites)
+            } label: {
+                HStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.pink.opacity(0.16))
+                        Image(systemName: "heart.fill")
+                            .font(.body)
+                            .foregroundStyle(Color.pink)
+                    }
+                    .frame(width: 44, height: 44)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("我喜欢的音乐")
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text("\(library.favorites.count) 首")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Menu {
+                Button {
+                    route = .shortcut(.favorites)
+                } label: {
+                    Label("打开", systemImage: "music.note.list")
+                }
+                if let first = library.favorites.first {
+                    Button {
+                        player.play(song: first, in: library.favorites)
+                    } label: {
+                        Label("播放全部", systemImage: "play.fill")
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .rotationEffect(.degrees(90))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("更多操作")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(.horizontal, 16)
+    }
+
+    private func playlistCardRow(_ list: UserPlaylist) -> some View {
+        HStack(spacing: 12) {
+            Button {
+                route = .playlist(list.id)
+            } label: {
+                HStack(spacing: 12) {
+                    PlaylistArtwork(list: list)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(list.name)
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text("\(list.songs.count) 首")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Menu {
+                Button {
+                    route = .playlist(list.id)
+                } label: {
+                    Label("打开歌单", systemImage: "music.note.list")
+                }
+                if let first = list.songs.first {
+                    Button {
+                        player.play(song: first, in: list.songs)
+                    } label: {
+                        Label("播放全部", systemImage: "play.fill")
+                    }
+                }
+                Button(role: .destructive) {
+                    library.deletePlaylist(id: list.id)
+                } label: {
+                    Label("删除歌单", systemImage: "trash")
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .rotationEffect(.degrees(90))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("更多操作")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(.horizontal, 16)
+    }
+
+    private var localFilesCardRow: some View {
+        HStack(spacing: 12) {
+            Button {
+                route = .localMusic
+            } label: {
+                HStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color(.tertiarySystemFill))
+                        Image(systemName: "folder.fill")
+                            .font(.body)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(width: 44, height: 44)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("本地文件")
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text("\(localMusic.tracks.count) 首")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Menu {
+                Button {
+                    route = .localMusic
+                } label: {
+                    Label("打开本地文件", systemImage: "folder")
+                }
+                if let first = localMusic.songs.first {
+                    Button {
+                        player.play(song: first, in: localMusic.songs)
+                    } label: {
+                        Label("播放全部", systemImage: "play.fill")
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .rotationEffect(.degrees(90))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("更多操作")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(.horizontal, 16)
     }
 
     private var favoritesCategoryContent: some View {
@@ -848,7 +1174,7 @@ struct MineView: View {
                             HStack(spacing: 12) {
                                 Image(systemName: "folder.fill")
                                     .font(.body)
-                                    .foregroundStyle(theme.current.accentColor)
+                                    .foregroundStyle(theme.accentColor)
                                     .frame(width: 24, alignment: .center)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(folder.title)
@@ -1054,10 +1380,10 @@ struct MineView: View {
                 } else {
                     ZStack {
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(theme.current.accentColor.opacity(0.14))
+                            .fill(theme.accentColor.opacity(0.14))
                             .frame(width: 44, height: 44)
                         Image(systemName: item.kind == .liked ? "heart.fill" : "music.note.list")
-                            .foregroundStyle(item.kind == .liked ? Color.red : theme.current.accentColor)
+                            .foregroundStyle(item.kind == .liked ? Color.red : theme.accentColor)
                     }
                 }
                 VStack(alignment: .leading, spacing: 2) {
@@ -1080,9 +1406,6 @@ struct MineView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.tertiary)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
@@ -1237,11 +1560,11 @@ struct MineView: View {
                 } label: {
                     Text(item)
                         .font(.subheadline.weight(isSelected ? .semibold : .regular))
-                        .foregroundStyle(isSelected ? theme.current.accentColor : .secondary)
+                        .foregroundStyle(isSelected ? theme.accentColor : .secondary)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
                         .background(
-                            isSelected ? theme.current.accentColor.opacity(0.14) : Color(.secondarySystemGroupedBackground),
+                            isSelected ? theme.accentColor.opacity(0.14) : Color(.secondarySystemGroupedBackground),
                             in: Capsule()
                         )
                 }
@@ -1282,10 +1605,10 @@ struct MineView: View {
             HStack(spacing: 12) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(theme.current.accentColor.opacity(0.16))
+                        .fill(theme.accentColor.opacity(0.16))
                     Image(systemName: "heart.fill")
                         .font(.body)
-                        .foregroundStyle(theme.current.accentColor)
+                        .foregroundStyle(theme.accentColor)
                 }
                 .frame(width: 44, height: 44)
 
@@ -1357,7 +1680,7 @@ struct MineView: View {
             HStack(spacing: 12) {
                 Image(systemName: systemImage)
                     .font(.body)
-                    .foregroundStyle(tint == .primary ? theme.current.accentColor : tint)
+                    .foregroundStyle(tint == .primary ? theme.accentColor : tint)
                     .frame(width: 24, alignment: .center)
                 Text(title)
                     .font(.body)
@@ -1394,62 +1717,6 @@ struct MineView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-    }
-}
-
-@MainActor
-struct PinnedShortcutsSettingsView: View {
-    @AppStorage(EchoAppStorageKeys.pinnedShortcuts) private var pinnedRaw = MineShortcut.encode(MineShortcut.defaultPinned)
-
-    private var selected: [MineShortcut] {
-        MineShortcut.decode(from: pinnedRaw)
-    }
-
-    var body: some View {
-        List {
-            Section {
-                ForEach(MineShortcut.allCases) { item in
-                    let isSelected = selected.contains(item)
-                    Button {
-                        toggle(item)
-                    } label: {
-                        HStack {
-                            Label(item.title, systemImage: item.systemImage)
-                                .foregroundStyle(.primary)
-                            Spacer()
-                            if isSelected {
-                                Image(systemName: "checkmark")
-                                    .foregroundStyle(.tint)
-                            }
-                        }
-                    }
-                }
-            } header: {
-                Text("选择 0 至 8 个置顶快捷入口")
-            } footer: {
-                Text("已选择 \(selected.count) / 8 个入口。")
-            }
-
-            Section {
-                Button("恢复默认") {
-                    pinnedRaw = MineShortcut.encode(MineShortcut.defaultPinned)
-                }
-            }
-        }
-        .listStyle(.insetGrouped)
-        .navigationTitle("置顶快捷入口")
-        .navigationBarTitleDisplayMode(.inline)
-    }
-
-    private func toggle(_ item: MineShortcut) {
-        var current = selected
-        if let idx = current.firstIndex(of: item) {
-            current.remove(at: idx)
-        } else {
-            guard current.count < 8 else { return }
-            current.append(item)
-        }
-        pinnedRaw = MineShortcut.encode(current)
     }
 }
 

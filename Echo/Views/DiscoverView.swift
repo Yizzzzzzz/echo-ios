@@ -4,6 +4,7 @@ import SwiftUI
 struct DiscoverView: View {
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var theme: ThemeManager
     @ObservedObject private var credentials = PlatformCredentialStore.shared
     @AppStorage(EchoAppStorageKeys.homeSections) private var sectionsJSON = ""
     @State private var rank = "热门榜"
@@ -44,7 +45,7 @@ struct DiscoverView: View {
                 .padding(.vertical, 12)
                 .id(refresh)
             }
-            .background(Color(.systemGroupedBackground))
+            .background(theme.coverPalette != nil ? Color.clear : Color(.systemGroupedBackground))
             .refreshable {
                 refresh += 1
             }

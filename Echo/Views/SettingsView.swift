@@ -219,9 +219,6 @@ private struct GeneralSettingsView: View {
                 Toggle("记录搜索历史", isOn: $recordSearchHistory)
             }
             Section("我的页面") {
-                NavigationLink("置顶快捷入口") {
-                    PinnedShortcutsSettingsView()
-                }
                 NavigationLink("分类标签顺序") {
                     MineCategoryOrderSettingsView()
                 }

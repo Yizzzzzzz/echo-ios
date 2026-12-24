@@ -230,17 +230,34 @@ struct EchoTabHighlightGlassModifier<ID: Hashable & Sendable>: ViewModifier {
                     .glassEffect(.regular.tint(tint).interactive(), in: .capsule)
                     .glassEffectID(id, in: namespace)
             } else {
-                content
-                    .background(tint, in: Capsule())
+                blurFallback(content)
             }
             #else
-            content
-                .background(tint, in: Capsule())
+            blurFallback(content)
             #endif
         } else {
-            content
-                .background(tint, in: Capsule())
+            solidFallback(content)
         }
+    }
+
+    private func blurFallback(_ content: Content) -> some View {
+        content
+            .background(.thinMaterial, in: Capsule())
+            .background(tint, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+            )
+    }
+
+    private func solidFallback(_ content: Content) -> some View {
+        content
+            .background(tint, in: Capsule())
+            .background(Color(.secondarySystemFill), in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+            )
     }
 }
 
