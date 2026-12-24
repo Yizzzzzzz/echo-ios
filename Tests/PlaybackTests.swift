@@ -90,4 +90,110 @@ final class PlaybackTests: XCTestCase {
         XCTAssertNil(LyricLine.activeIndex(in: lines, at: 1, offset: 0.1))
         XCTAssertEqual(last.seekTime(offset: -3), 0)
     }
+
+    @MainActor
+    func testNoCustomSourcePlaybackPrompt() {
+        let resErr = URLError(.resourceUnavailable)
+        let noSource = AudioPlayerManager.playbackFailureMessage(
+            error: resErr,
+            isResolutionFailure: true,
+            hasCustomSources: false
+        )
+        XCTAssertTrue(noSource.shouldPromptImportSource)
+        XCTAssertEqual(noSource.errorMessage, AudioPlayerManager.noCustomSourcePrompt)
+        XCTAssertTrue(noSource.errorMessage.contains("自定义音源"))
+        XCTAssertFalse(noSource.errorMessage.contains("LX"))
+
+        let withSource = AudioPlayerManager.playbackFailureMessage(
+            error: resErr,
+            isResolutionFailure: true,
+            hasCustomSources: true
+        )
+        XCTAssertFalse(withSource.shouldPromptImportSource)
+        XCTAssertEqual(withSource.errorMessage, AudioPlayerManager.genericPlaybackFailureMessage)
+
+        let rawEnglishErr = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorNoPermissionsToReadFile,
+            userInfo: [NSLocalizedDescriptionKey: "You do not have permission to access the requested resource"]
+        )
+        let nonResolution = AudioPlayerManager.playbackFailureMessage(
+            error: rawEnglishErr,
+            isResolutionFailure: false,
+            hasCustomSources: false
+        )
+        XCTAssertFalse(nonResolution.shouldPromptImportSource)
+        XCTAssertEqual(nonResolution.errorMessage, AudioPlayerManager.genericPlaybackFailureMessage)
+        XCTAssertFalse(nonResolution.errorMessage.contains("permission"))
+    }
+
+    func testBiliStreamPolicyHeadersAndHostMatching() throws {
+        let biliURL = try XCTUnwrap(URL(string: "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/01/audio.m4s"))
+        let headers = BiliStreamPolicy.playbackHeaders(for: biliURL, cookie: "SESSDATA=abc; bili_jct=xyz")
+        XCTAssertEqual(headers["Referer"], "https://www.bilibili.com")
+        XCTAssertEqual(headers["Origin"], "https://www.bilibili.com")
+        XCTAssertEqual(headers["User-Agent"], BiliStreamPolicy.userAgent)
+        XCTAssertEqual(headers["Cookie"], "SESSDATA=abc; bili_jct=xyz")
+
+        let httpBiliURL = try XCTUnwrap(URL(string: "http://upos-sz-mirrorcos.bilivideo.com/audio.m4s"))
+        let httpHeaders = BiliStreamPolicy.playbackHeaders(for: httpBiliURL, cookie: "SESSDATA=abc")
+        XCTAssertEqual(httpHeaders["Referer"], "https://www.bilibili.com")
+        XCTAssertNil(httpHeaders["Cookie"])
+
+        let akamaiURL = try XCTUnwrap(URL(string: "https://upos-hz-mirrorakam.akamaized.net/audio.m4s"))
+        let akamaiHeaders = BiliStreamPolicy.playbackHeaders(for: akamaiURL, cookie: "SESSDATA=abc")
+        XCTAssertEqual(akamaiHeaders["Referer"], "https://www.bilibili.com")
+        XCTAssertNil(akamaiHeaders["Cookie"])
+
+        let nonBiliURL = try XCTUnwrap(URL(string: "https://m701.music.126.net/song.mp3"))
+        XCTAssertTrue(BiliStreamPolicy.playbackHeaders(for: nonBiliURL, cookie: "SESSDATA=abc").isEmpty)
+    }
+
+    func testBiliStreamPolicyPrioritizeURLs() {
+        let prioritized = BiliStreamPolicy.prioritizeStreamURLs(
+            primary: "https://edge.mountaintoys.cn/a.m4s",
+            backups: [
+                "https://cdn.bilivideo.cn/b.m4s",
+                "https://upos-sz-mirror.bilivideo.com/c.m4s",
+                "https://edge.mountaintoys.cn/a.m4s"
+            ]
+        )
+        XCTAssertEqual(prioritized.map(\.absoluteString), [
+            "https://upos-sz-mirror.bilivideo.com/c.m4s",
+            "https://cdn.bilivideo.cn/b.m4s",
+            "https://edge.mountaintoys.cn/a.m4s"
+        ])
+    }
+
+    @MainActor
+    func testAssetOptionsInjectsBiliHeaders() throws {
+        let biliURL = try XCTUnwrap(URL(string: "https://upos-sz-mirror.bilivideo.com/a.m4s"))
+        let options = AudioPlayerManager.assetOptions(for: biliURL, headers: [:], biliCookie: "SESSDATA=1")
+        let headerFields = options?["AVURLAssetHTTPHeaderFieldsKey"] as? [String: String]
+        XCTAssertEqual(headerFields?["Referer"], "https://www.bilibili.com")
+        XCTAssertEqual(headerFields?["Cookie"], "SESSDATA=1")
+
+        let plainURL = try XCTUnwrap(URL(string: "https://example.com/a.mp3"))
+        XCTAssertNil(AudioPlayerManager.assetOptions(for: plainURL, headers: [:], biliCookie: "SESSDATA=1"))
+
+        let leakedCookieOptions = AudioPlayerManager.assetOptions(
+            for: plainURL,
+            headers: ["Referer": "https://www.bilibili.com", "Cookie": "SESSDATA=1", "cookie": "SESSDATA=2"],
+            biliCookie: "SESSDATA=3"
+        )
+        let leakedHeaders = leakedCookieOptions?["AVURLAssetHTTPHeaderFieldsKey"] as? [String: String]
+        XCTAssertEqual(leakedHeaders?["Referer"], "https://www.bilibili.com")
+        XCTAssertNil(leakedHeaders?["Cookie"])
+        XCTAssertNil(leakedHeaders?["cookie"])
+
+        let akamaiURL = try XCTUnwrap(URL(string: "https://upos-hz-mirrorakam.akamaized.net/a.m4s"))
+        let akamaiOptions = AudioPlayerManager.assetOptions(
+            for: akamaiURL,
+            headers: ["Cookie": "SESSDATA=1"],
+            biliCookie: "SESSDATA=1"
+        )
+        let akamaiHeaders = akamaiOptions?["AVURLAssetHTTPHeaderFieldsKey"] as? [String: String]
+        XCTAssertEqual(akamaiHeaders?["Referer"], "https://www.bilibili.com")
+        XCTAssertNil(akamaiHeaders?["Cookie"])
+    }
 }

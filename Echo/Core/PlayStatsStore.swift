@@ -276,8 +276,10 @@ enum PlayStatsAggregator {
 final class PlayEventStore: ObservableObject {
     static let shared = PlayEventStore()
     static let maxEvents = 5000
+    private static let actualSecondsKey = "echo.stats.actualListeningSeconds"
 
     @Published private(set) var events: [PlayEvent] = []
+    @Published private(set) var totalActualListeningSeconds: TimeInterval = 0
     private let fileURL: URL
 
     init(directory: URL? = nil) {
@@ -287,6 +289,7 @@ final class PlayEventStore: ObservableObject {
         let dir = directory ?? support.appendingPathComponent("Echo", isDirectory: true)
         fileURL = dir.appendingPathComponent("play_events.json")
         try? manager.createDirectory(at: dir, withIntermediateDirectories: true)
+        totalActualListeningSeconds = UserDefaults.standard.double(forKey: Self.actualSecondsKey)
         load()
     }
 
@@ -306,8 +309,17 @@ final class PlayEventStore: ObservableObject {
         save()
     }
 
+    /// 134 后台与前台真实播放时长落盘
+    func addListeningSeconds(_ seconds: TimeInterval, for songId: String) {
+        guard seconds > 0, seconds.isFinite else { return }
+        totalActualListeningSeconds += seconds
+        UserDefaults.standard.set(totalActualListeningSeconds, forKey: Self.actualSecondsKey)
+    }
+
     func clear() {
         events.removeAll()
+        totalActualListeningSeconds = 0
+        UserDefaults.standard.removeObject(forKey: Self.actualSecondsKey)
         save()
     }
 

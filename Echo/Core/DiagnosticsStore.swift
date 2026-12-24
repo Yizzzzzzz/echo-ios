@@ -34,7 +34,7 @@ enum LogSanitizer {
         let patterns: [(String, String)] = [
             ("(?i)(bearer\\s+)[A-Za-z0-9._~+/=-]+", "$1[REDACTED]"),
             ("(?i)(basic\\s+)[A-Za-z0-9+/=]+", "$1[REDACTED]"),
-            ("(?i)(token|password|passwd|secret|cookie|pat)\\s*[:=]\\s*[^\\s,;\"']+", "$1=[REDACTED]")
+            ("(?i)(token|password|passwd|secret|cookie|pat|music_u|sessdata|bili_jct|p_skey|skey|qrsig|qqmusic_key|qm_keyst|musickey|authst)\\s*[:=]\\s*[^\\s,;\"']+", "$1=[REDACTED]")
         ]
         for (pattern, replacement) in patterns {
             if let regex = try? NSRegularExpression(pattern: pattern) {

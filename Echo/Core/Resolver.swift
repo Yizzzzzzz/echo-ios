@@ -8,6 +8,93 @@ func playableURL(_ raw: String) -> URL? {
     return url
 }
 
+enum BiliStreamPolicy {
+    static let akamaiHost = "upos-hz-mirrorakam.akamaized.net"
+    static let streamDomains = ["bilivideo.com", "bilivideo.cn", "mountaintoys.cn"]
+    static let userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    static let referer = "https://www.bilibili.com"
+    static let origin = "https://www.bilibili.com"
+
+    static func hostMatchesDomain(_ host: String, domain: String) -> Bool {
+        let normalizedHost = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedDomain = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalizedHost.isEmpty, !normalizedDomain.isEmpty else { return false }
+        return normalizedHost == normalizedDomain || normalizedHost.hasSuffix("." + normalizedDomain)
+    }
+
+    static func isBiliStreamHost(_ host: String) -> Bool {
+        let normalized = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return false }
+        if normalized == akamaiHost { return true }
+        return streamDomains.contains { hostMatchesDomain(normalized, domain: $0) }
+    }
+
+    static func isBiliStreamURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              let host = url.host else { return false }
+        return isBiliStreamHost(host)
+    }
+
+    static func playbackHeaders(for url: URL, cookie: String? = nil) -> [String: String] {
+        guard isBiliStreamURL(url) else { return [:] }
+        var headers: [String: String] = [
+            "Referer": referer,
+            "Origin": origin,
+            "User-Agent": userAgent
+        ]
+        let host = (url.host ?? "").lowercased()
+        let allowCookie = url.scheme?.lowercased() == "https" && host != akamaiHost
+        if allowCookie, let trimmedCookie = cookie?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedCookie.isEmpty {
+            headers["Cookie"] = trimmedCookie
+        }
+        return headers
+    }
+
+    static func resolvedHeaders(
+        for url: URL,
+        baseHeaders: [String: String] = [:],
+        biliCookie: String? = nil
+    ) -> [String: String] {
+        var merged = baseHeaders
+        for key in merged.keys where key.caseInsensitiveCompare("Cookie") == .orderedSame {
+            merged.removeValue(forKey: key)
+        }
+        if isBiliStreamURL(url) {
+            let biliHeaders = playbackHeaders(for: url, cookie: biliCookie)
+            for (key, value) in biliHeaders {
+                merged[key] = value
+            }
+        }
+        return merged
+    }
+
+    static func streamURLScore(_ url: URL) -> Int {
+        let host = (url.host ?? "").lowercased()
+        let isBilivideo = hostMatchesDomain(host, domain: "bilivideo.com") || hostMatchesDomain(host, domain: "bilivideo.cn")
+        if host.hasPrefix("upos-") && isBilivideo { return 3 }
+        if isBilivideo { return 2 }
+        if hostMatchesDomain(host, domain: "mountaintoys.cn") { return 1 }
+        return 0
+    }
+
+    static func prioritizeStreamURLs(primary: String, backups: [String]) -> [URL] {
+        var seen = Set<String>()
+        var candidates: [(index: Int, url: URL)] = []
+        let all = [primary] + backups
+        for (idx, raw) in all.enumerated() {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted, let url = playableURL(trimmed) else { continue }
+            candidates.append((idx, url))
+        }
+        return candidates.sorted { lhs, rhs in
+            let lScore = streamURLScore(lhs.url)
+            let rScore = streamURLScore(rhs.url)
+            if lScore != rScore { return lScore > rScore }
+            return lhs.index < rhs.index
+        }.map(\.url)
+    }
+}
+
 enum RaceDecision: Equatable {
     case waitForResult, startGD, winner, exhausted
 
@@ -328,7 +415,25 @@ struct Resolver: Sendable {
                 (Int($0.string("bandwidth")) ?? 0) > (Int($1.string("bandwidth")) ?? 0)
             }
             for stream in streams {
-                if let audio = result(stream.string("baseUrl")) ?? result(stream.string("base_url")) { return audio }
+                let primary = stream.string("baseUrl").isEmpty ? stream.string("base_url") : stream.string("baseUrl")
+                var backups: [String] = []
+                for key in ["backupUrl", "backup_url"] {
+                    if let list = stream[key] as? [String] {
+                        backups.append(contentsOf: list)
+                    } else {
+                        let single = stream.string(key)
+                        if !single.isEmpty { backups.append(single) }
+                    }
+                }
+                let prioritized = BiliStreamPolicy.prioritizeStreamURLs(primary: primary, backups: backups)
+                if let first = prioritized.first {
+                    return ResolvedAudio(
+                        url: first,
+                        sourceName: song.platform.displayName,
+                        headers: BiliStreamPolicy.playbackHeaders(for: first),
+                        backupURLs: Array(prioritized.dropFirst())
+                    )
+                }
             }
             return nil
         case .kugou:

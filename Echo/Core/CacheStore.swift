@@ -1,6 +1,27 @@
 import Foundation
 import CryptoKit
 
+enum CacheBehaviorSettings {
+    static let prefetchNextEnabledKey = "echo.cache.prefetchNext"
+    static let prefetchWifiOnlyKey = "echo.cache.prefetchWifiOnly"
+    static let streamCacheEnabledKey = "echo.cache.streamCache"
+
+    static var prefetchNextEnabled: Bool {
+        get { UserDefaults.standard.object(forKey: prefetchNextEnabledKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: prefetchNextEnabledKey) }
+    }
+
+    static var prefetchWifiOnly: Bool {
+        get { UserDefaults.standard.object(forKey: prefetchWifiOnlyKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: prefetchWifiOnlyKey) }
+    }
+
+    static var streamCacheEnabled: Bool {
+        get { UserDefaults.standard.object(forKey: streamCacheEnabledKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: streamCacheEnabledKey) }
+    }
+}
+
 enum CacheSizeCap: Int64, CaseIterable, Identifiable, Sendable {
     case mb500 = 524_288_000        // 500 MB
     case gb1   = 1_073_741_824      // 1 GB
@@ -93,15 +114,32 @@ actor CacheStore {
         return url
     }
 
-    func cacheRemoteAudio(songId: String, remoteURL: URL, capBytes: Int64? = nil) async {
+    func cacheRemoteAudio(songId: String, remoteURL: URL, headers: [String: String] = [:], capBytes: Int64? = nil) async {
         guard !remoteURL.isFileURL else { return }
         if cachedFileURL(for: songId) != nil { return }
         guard inFlight.insert(songId).inserted else { return }
         defer { inFlight.remove(songId) }
 
         do {
-            let (tempURL, response) = try await URLSession.shared.download(from: remoteURL)
+            let effectiveHeaders = headers.isEmpty
+                ? BiliStreamPolicy.playbackHeaders(for: remoteURL)
+                : BiliStreamPolicy.resolvedHeaders(for: remoteURL, baseHeaders: headers)
+            let (tempURL, response): (URL, URLResponse)
+            if effectiveHeaders.isEmpty {
+                (tempURL, response) = try await URLSession.shared.download(from: remoteURL)
+            } else {
+                var request = URLRequest(url: remoteURL)
+                for (key, value) in effectiveHeaders {
+                    request.setValue(value, forHTTPHeaderField: key)
+                }
+                (tempURL, response) = try await URLSession.shared.download(for: request)
+            }
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                try? FileManager.default.removeItem(at: tempURL)
+                return
+            }
+            let tempSize = ((try? FileManager.default.attributesOfItem(atPath: tempURL.path))?[.size] as? NSNumber)?.int64Value ?? 0
+            guard tempSize > 0 else {
                 try? FileManager.default.removeItem(at: tempURL)
                 return
             }
@@ -192,6 +230,7 @@ actor CacheStore {
 
     private static func fileExtension(for url: URL, response: URLResponse) -> String {
         let ext = url.pathExtension.lowercased()
+        if ext == "m4s" { return "m4a" }
         if ["mp3", "m4a", "flac", "wav", "aac", "ogg", "mp4"].contains(ext) { return ext }
         if let mime = response.mimeType?.lowercased() {
             if mime.contains("flac") { return "flac" }

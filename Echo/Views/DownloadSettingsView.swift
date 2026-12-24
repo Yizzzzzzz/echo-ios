@@ -82,7 +82,7 @@ struct DownloadSettingsView: View {
             } header: {
                 Text("网络与通知")
             } footer: {
-                Text("开启「仅在 Wi-Fi 下下载」后，蜂窝网络下新开始的下载任务会自动暂停并提示。")
+                Text("开启「仅在 Wi-Fi 下下载」后，蜂窝网络下新开始的下载任务会自动暂停并提示。下载队列采用持久化存储与重启自动恢复（前台队列模式，App 退至后台较久被系统挂起后，下次打开会自动续传未完成任务）。")
             }
         }
         .listStyle(.insetGrouped)

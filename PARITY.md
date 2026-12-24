@@ -89,3 +89,18 @@
 - 悬浮歌词：`Echo/Views/PlayerLyricsSettingsViews.swift`（`FloatingLyricsSettingsView`）、`Echo/Views/Components/PlayerWidgets.swift`（`FloatingLyricsOverlay`）
 - Subsonic：`Echo/Views/MusicServerView.swift`、`Echo/Core/SubsonicClient.swift`
 - 一起听底层：`Echo/Core/ListenTogetherClient.swift`、`Echo/Core/ListenTogetherModels.swift`、`Echo/Player/ListenTogetherManager.swift`
+
+## 批次 A：网易云 / QQ音乐 / 酷狗 扫码登录与账号同步（2026-12-24）
+
+### 已落地能力
+- **共享基础设施 (`Echo/Core/PlatformAccountModels.swift`)**：统一 `PlatformAccountError`、`PlatformProfileStorage`（UserDefaults 存 uid/nickname/avatar，不存凭据）、`RemotePlaylistSummary`、`PlatformPagination.evaluate` 全量分页判定（遵循 QQ 499 数量对齐规则）、Cookie 解析/合并、MD5/AES/RSA 加密工具与禁重定向 `URLSessionTaskDelegate`。
+- **网易云音乐 (`Echo/Core/NeteaseAccountClient.swift`)**：weapi 双层 AES-128-CBC + 1024-bit 原始 RSA；unikey 扫码创建/轮询/确认后校验 `MUSIC_U`；`__csrf` 预热、账号资料、用户歌单分页（区分我喜欢/创建/收藏）、歌单详情 `trackIds` + `/weapi/v3/song/detail` 分页、每日推荐歌曲/歌单、私人 FM。
+- **QQ 音乐 (`Echo/Core/QqMusicAccountClient.swift`)**：QQ ptqr（`ptqrshow`/`ptqrlogin`/`check_sig` 禁重定向/`oauth2.0/authorize` 禁重定向/`musicu` 换取凭据）+ 微信（`qrconnect`/`lp.open.weixin.qq.com`/`musicu`）双通道；`QqMusicAuthBundle` JSON 存储并兼容手动粘贴 Cookie；资料、创建/收藏歌单列表、`CgiGetDiss` 分页歌曲。
+- **酷狗音乐 (`Echo/Core/KugouAccountClient.swift`)**：`KugouGateway` 设备身份与 `/risk/v3/r_register_dev` 注册、`ANDROID`/`WEB`/`REGISTER` 签名与 RSA-PKCS1 信封；H5 二维码生成与轮询；资料补全（`/v3/get_my_info`）、歌单列表分页（区分我喜欢/创建/收藏）、歌单歌曲 `cloudlist v4` + `pubsongs v2` 回退分页。
+- **UI 集成**：`PlatformQrLoginView.swift`（三平台通用扫码 sheet，QQ 支持 QQ/微信切换）、`RemotePlatformPlaylistView.swift`（逐页加载/数量对齐/失败续拉/播放全部）、`PlatformAccountsView.swift`（三平台扫码入口、昵称展示、退出/手动粘贴清旧资料）、`MineView.swift`（头像选择器接入三平台真实资料、替换三平台歌单占位）、`DiscoverView.swift` + `AppPreferences.swift`（网易云登录后展示「每日推荐」「私人 FM」）。
+- **单测 (`Tests/PlatformAccountTests.swift`)**：覆盖 QQ 499 分页判定、QQ `hash33`/`ptuiCB`/`wx_errcode`/`musicu` 向量、酷狗三套签名安卓已知向量、网易 weapi 加密与歌单分类、Cookie 合并、资料存储与旧版 `HomeSectionConfig` 兼容解码。
+
+### 未联调 / 未验证项（诚实记录）
+- **未在 macOS / Xcode 编译或运行单测**：本机为 Linux 环境无 `swiftc`/`xcodebuild`，未执行实际编译与 `xcodebuild test`。
+- **未真机扫码联调**：网易云 / QQ（QQ & 微信通道）/ 酷狗三平台的真实扫码、服务端风控（如网易云 `ydDeviceToken` 留空、酷狗设备注册风控）、歌单与 499+ 曲目分页拉取均未在真机实测。
+- **网易云「专辑」子页**：Mine 网易云分类下的「专辑」子页仍为后续版本占位，本批次聚焦歌单同步。

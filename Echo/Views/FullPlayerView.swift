@@ -4,7 +4,11 @@ import UIKit
 
 @MainActor
 struct FullPlayerView: View {
+    var coverNamespace: Namespace.ID? = nil
+    var onDismiss: (() -> Void)? = nil
+
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var theme: ThemeManager
@@ -24,15 +28,21 @@ struct FullPlayerView: View {
     @State private var showLyricsEditor = false
     @State private var showArtworkPreview = false
     @State private var editing: Song?
+    @State private var addingToPlaylist: Song?
     @State private var together = false
     @State private var showTimer = false
+    @State private var showArtistDetail = false
+    @State private var showSongWiki = false
 
     private var colors: PlatformPalette { theme.activePalette }
+    private var displayedCoverURL: URL? {
+        player.currentSong.map { library.displaySong($0).coverURL } ?? nil
+    }
     private var playerAccent: Color {
         if coverColor.isEnabled, let palette = coverColor.palette {
             return palette.primary
         }
-        return theme.current.accentColor
+        return theme.accentColor
     }
     private var coverColorActive: Bool { coverColor.isEnabled && coverColor.palette != nil }
     private var playerForeground: Color { coverColorActive ? .white : colors.onSurface }
@@ -46,12 +56,22 @@ struct FullPlayerView: View {
     private var controlSize: PlayerControlSize { PlayerControlSize(rawValue: controlSizeRaw) ?? .medium }
     private var toolbarPosition: PlayerToolbarPosition { PlayerToolbarPosition(rawValue: toolbarPositionRaw) ?? .bottom }
 
+    private func closePlayer() {
+        if let onDismiss {
+            onDismiss()
+        } else {
+            dismiss()
+        }
+    }
+
     var body: some View {
         GeometryReader { geometry in
-            let isLandscape = geometry.size.width > geometry.size.height && geometry.size.width >= 560
+            let isLandscape = horizontalSizeClass == .regular
+                || geometry.size.width > 700
+                || (geometry.size.width > geometry.size.height && geometry.size.width >= 560)
             ZStack {
                 PlayerCoverBackgroundLayer(
-                    coverURL: player.currentSong?.coverURL,
+                    coverURL: displayedCoverURL,
                     fallbackColors: playerBackgroundColors
                 )
 
@@ -67,7 +87,7 @@ struct FullPlayerView: View {
             .gesture(
                 DragGesture(minimumDistance: 32).onEnded { gesture in
                     if gesture.translation.height > 90 && abs(gesture.translation.width) < 80 {
-                        dismiss()
+                        closePlayer()
                     }
                 }
             )
@@ -75,25 +95,45 @@ struct FullPlayerView: View {
         .fullScreenCover(isPresented: $showLyricsOnly) { LyricsView() }
         .fullScreenCover(isPresented: $showArtworkPreview) {
             ArtworkPreviewSheet(
-                url: player.currentSong?.coverURL,
+                url: displayedCoverURL,
                 title: player.currentSong.map { library.displaySong($0).title } ?? "专辑封面"
             )
         }
         .sheet(isPresented: $showTimer) { SleepTimerSheet() }
         .sheet(item: $editing) { TrackEditor(song: $0) }
+        .sheet(item: $addingToPlaylist) { PlaylistInsertPreviewSheet(song: $0) }
         .sheet(isPresented: $showQueueSheet) { PlayQueueSheet() }
         .sheet(isPresented: $showQualitySheet) { QualityQuickSheet() }
         .sheet(isPresented: $showSourceSwitchSheet) { SourceSwitchSheet() }
         .sheet(isPresented: $showLyricsEditor) { LyricsEditorSheet() }
         .sheet(isPresented: $together) { NavigationStack { ListenTogetherView(fromPlayer: true) } }
+        .sheet(isPresented: $showArtistDetail) {
+            if let song = player.currentSong {
+                let display = library.displaySong(song)
+                NavigationStack {
+                    ArtistDetailView(
+                        platform: song.platform,
+                        artistId: song.artistId,
+                        name: display.artist,
+                        initialSongs: [song]
+                    )
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("完成") { showArtistDetail = false }
+                        }
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $showSongWiki) {
+            if let song = player.currentSong {
+                SongWikiSheet(song: song)
+            }
+        }
         .onAppear {
             if keepScreenOn {
                 UIApplication.shared.isIdleTimerDisabled = true
             }
-            coverColor.update(coverURL: player.currentSong?.coverURL)
-        }
-        .onChange(of: player.currentSong?.coverURL) { _, newURL in
-            coverColor.update(coverURL: newURL)
         }
         .onChange(of: keepScreenOn) { _, newValue in
             UIApplication.shared.isIdleTimerDisabled = newValue
@@ -157,7 +197,7 @@ struct FullPlayerView: View {
         let coverSize = min(size.width - 64, size.height * 0.48)
         return VStack(spacing: 28) {
             Spacer()
-            SongArtworkView(url: player.currentSong?.coverURL, size: max(160, coverSize), cornerRadius: 28)
+            SongArtworkView(url: displayedCoverURL, size: max(160, coverSize), cornerRadius: 28)
                 .shadow(color: .black.opacity(0.28), radius: 24, y: 12)
             Text(currentLine)
                 .font(.system(size: coverLyricFontSize + 2, weight: .semibold))
@@ -182,7 +222,7 @@ struct FullPlayerView: View {
 
     private var topBar: some View {
         HStack(spacing: 8) {
-            Button { dismiss() } label: {
+            Button { closePlayer() } label: {
                 Image(systemName: "chevron.down")
                     .font(.body.weight(.semibold))
                     .frame(width: 38, height: 38)
@@ -217,7 +257,11 @@ struct FullPlayerView: View {
 
             if let song = player.currentSong {
                 Menu {
-                    SongActions(onEdit: { editing = song }, song: song)
+                    SongActions(
+                        onEdit: { editing = song },
+                        onAddToPlaylist: { addingToPlaylist = song },
+                        song: song
+                    )
                     Divider()
                     Button { showSourceSwitchSheet = true } label: {
                         Label("切换音源", systemImage: "arrow.triangle.2.circlepath")
@@ -227,6 +271,9 @@ struct FullPlayerView: View {
                     }
                     Button { showLyricsEditor = true } label: {
                         Label("编辑与匹配歌词", systemImage: "square.and.pencil")
+                    }
+                    Button { showSongWiki = true } label: {
+                        Label("歌曲百科", systemImage: "book.pages")
                     }
                     Button { together = true } label: {
                         Label("一起听", systemImage: "person.2")
@@ -243,8 +290,18 @@ struct FullPlayerView: View {
         .buttonStyle(.plain)
     }
 
+    @ViewBuilder
+    private func matchedCoverArtwork(size: CGFloat) -> some View {
+        if let ns = coverNamespace {
+            SongArtworkView(url: displayedCoverURL, size: max(1, size), cornerRadius: 24)
+                .matchedGeometryEffect(id: "sharedPlayerCover", in: ns)
+        } else {
+            SongArtworkView(url: displayedCoverURL, size: max(1, size), cornerRadius: 24)
+        }
+    }
+
     private func coverView(size: CGFloat) -> some View {
-        SongArtworkView(url: player.currentSong?.coverURL, size: max(1, size), cornerRadius: 24)
+        matchedCoverArtwork(size: size)
             .shadow(color: .black.opacity(0.22), radius: 20, y: 10)
             .onTapGesture {
                 withAnimation(.easeInOut(duration: 0.25)) {
@@ -259,7 +316,7 @@ struct FullPlayerView: View {
                     if gesture.translation.width < -48 {
                         showLyricsOnly = true
                     } else if gesture.translation.height > 80 {
-                        dismiss()
+                        closePlayer()
                     }
                 }
             )
@@ -275,10 +332,26 @@ struct FullPlayerView: View {
                     alignment: .leading
                 )
                 HStack(spacing: 8) {
-                    Text(player.currentSong.map { library.displaySong($0).artist } ?? "")
-                        .font(.subheadline)
-                        .foregroundStyle(playerSecondary)
-                        .lineLimit(1)
+                    if let song = player.currentSong {
+                        let artistText = library.displaySong(song).artist
+                        Button {
+                            if !artistText.isEmpty { showArtistDetail = true }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text(artistText)
+                                    .font(.subheadline)
+                                    .foregroundStyle(playerSecondary)
+                                    .lineLimit(1)
+                                if !artistText.isEmpty {
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(playerSecondary.opacity(0.8))
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("查看歌手 \(artistText)")
+                    }
                     Button { showQualitySheet = true } label: {
                         Text(AudioQuality.from(raw: playQualityRaw).rawValue.uppercased())
                             .font(.caption2.weight(.bold))
@@ -289,6 +362,16 @@ struct FullPlayerView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("切换音质")
+
+                    if let song = player.currentSong,
+                       let moodTag = MoodChorusStore.moodTag(for: song.id, lyrics: player.lyrics) {
+                        Text(moodTag)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(playerSecondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(playerForeground.opacity(0.12), in: Capsule())
+                    }
                 }
             }
 
@@ -493,13 +576,13 @@ struct PlayQueueSheet: View {
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(library.displaySong(song).title)
-                                        .foregroundStyle(song.id == player.currentSong?.id ? theme.current.accentColor : .primary)
+                                        .foregroundStyle(song.id == player.currentSong?.id ? theme.accentColor : .primary)
                                     Text(library.displaySong(song).artist)
                                         .font(.caption).foregroundStyle(.secondary)
                                 }.lineLimit(1)
                                 Spacer()
                                 if song.id == player.currentSong?.id {
-                                    Image(systemName: "waveform").foregroundStyle(theme.current.accentColor)
+                                    Image(systemName: "waveform").foregroundStyle(theme.accentColor)
                                 }
                             }.contentShape(Rectangle())
                         }
@@ -568,7 +651,7 @@ private struct SourceSwitchSheet: View {
                                 Spacer()
                                 if currentFixed == source {
                                     Image(systemName: "checkmark")
-                                        .foregroundStyle(theme.current.accentColor)
+                                        .foregroundStyle(theme.accentColor)
                                 }
                             }
                         }

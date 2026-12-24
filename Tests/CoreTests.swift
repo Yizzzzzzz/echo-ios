@@ -131,4 +131,111 @@ extension CoreTests {
         ]
         XCTAssertEqual(try HomeFeed.rankSongs(rows).map(\.platformId), ["MV", "Upload"])
     }
+
+    func testStrippingAudioExtension() throws {
+        XCTAssertEqual(Song.strippingAudioExtension("稻香.mp3"), "稻香")
+        XCTAssertEqual(Song.strippingAudioExtension("稻香.MP3"), "稻香")
+        XCTAssertEqual(Song.strippingAudioExtension("Track.flac"), "Track")
+        XCTAssertEqual(Song.strippingAudioExtension("Track.m4a"), "Track")
+        XCTAssertEqual(Song.strippingAudioExtension("Track.WAV"), "Track")
+        XCTAssertEqual(Song.strippingAudioExtension("Track.ogg"), "Track")
+        XCTAssertEqual(Song.strippingAudioExtension("Track.aac"), "Track")
+        XCTAssertEqual(Song.strippingAudioExtension("Song.mp3 (Live)"), "Song.mp3 (Live)")
+        XCTAssertEqual(Song.strippingAudioExtension("Mr. Mp3"), "Mr. Mp3")
+        XCTAssertEqual(Song.strippingAudioExtension(".mp3"), ".mp3")
+        XCTAssertEqual(Song.strippingAudioExtension("Normal Title"), "Normal Title")
+
+        let row: JSONObject = ["audio_id": 42, "hash": "H42", "songname": "周杰伦 - 晴天.mp3", "singername": "周杰伦"]
+        let parsed = try XCTUnwrap(SearchClient.parse(.kugou, [row]).first)
+        XCTAssertEqual(parsed.title, "周杰伦 - 晴天")
+        XCTAssertEqual(parsed.platformId, "42")
+        XCTAssertEqual(parsed.raw["hash"], "H42")
+
+        // Existing persisted Song JSON with .mp3 suffix is stripped on decode
+        let json = """
+        {"platform":"kugou","platformId":"99","title":"Legacy.MP3","artist":"Artist","raw":{"hash":"H99"}}
+        """
+        let decoded = try JSONDecoder().decode(Song.self, from: Data(json.utf8))
+        XCTAssertEqual(decoded.title, "Legacy")
+        XCTAssertEqual(decoded.raw["hash"], "H99")
+        XCTAssertNil(decoded.album)
+        XCTAssertNil(decoded.coverURL)
+        XCTAssertNil(decoded.duration)
+        XCTAssertNil(decoded.artistId)
+
+        // Full round-trip encode/decode preserves all stored properties
+        let fullSong = Song(
+            platform: .kugou,
+            platformId: "100",
+            title: "晴天.flac",
+            artist: "周杰伦",
+            album: "叶惠美",
+            coverURL: URL(string: "https://example.com/cover.jpg"),
+            duration: 269.5,
+            raw: ["hash": "H100", "albumId": "A1"],
+            artistId: "AR1"
+        )
+        let encodedData = try JSONEncoder().encode(fullSong)
+        let roundTripped = try JSONDecoder().decode(Song.self, from: encodedData)
+        XCTAssertEqual(roundTripped, fullSong)
+        XCTAssertEqual(roundTripped.title, "晴天")
+        XCTAssertEqual(roundTripped.album, "叶惠美")
+        XCTAssertEqual(roundTripped.coverURL?.absoluteString, "https://example.com/cover.jpg")
+        XCTAssertEqual(roundTripped.duration, 269.5)
+        XCTAssertEqual(roundTripped.artistId, "AR1")
+    }
+
+    func testBatchImporterBoundedConcurrencyAndOrder() async {
+        let tracker = BatchImportTracker()
+        let items = Array(0..<12)
+        let results: [Int?] = await LxScriptBatchImporter.runBoundedConcurrent(
+            items: items,
+            maxConcurrency: 4,
+            operation: { (value: Int) -> Int? in
+                await tracker.enter()
+                // Staggered delays so later items finish earlier, verifying order preservation
+                let delayMs = UInt64((12 - value) * 5)
+                try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+                await tracker.exit()
+                return value % 5 == 0 ? nil : value * 10
+            },
+            onProgress: { (completed: Int, total: Int) in
+                await tracker.recordProgress(completed, total)
+            }
+        )
+        let peak = await tracker.peak
+        let progress = await tracker.progress
+        XCTAssertLessThanOrEqual(peak, 4)
+        XCTAssertGreaterThan(peak, 1)
+        XCTAssertEqual(results.count, items.count)
+        for (idx, val) in results.enumerated() {
+            if idx % 5 == 0 {
+                XCTAssertNil(val)
+            } else {
+                XCTAssertEqual(val, idx * 10)
+            }
+        }
+        XCTAssertEqual(progress.count, items.count)
+        XCTAssertEqual(progress.last?.0, items.count)
+        XCTAssertEqual(progress.last?.1, items.count)
+    }
+}
+
+private actor BatchImportTracker {
+    var active = 0
+    var peak = 0
+    var progress: [(Int, Int)] = []
+
+    func enter() {
+        active += 1
+        if active > peak { peak = active }
+    }
+
+    func exit() {
+        active -= 1
+    }
+
+    func recordProgress(_ completed: Int, _ total: Int) {
+        progress.append((completed, total))
+    }
 }

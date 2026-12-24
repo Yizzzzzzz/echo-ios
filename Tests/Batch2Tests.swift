@@ -102,11 +102,16 @@ final class Batch2Tests: XCTestCase {
     // MARK: - 155 Log Sanitization
 
     func testLogSanitizerRedactsCredentials() {
-        let raw = "Authorization: Bearer ghp_secretToken12345; password=myPass123; token:abcDEF"
+        let raw = "Authorization: Bearer ghp_secretToken12345; password=myPass123; token:abcDEF; MUSIC_U=neSecret; SESSDATA=biliSecret; bili_jct=jctVal; p_skey=qqSkey; qrsig=qrSigVal"
         let sanitized = LogSanitizer.sanitize(raw)
         XCTAssertFalse(sanitized.contains("ghp_secretToken12345"))
         XCTAssertFalse(sanitized.contains("myPass123"))
         XCTAssertFalse(sanitized.contains("abcDEF"))
+        XCTAssertFalse(sanitized.contains("neSecret"))
+        XCTAssertFalse(sanitized.contains("biliSecret"))
+        XCTAssertFalse(sanitized.contains("jctVal"))
+        XCTAssertFalse(sanitized.contains("qqSkey"))
+        XCTAssertFalse(sanitized.contains("qrSigVal"))
         XCTAssertTrue(sanitized.contains("[REDACTED]"))
     }
 
