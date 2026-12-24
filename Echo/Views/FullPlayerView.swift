@@ -21,7 +21,7 @@ struct FullPlayerView: View {
     @AppStorage(QualitySettings.playQualityKey) private var playQualityRaw = AudioQuality.high.rawValue
 
     @State private var isImmersive = false
-    @State private var showLyricsOnly = false
+    @State private var isShowingLyrics = false
     @State private var showQueueSheet = false
     @State private var showQualitySheet = false
     @State private var showSourceSwitchSheet = false
@@ -44,14 +44,13 @@ struct FullPlayerView: View {
         }
         return theme.accentColor
     }
-    private var coverColorActive: Bool { coverColor.isEnabled && coverColor.palette != nil }
-    private var playerForeground: Color { coverColorActive ? .white : colors.onSurface }
-    private var playerSecondary: Color { coverColorActive ? Color.white.opacity(0.75) : colors.onSurfaceVariant }
+    private var playerForeground: Color { .white }
+    private var playerSecondary: Color { Color.white.opacity(0.74) }
     private var playerBackgroundColors: [Color] {
         if coverColor.isEnabled, let palette = coverColor.palette {
             return palette.backgroundGradientColors
         }
-        return [colors.container, colors.background]
+        return [Color(white: 0.16), Color(white: 0.06)]
     }
     private var controlSize: PlayerControlSize { PlayerControlSize(rawValue: controlSizeRaw) ?? .medium }
     private var toolbarPosition: PlayerToolbarPosition { PlayerToolbarPosition(rawValue: toolbarPositionRaw) ?? .bottom }
@@ -64,35 +63,88 @@ struct FullPlayerView: View {
         }
     }
 
+    private func setShowingLyrics(_ show: Bool) {
+        withAnimation(.spring(response: 0.38, dampingFraction: 0.88)) {
+            isShowingLyrics = show
+        }
+    }
+
     var body: some View {
         GeometryReader { geometry in
+            let isCompact = geometry.size.height < 720
             let isLandscape = horizontalSizeClass == .regular
                 || geometry.size.width > 700
                 || (geometry.size.width > geometry.size.height && geometry.size.width >= 560)
+
             ZStack {
+                // Blurred cover background + rich dark vertical gradient
                 PlayerCoverBackgroundLayer(
                     coverURL: displayedCoverURL,
                     fallbackColors: playerBackgroundColors
                 )
+                LinearGradient(
+                    stops: [
+                        .init(color: Color.black.opacity(0.28), location: 0.0),
+                        .init(color: Color.black.opacity(0.48), location: 0.48),
+                        .init(color: Color.black.opacity(0.76), location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .ignoresSafeArea()
 
                 if isImmersive {
                     immersiveLayout(size: geometry.size)
+                        .transition(.opacity)
+                } else if isShowingLyrics {
+                    LyricsView(
+                        embedded: true,
+                        isCompact: isCompact,
+                        onBackToCover: { setShowingLyrics(false) },
+                        onDismissPlayer: { closePlayer() },
+                        onShowTimer: { showTimer = true },
+                        onShowSourceSwitch: { showSourceSwitchSheet = true },
+                        onShowAddToPlaylist: {
+                            if let song = player.currentSong {
+                                addingToPlaylist = song
+                            }
+                        },
+                        onShowQueue: { showQueueSheet = true },
+                        onShowQuality: { showQualitySheet = true },
+                        onShowArtist: { showArtistDetail = true },
+                        onShowSongWiki: { showSongWiki = true },
+                        onShowTogether: { together = true },
+                        onShowArtwork: { showArtworkPreview = true },
+                        onEditSong: {
+                            if let song = player.currentSong {
+                                editing = song
+                            }
+                        }
+                    )
+                    .transition(.asymmetric(
+                        insertion: .opacity.combined(with: .move(edge: .trailing)),
+                        removal: .opacity.combined(with: .move(edge: .trailing))
+                    ))
                 } else if isLandscape {
-                    landscapeLayout(size: geometry.size)
+                    landscapeLayout(size: geometry.size, isCompact: isCompact)
+                        .transition(.opacity)
                 } else {
-                    portraitLayout(size: geometry.size)
+                    portraitLayout(size: geometry.size, isCompact: isCompact)
+                        .transition(.opacity)
                 }
             }
             .foregroundStyle(playerForeground)
-            .gesture(
+            .simultaneousGesture(
                 DragGesture(minimumDistance: 32).onEnded { gesture in
-                    if gesture.translation.height > 90 && abs(gesture.translation.width) < 80 {
+                    guard !isShowingLyrics, !isImmersive else { return }
+                    let dx = gesture.translation.width
+                    let dy = gesture.translation.height
+                    if dy > 90 && dy > abs(dx) * 1.2 {
                         closePlayer()
                     }
                 }
             )
         }
-        .fullScreenCover(isPresented: $showLyricsOnly) { LyricsView() }
         .fullScreenCover(isPresented: $showArtworkPreview) {
             ArtworkPreviewSheet(
                 url: displayedCoverURL,
@@ -145,44 +197,49 @@ struct FullPlayerView: View {
 
     // MARK: - Layouts
 
-    private func portraitLayout(size: CGSize) -> some View {
-        let coverSize = min(size.width - 56, max(160, size.height * 0.36))
-        return VStack(spacing: 14) {
+    private func portraitLayout(size: CGSize, isCompact: Bool) -> some View {
+        let horizontalPad: CGFloat = isCompact ? 20 : 24
+        let coverSize = min(
+            size.width - (isCompact ? 64 : 48),
+            max(160, size.height * (isCompact ? 0.34 : 0.42))
+        )
+        return VStack(spacing: isCompact ? 10 : 14) {
             topBar
-            Spacer(minLength: 4)
-            coverView(size: coverSize)
+            Spacer(minLength: isCompact ? 4 : 8)
+            coverView(size: coverSize, cornerRadius: isCompact ? 20 : 26)
             if toolbarPosition == .belowCover {
-                actionToolbar
+                bottomGlassCapsule(isCompact: isCompact)
             }
-            identitySection
-            lyricPreviewButton
-            Spacer(minLength: 4)
-            transportSection
+            Spacer(minLength: isCompact ? 2 : 6)
+            identitySection(isCompact: isCompact)
+            lyricPreviewButton(isCompact: isCompact)
+            transportSection(isCompact: isCompact)
             if toolbarPosition == .bottom {
-                actionToolbar
+                bottomGlassCapsule(isCompact: isCompact)
             }
         }
-        .padding(.horizontal, 24)
-        .padding(.bottom, 12)
+        .padding(.horizontal, horizontalPad)
+        .padding(.top, isCompact ? 4 : 8)
+        .padding(.bottom, isCompact ? 10 : 16)
     }
 
     /// 003 / 041 横屏双栏布局（左封面、右信息与控制，无视频）
-    private func landscapeLayout(size: CGSize) -> some View {
+    private func landscapeLayout(size: CGSize, isCompact: Bool) -> some View {
         let coverSize = min(size.height - 96, size.width * 0.36)
         return VStack(spacing: 8) {
             topBar
             HStack(spacing: 28) {
                 VStack(spacing: 12) {
-                    coverView(size: max(120, coverSize))
+                    coverView(size: max(120, coverSize), cornerRadius: 22)
                 }
                 .frame(maxWidth: size.width * 0.42)
 
                 VStack(spacing: 12) {
-                    identitySection
-                    lyricPreviewButton
+                    identitySection(isCompact: isCompact)
+                    lyricPreviewButton(isCompact: isCompact)
                     Spacer(minLength: 0)
-                    transportSection
-                    actionToolbar
+                    transportSection(isCompact: isCompact)
+                    bottomGlassCapsule(isCompact: isCompact)
                 }
                 .frame(maxWidth: .infinity)
             }
@@ -198,7 +255,7 @@ struct FullPlayerView: View {
         return VStack(spacing: 28) {
             Spacer()
             SongArtworkView(url: displayedCoverURL, size: max(160, coverSize), cornerRadius: 28)
-                .shadow(color: .black.opacity(0.28), radius: 24, y: 12)
+                .shadow(color: .black.opacity(0.38), radius: 28, y: 14)
             Text(currentLine)
                 .font(.system(size: coverLyricFontSize + 2, weight: .semibold))
                 .multilineTextAlignment(.center)
@@ -221,41 +278,43 @@ struct FullPlayerView: View {
     // MARK: - Subviews
 
     private var topBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             Button { closePlayer() } label: {
                 Image(systemName: "chevron.down")
-                    .font(.body.weight(.semibold))
-                    .frame(width: 38, height: 38)
-                    .echoGlassCapsule()
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 40, height: 40)
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel("返回")
 
             Spacer()
 
             if let source = player.resolvedSourceName, !source.isEmpty {
-                Text(source)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(playerSecondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .echoGlassCapsule()
+                Button { showSourceSwitchSheet = true } label: {
+                    Text(source)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(playerSecondary)
+                        .lineLimit(1)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .playerDarkLiquidGlassCapsule()
+                }
+                .accessibilityLabel("当前音源 \(source)，点击切换音源")
             }
 
             Spacer()
 
-            Button {
-                withAnimation(.easeInOut(duration: 0.25)) {
-                    isImmersive = true
-                }
-            } label: {
-                Image(systemName: "arrow.up.left.and.arrow.down.right")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(width: 38, height: 38)
-                    .echoGlassCapsule()
-            }
-            .accessibilityLabel("沉浸模式")
-
             if let song = player.currentSong {
+                Button { library.toggleFavorite(song) } label: {
+                    Image(systemName: library.isFavorite(song) ? "heart.fill" : "heart")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(library.isFavorite(song) ? Color.pink : .white)
+                        .frame(width: 40, height: 40)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel(library.isFavorite(song) ? "取消收藏" : "收藏")
+
                 Menu {
                     SongActions(
                         onEdit: { editing = song },
@@ -263,15 +322,29 @@ struct FullPlayerView: View {
                         song: song
                     )
                     Divider()
-                    Button { showSourceSwitchSheet = true } label: {
-                        Label("切换音源", systemImage: "arrow.triangle.2.circlepath")
-                    }
-                    Button { showArtworkPreview = true } label: {
-                        Label("查看封面原图", systemImage: "photo")
+                    Button { setShowingLyrics(true) } label: {
+                        Label("查看歌词", systemImage: "quote.bubble")
                     }
                     Button { showLyricsEditor = true } label: {
                         Label("编辑与匹配歌词", systemImage: "square.and.pencil")
                     }
+                    Button { showSourceSwitchSheet = true } label: {
+                        Label("切换音源", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    Button { showQualitySheet = true } label: {
+                        Label("音质与规格（\(AudioQuality.from(raw: playQualityRaw).rawValue.uppercased())）", systemImage: "hifispeaker")
+                    }
+                    Button { showArtworkPreview = true } label: {
+                        Label("查看封面原图", systemImage: "photo")
+                    }
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            isImmersive = true
+                        }
+                    } label: {
+                        Label("沉浸模式", systemImage: "arrow.up.left.and.arrow.down.right")
+                    }
+                    Divider()
                     Button { showSongWiki = true } label: {
                         Label("歌曲百科", systemImage: "book.pages")
                     }
@@ -280,9 +353,10 @@ struct FullPlayerView: View {
                     }
                 } label: {
                     Image(systemName: "ellipsis")
-                        .font(.body.weight(.semibold))
-                        .frame(width: 38, height: 38)
-                        .echoGlassCapsule()
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 40, height: 40)
+                        .contentShape(Rectangle())
                 }
                 .accessibilityLabel("更多选项")
             }
@@ -291,121 +365,113 @@ struct FullPlayerView: View {
     }
 
     @ViewBuilder
-    private func matchedCoverArtwork(size: CGFloat) -> some View {
+    private func matchedCoverArtwork(size: CGFloat, cornerRadius: CGFloat) -> some View {
         if let ns = coverNamespace {
-            SongArtworkView(url: displayedCoverURL, size: max(1, size), cornerRadius: 24)
+            SongArtworkView(url: displayedCoverURL, size: max(1, size), cornerRadius: cornerRadius)
                 .matchedGeometryEffect(id: "sharedPlayerCover", in: ns)
         } else {
-            SongArtworkView(url: displayedCoverURL, size: max(1, size), cornerRadius: 24)
+            SongArtworkView(url: displayedCoverURL, size: max(1, size), cornerRadius: cornerRadius)
         }
     }
 
-    private func coverView(size: CGFloat) -> some View {
-        matchedCoverArtwork(size: size)
-            .shadow(color: .black.opacity(0.22), radius: 20, y: 10)
+    private func coverView(size: CGFloat, cornerRadius: CGFloat) -> some View {
+        matchedCoverArtwork(size: size, cornerRadius: cornerRadius)
+            .shadow(color: .black.opacity(0.38), radius: 28, y: 14)
             .onTapGesture {
-                withAnimation(.easeInOut(duration: 0.25)) {
-                    isImmersive = true
-                }
+                setShowingLyrics(true)
             }
             .onLongPressGesture {
                 showArtworkPreview = true
             }
-            .gesture(
-                DragGesture(minimumDistance: 28).onEnded { gesture in
-                    if gesture.translation.width < -48 {
-                        showLyricsOnly = true
-                    } else if gesture.translation.height > 80 {
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 24).onEnded { gesture in
+                    let dx = gesture.translation.width
+                    let dy = gesture.translation.height
+                    if abs(dx) >= abs(dy) {
+                        if dx < -44 {
+                            setShowingLyrics(true)
+                        }
+                    } else if dy < -44 {
+                        setShowingLyrics(true)
+                    } else if dy > 80 {
                         closePlayer()
                     }
                 }
             )
-            .accessibilityHint("轻点进入沉浸模式，长按查看封面原图，左滑打开歌词")
+            .accessibilityHint("轻点、左滑或上滑查看歌词，长按查看封面原图，下滑收起播放器")
     }
 
-    private var identitySection: some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                MarqueeText(
-                    text: player.currentSong.map { library.displaySong($0).title } ?? "",
-                    font: .title3.bold(),
-                    alignment: .leading
-                )
+    private func identitySection(isCompact: Bool) -> some View {
+        VStack(spacing: isCompact ? 4 : 6) {
+            MarqueeText(
+                text: player.currentSong.map { library.displaySong($0).title } ?? "",
+                font: isCompact ? .headline.bold() : .title3.bold(),
+                alignment: .center
+            )
+            .foregroundStyle(.white)
+
+            if let song = player.currentSong {
+                let artistText = library.displaySong(song).artist
                 HStack(spacing: 8) {
-                    if let song = player.currentSong {
-                        let artistText = library.displaySong(song).artist
+                    if !artistText.isEmpty {
                         Button {
-                            if !artistText.isEmpty { showArtistDetail = true }
+                            showArtistDetail = true
                         } label: {
                             HStack(spacing: 3) {
                                 Text(artistText)
-                                    .font(.subheadline)
+                                    .font(isCompact ? .caption : .subheadline)
                                     .foregroundStyle(playerSecondary)
                                     .lineLimit(1)
-                                if !artistText.isEmpty {
-                                    Image(systemName: "chevron.right")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(playerSecondary.opacity(0.8))
-                                }
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(playerSecondary.opacity(0.75))
                             }
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("查看歌手 \(artistText)")
                     }
+
                     Button { showQualitySheet = true } label: {
                         Text(AudioQuality.from(raw: playQualityRaw).rawValue.uppercased())
                             .font(.caption2.weight(.bold))
-                            .foregroundStyle(playerAccent)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(playerAccent.opacity(0.14), in: Capsule())
+                            .foregroundStyle(Color.white.opacity(0.90))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .playerDarkLiquidGlassCapsule()
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("切换音质")
 
-                    if let song = player.currentSong,
-                       let moodTag = MoodChorusStore.moodTag(for: song.id, lyrics: player.lyrics) {
+                    if let moodTag = MoodChorusStore.moodTag(for: song.id, lyrics: player.lyrics) {
                         Text(moodTag)
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(playerSecondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(playerForeground.opacity(0.12), in: Capsule())
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .playerDarkLiquidGlassCapsule(interactive: false)
                     }
                 }
             }
-
-            Spacer(minLength: 8)
-
-            if let song = player.currentSong {
-                Button { library.toggleFavorite(song) } label: {
-                    Image(systemName: library.isFavorite(song) ? "heart.fill" : "heart")
-                        .font(.title3)
-                        .foregroundStyle(library.isFavorite(song) ? colors.primary : colors.onSurface)
-                        .frame(width: 40, height: 40)
-                        .echoGlassCapsule()
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(library.isFavorite(song) ? "取消收藏" : "收藏")
-            }
         }
+        .frame(maxWidth: .infinity)
     }
 
-    private var lyricPreviewButton: some View {
-        Button { showLyricsOnly = true } label: {
+    private func lyricPreviewButton(isCompact: Bool) -> some View {
+        Button { setShowingLyrics(true) } label: {
             Text(currentLine)
-                .font(.system(size: coverLyricFontSize, weight: .medium))
-                .foregroundStyle(playerForeground.opacity(0.9))
-                .lineLimit(2)
+                .font(.system(size: max(13, isCompact ? coverLyricFontSize - 1 : coverLyricFontSize), weight: .medium))
+                .foregroundStyle(Color.white.opacity(player.lyrics.isEmpty ? 0.52 : 0.86))
+                .lineLimit(isCompact ? 1 : 2)
                 .multilineTextAlignment(.center)
-                .frame(maxWidth: .infinity, minHeight: 38)
+                .frame(maxWidth: .infinity, minHeight: isCompact ? 24 : 34)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("打开歌词页")
+        .accessibilityLabel("打开歌词页，当前歌词：\(currentLine)")
     }
 
-    private var transportSection: some View {
-        VStack(spacing: 10) {
+    private func transportSection(isCompact: Bool) -> some View {
+        VStack(spacing: isCompact ? 12 : 18) {
             if let error = player.errorMessage {
                 Text(error).font(.caption).foregroundStyle(.red).lineLimit(2)
             }
@@ -413,25 +479,35 @@ struct FullPlayerView: View {
                 currentTime: player.currentTime,
                 duration: player.duration,
                 canSeek: player.canSeek,
-                accentColor: playerAccent,
+                accentColor: .white,
                 songId: player.currentSong?.id,
                 lyrics: player.lyrics,
                 lyricOffset: player.lyricOffset,
                 onSeek: { player.seek(to: $0) }
             )
-            controlsSection
+            controlsSection(isCompact: isCompact)
         }
     }
 
-    private var controlsSection: some View {
-        let playSize = controlSize.playButtonDiameter
-        let skipSize = controlSize.skipButtonSize
+    private func controlsSection(isCompact: Bool) -> some View {
+        let sizeFactor: CGFloat = {
+            switch controlSize {
+            case .small: return 0.88
+            case .medium: return 1.0
+            case .large: return 1.12
+            }
+        }()
+        let playFontSize: CGFloat = (isCompact ? 38 : 44) * sizeFactor
+        let skipFontSize: CGFloat = (isCompact ? 24 : 28) * sizeFactor
+        let playFrame = controlSize.playButtonDiameter * (isCompact ? 0.90 : 1.0)
+        let skipFrame = controlSize.skipButtonSize
         return HStack {
             Button { player.playMode.cycle() } label: {
                 Image(systemName: player.playMode.iconName)
-                    .font(.title3)
-                    .foregroundStyle(playerSecondary)
+                    .font(.system(size: isCompact ? 18 : 20, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.78))
                     .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(player.playMode.label)
@@ -439,9 +515,11 @@ struct FullPlayerView: View {
             Spacer()
 
             Button { player.previous() } label: {
-                Image(systemName: "backward.end.fill")
-                    .font(.title2)
-                    .frame(width: skipSize, height: skipSize)
+                Image(systemName: "backward.fill")
+                    .font(.system(size: skipFontSize, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: skipFrame, height: skipFrame)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("上一首")
@@ -449,19 +527,17 @@ struct FullPlayerView: View {
             Spacer()
 
             Button { player.togglePlayPause() } label: {
-                ZStack {
-                    Circle()
-                        .fill(playerAccent)
-                        .frame(width: playSize, height: playSize)
-                        .shadow(color: playerAccent.opacity(0.32), radius: 10, y: 4)
+                Group {
                     if player.isLoading {
-                        ProgressView().tint(colors.onPrimary)
+                        ProgressView().tint(.white)
                     } else {
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.title2)
-                            .foregroundStyle(colors.onPrimary)
+                            .font(.system(size: playFontSize, weight: .bold))
+                            .foregroundStyle(.white)
                     }
                 }
+                .frame(width: playFrame, height: playFrame)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
@@ -469,9 +545,11 @@ struct FullPlayerView: View {
             Spacer()
 
             Button { player.next() } label: {
-                Image(systemName: "forward.end.fill")
-                    .font(.title2)
-                    .frame(width: skipSize, height: skipSize)
+                Image(systemName: "forward.fill")
+                    .font(.system(size: skipFontSize, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: skipFrame, height: skipFrame)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("下一首")
@@ -480,75 +558,62 @@ struct FullPlayerView: View {
 
             Button { showQueueSheet = true } label: {
                 Image(systemName: "music.note.list")
-                    .font(.title3)
-                    .foregroundStyle(playerSecondary)
+                    .font(.system(size: isCompact ? 18 : 20, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.78))
                     .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("播放队列")
         }
     }
 
-    /// 042 播放页玻璃圆按钮工具栏（保留定时/音质/歌词/编辑/添加到歌单入口）
-    private var actionToolbar: some View {
-        let btnSize = controlSize.toolbarButtonSize
-        return EchoGlassContainer(spacing: 10) {
-            HStack(spacing: 12) {
+    /// Bottom wide dark translucent Liquid Glass capsule: timer / source / AirPlay / add
+    private func bottomGlassCapsule(isCompact: Bool) -> some View {
+        let iconSize: CGFloat = isCompact ? 17 : 19
+        let minHeight = max(isCompact ? 42 : 48, controlSize.toolbarButtonSize + (isCompact ? 2 : 6))
+        return EchoGlassContainer(spacing: 0) {
+            HStack(spacing: 0) {
                 Button { showTimer = true } label: {
                     SleepTimerLabel()
-                        .frame(minWidth: btnSize, minHeight: btnSize)
-                        .padding(.horizontal, player.sleepTimer == nil ? 0 : 8)
-                        .echoGlassCapsule()
+                        .font(.system(size: iconSize, weight: .medium))
+                        .frame(maxWidth: .infinity, minHeight: minHeight)
+                        .contentShape(Rectangle())
                 }
                 .accessibilityLabel("定时关闭")
 
-                Button { showQualitySheet = true } label: {
-                    Image(systemName: "hifispeaker")
-                        .frame(width: btnSize, height: btnSize)
-                        .echoGlassCapsule()
+                Button { showSourceSwitchSheet = true } label: {
+                    Image(systemName: "waveform")
+                        .font(.system(size: iconSize, weight: .medium))
+                        .frame(maxWidth: .infinity, minHeight: minHeight)
+                        .contentShape(Rectangle())
                 }
-                .accessibilityLabel("音质与规格")
-
-                Button { showLyricsOnly = true } label: {
-                    Image(systemName: "quote.bubble")
-                        .frame(width: btnSize, height: btnSize)
-                        .echoGlassCapsule()
-                }
-                .accessibilityLabel("歌词页")
-
-                Button { showLyricsEditor = true } label: {
-                    Image(systemName: "square.and.pencil")
-                        .frame(width: btnSize, height: btnSize)
-                        .echoGlassCapsule()
-                }
-                .accessibilityLabel("编辑歌词")
+                .accessibilityLabel("切换音源")
 
                 AudioRoutePickerButton(
-                    tintColor: UIColor(playerForeground),
+                    tintColor: UIColor(white: 1.0, alpha: 0.92),
                     activeTintColor: UIColor(playerAccent)
                 )
-                .frame(width: btnSize, height: btnSize)
-                .echoGlassCapsule()
+                .frame(maxWidth: .infinity, minHeight: minHeight)
                 .accessibilityLabel("投屏与音频输出")
 
-                Menu {
-                    ForEach(library.playlists) { list in
-                        Button(list.name) {
-                            if let song = player.currentSong {
-                                library.addSong(song, to: list.id)
-                            }
-                        }
+                Button {
+                    if let song = player.currentSong {
+                        addingToPlaylist = song
                     }
                 } label: {
-                    Image(systemName: "text.badge.plus")
-                        .frame(width: btnSize, height: btnSize)
-                        .echoGlassCapsule()
+                    Image(systemName: "plus")
+                        .font(.system(size: iconSize + 1, weight: .medium))
+                        .frame(maxWidth: .infinity, minHeight: minHeight)
+                        .contentShape(Rectangle())
                 }
-                .disabled(library.playlists.isEmpty)
+                .disabled(player.currentSong == nil)
                 .accessibilityLabel("添加到歌单")
             }
-            .font(.subheadline.weight(.medium))
+            .foregroundStyle(Color.white.opacity(0.92))
             .buttonStyle(.plain)
+            .padding(.horizontal, 12)
+            .playerDarkLiquidGlassCapsule()
         }
     }
 

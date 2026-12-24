@@ -3,14 +3,29 @@ import UIKit
 
 @MainActor
 struct LyricsView: View {
+    var embedded: Bool = false
+    var isCompact: Bool = false
+    var onBackToCover: (() -> Void)? = nil
+    var onDismissPlayer: (() -> Void)? = nil
+    var onShowTimer: (() -> Void)? = nil
+    var onShowSourceSwitch: (() -> Void)? = nil
+    var onShowAddToPlaylist: (() -> Void)? = nil
+    var onShowQueue: (() -> Void)? = nil
+    var onShowQuality: (() -> Void)? = nil
+    var onShowArtist: (() -> Void)? = nil
+    var onShowSongWiki: (() -> Void)? = nil
+    var onShowTogether: (() -> Void)? = nil
+    var onShowArtwork: (() -> Void)? = nil
+    var onEditSong: (() -> Void)? = nil
+
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var theme: ThemeManager
 
     @AppStorage(EchoPlayerStorageKeys.lyricDisplayMode) private var displayModeRaw = LyricDisplayMode.bilingual.rawValue
-    @AppStorage(EchoPlayerStorageKeys.pageLyricFontSize) private var pageFontSize: Double = 20
-    @AppStorage(EchoPlayerStorageKeys.translationFontSize) private var translationFontSize: Double = 14
+    @AppStorage(EchoPlayerStorageKeys.pageLyricFontSize) private var pageFontSize: Double = 24
+    @AppStorage(EchoPlayerStorageKeys.translationFontSize) private var translationFontSize: Double = 15
     @AppStorage(EchoPlayerStorageKeys.inactiveLyricBlurEnabled) private var inactiveBlurEnabled = true
     @AppStorage(EchoPlayerStorageKeys.inactiveLyricBlurRadius) private var inactiveBlurRadius: Double = 1.6
     @AppStorage(EchoPlayerStorageKeys.lyricsHapticsEnabled) private var hapticsEnabled = true
@@ -20,6 +35,9 @@ struct LyricsView: View {
     @State private var showShareSheet = false
     @State private var showEditorSheet = false
     @State private var showQuickPreferences = false
+    @State private var showLocalTimerSheet = false
+    @State private var showLocalQueueSheet = false
+    @State private var localAddingToPlaylist: Song?
 
     private var displayMode: LyricDisplayMode {
         LyricDisplayMode(rawValue: displayModeRaw) ?? .bilingual
@@ -29,19 +47,64 @@ struct LyricsView: View {
         player.lyrics.filter { selectedLineIds.contains($0.id) }
     }
 
+    private var effectiveFontSize: CGFloat {
+        let base = max(20, CGFloat(pageFontSize))
+        return isCompact ? max(18, base - 3) : base
+    }
+
+    private var effectiveTranslationSize: CGFloat {
+        let base = max(13, CGFloat(translationFontSize))
+        return isCompact ? max(12, base - 1) : base
+    }
+
+    private func handleBack() {
+        if let onBackToCover {
+            onBackToCover()
+        } else {
+            dismiss()
+        }
+    }
+
+    private func handleDismissPlayer() {
+        if let onDismissPlayer {
+            onDismissPlayer()
+        } else {
+            handleBack()
+        }
+    }
+
+    private func openTimer() {
+        if let onShowTimer {
+            onShowTimer()
+        } else {
+            showLocalTimerSheet = true
+        }
+    }
+
+    private func openQueue() {
+        if let onShowQueue {
+            onShowQueue()
+        } else {
+            showLocalQueueSheet = true
+        }
+    }
+
+    private func openAddToPlaylist() {
+        if let onShowAddToPlaylist {
+            onShowAddToPlaylist()
+        } else if let song = player.currentSong {
+            localAddingToPlaylist = song
+        }
+    }
+
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
+        GeometryReader { geo in
+            let horizontalSwipeZoneMaxY = geo.size.height - (isCompact ? 156 : 176)
+            VStack(spacing: isCompact ? 10 : 14) {
+                topHeader
+
                 if player.lyrics.isEmpty {
-                    ContentUnavailableView {
-                        Label("暂无歌词", systemImage: "text.bubble")
-                    } description: {
-                        Text("可点击右上角编辑或重新匹配歌词")
-                    } actions: {
-                        Button("编辑与匹配歌词") { showEditorSheet = true }
-                            .buttonStyle(.borderedProminent)
-                    }
-                    .frame(maxHeight: .infinity)
+                    emptyLyricsView
                 } else {
                     linesList
                 }
@@ -49,128 +112,266 @@ struct LyricsView: View {
                 if isSelectingLines {
                     selectionBar
                 } else {
-                    bottomControls
+                    bottomSection
                 }
             }
-            .background(theme.current.palette.background.ignoresSafeArea())
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    if isSelectingLines {
-                        Button("取消") {
-                            isSelectingLines = false
-                            selectedLineIds.removeAll()
+            .padding(.horizontal, isCompact ? 20 : 24)
+            .padding(.top, isCompact ? 6 : 10)
+            .padding(.bottom, isCompact ? 8 : 14)
+            .frame(width: geo.size.width, height: geo.size.height)
+            .foregroundStyle(.white)
+            .background {
+                if !embedded {
+                    Color.black.ignoresSafeArea()
+                }
+            }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 32).onEnded { gesture in
+                    let dx = gesture.translation.width
+                    let dy = gesture.translation.height
+                    // Horizontal right swipe above bottom transport returns to cover without conflicting with progress bar scrubbing
+                    if gesture.startLocation.y < horizontalSwipeZoneMaxY,
+                       dx > 56,
+                       abs(dx) > abs(dy) * 1.35 {
+                        handleBack()
+                    }
+                }
+            )
+        }
+        .sheet(isPresented: $showEditorSheet) { LyricsEditorSheet() }
+        .sheet(isPresented: $showLocalTimerSheet) { SleepTimerSheet() }
+        .sheet(isPresented: $showLocalQueueSheet) { PlayQueueSheet() }
+        .sheet(item: $localAddingToPlaylist) { PlaylistInsertPreviewSheet(song: $0) }
+        .sheet(isPresented: $showShareSheet) {
+            if let song = player.currentSong {
+                let display = library.displaySong(song)
+                LyricsShareSheet(
+                    songTitle: display.title,
+                    songArtist: display.artist,
+                    coverURL: display.coverURL,
+                    selectedLines: selectedLines,
+                    accentColor: theme.accentColor
+                )
+            }
+        }
+    }
+
+    // MARK: - Top Header (Small Cover + Title/Artist + Menu)
+
+    private var topHeader: some View {
+        HStack(spacing: 12) {
+            if isSelectingLines {
+                Button("取消") {
+                    isSelectingLines = false
+                    selectedLineIds.removeAll()
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                Spacer()
+            } else {
+                Button { handleBack() } label: {
+                    HStack(spacing: 12) {
+                        SongArtworkView(
+                            url: player.currentSong.map { library.displaySong($0).coverURL } ?? nil,
+                            size: isCompact ? 40 : 46,
+                            cornerRadius: 10
+                        )
+                        .shadow(color: .black.opacity(0.32), radius: 8, y: 4)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(player.currentSong.map { library.displaySong($0).title } ?? "")
+                                .font(isCompact ? .subheadline.weight(.bold) : .headline.weight(.bold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                            Text(player.currentSong.map { library.displaySong($0).artist } ?? "")
+                                .font(.caption)
+                                .foregroundStyle(Color.white.opacity(0.72))
+                                .lineLimit(1)
                         }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("返回封面")
+
+                Spacer(minLength: 8)
+
+                if let song = player.currentSong {
+                    Button { library.toggleFavorite(song) } label: {
+                        Image(systemName: library.isFavorite(song) ? "heart.fill" : "heart")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(library.isFavorite(song) ? Color.pink : .white)
+                            .frame(width: 34, height: 34)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(library.isFavorite(song) ? "取消收藏" : "收藏")
+                }
+
+                Button {
+                    displayModeRaw = displayMode.next().rawValue
+                } label: {
+                    Text(displayMode.shortName)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 30, height: 30)
+                        .playerDarkLiquidGlassCapsule()
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("切换歌词显示模式，当前\(displayMode.displayName)")
+
+                Menu {
+                    lyricsMenuContent
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("歌词选项")
+                .popover(isPresented: $showQuickPreferences, arrowEdge: .top) {
+                    quickPreferencesPopover
+                        .presentationCompactAdaptation(.popover)
+                }
+            }
+        }
+        .contentShape(Rectangle())
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 24).onEnded { gesture in
+                let dx = gesture.translation.width
+                let dy = gesture.translation.height
+                if dy > 44 && dy > abs(dx) * 1.2 {
+                    if dy > 110 {
+                        handleDismissPlayer()
                     } else {
-                        Button { dismiss() } label: {
-                            Image(systemName: "chevron.down")
-                        }
-                        .accessibilityLabel("返回")
-                    }
-                }
-
-                if let song = player.currentSong {
-                    ToolbarItem(placement: .principal) {
-                        VStack(spacing: 1) {
-                            Text(library.displaySong(song).title).font(.headline)
-                            Text(library.displaySong(song).artist).font(.caption).foregroundStyle(.secondary)
-                        }
-                        .lineLimit(1)
-                    }
-
-                    ToolbarItemGroup(placement: .topBarTrailing) {
-                        if !isSelectingLines {
-                            Button {
-                                displayModeRaw = displayMode.next().rawValue
-                            } label: {
-                                Text(displayMode.shortName)
-                                    .font(.caption.weight(.bold))
-                                    .frame(width: 28, height: 28)
-                                    .background(theme.accentColor.opacity(0.16), in: Circle())
-                            }
-                            .accessibilityLabel("切换歌词显示模式，当前\(displayMode.displayName)")
-
-                            Button {
-                                showQuickPreferences = true
-                            } label: {
-                                Image(systemName: "textformat.size")
-                            }
-                            .accessibilityLabel("字号与歌词偏移")
-                            .popover(isPresented: $showQuickPreferences, arrowEdge: .top) {
-                                quickPreferencesPopover
-                                    .presentationCompactAdaptation(.popover)
-                            }
-
-                            Menu {
-                                Picker("显示模式", selection: $displayModeRaw) {
-                                    ForEach(LyricDisplayMode.allCases) { mode in
-                                        Text(mode.displayName).tag(mode.rawValue)
-                                    }
-                                }
-                                Menu("切换歌词来源（\(player.lyricSourceLabel)）") {
-                                    ForEach(LyricSourcePreference.allCases) { source in
-                                        Button {
-                                            player.reloadLyrics(sourceOverride: source)
-                                        } label: {
-                                            Text(source.isAvailable ? source.displayName : "\(source.displayName)（需镜像配置）")
-                                        }
-                                        .disabled(!source.isAvailable)
-                                    }
-                                }
-                                Button {
-                                    showQuickPreferences = true
-                                } label: {
-                                    Label("字号与歌词偏移", systemImage: "textformat.size")
-                                }
-                                Button {
-                                    isSelectingLines = true
-                                    if let idx = player.currentLyricIndex {
-                                        selectedLineIds = [idx]
-                                    }
-                                } label: {
-                                    Label("选行复制 / 分享卡", systemImage: "checkmark.circle")
-                                }
-                                .disabled(player.lyrics.isEmpty)
-
-                                Button { showEditorSheet = true } label: {
-                                    Label("编辑与匹配歌词", systemImage: "square.and.pencil")
-                                }
-
-                                Button { library.toggleFavorite(song) } label: {
-                                    Label(
-                                        library.isFavorite(song) ? "取消收藏" : "收藏歌曲",
-                                        systemImage: library.isFavorite(song) ? "heart.fill" : "heart"
-                                    )
-                                }
-                            } label: {
-                                Image(systemName: "ellipsis.circle")
-                            }
-                        }
+                        handleBack()
                     }
                 }
             }
-            .sheet(isPresented: $showEditorSheet) { LyricsEditorSheet() }
-            .sheet(isPresented: $showShareSheet) {
-                if let song = player.currentSong {
-                    let display = library.displaySong(song)
-                    LyricsShareSheet(
-                        songTitle: display.title,
-                        songArtist: display.artist,
-                        coverURL: song.coverURL,
-                        selectedLines: selectedLines,
-                        accentColor: theme.accentColor
-                    )
+        )
+    }
+
+    @ViewBuilder
+    private var lyricsMenuContent: some View {
+        Picker("显示模式", selection: $displayModeRaw) {
+            ForEach(LyricDisplayMode.allCases) { mode in
+                Text(mode.displayName).tag(mode.rawValue)
+            }
+        }
+
+        Menu("切换歌词来源（\(player.lyricSourceLabel)）") {
+            ForEach(LyricSourcePreference.allCases) { source in
+                Button {
+                    player.reloadLyrics(sourceOverride: source)
+                } label: {
+                    Text(source.isAvailable ? source.displayName : "\(source.displayName)（需镜像配置）")
+                }
+                .disabled(!source.isAvailable)
+            }
+        }
+
+        Button {
+            showQuickPreferences = true
+        } label: {
+            Label("字号与歌词偏移", systemImage: "textformat.size")
+        }
+
+        Button {
+            isSelectingLines = true
+            if let idx = player.currentLyricIndex {
+                selectedLineIds = [idx]
+            }
+        } label: {
+            Label("选行复制 / 分享卡", systemImage: "checkmark.circle")
+        }
+        .disabled(player.lyrics.isEmpty)
+
+        Button { showEditorSheet = true } label: {
+            Label("编辑与匹配歌词", systemImage: "square.and.pencil")
+        }
+
+        if let song = player.currentSong {
+            Divider()
+            Button { library.toggleFavorite(song) } label: {
+                Label(
+                    library.isFavorite(song) ? "取消收藏" : "收藏歌曲",
+                    systemImage: library.isFavorite(song) ? "heart.fill" : "heart"
+                )
+            }
+            if let onShowArtist {
+                Button { onShowArtist() } label: {
+                    Label("查看歌手", systemImage: "person")
+                }
+            }
+            if let onShowQuality {
+                Button { onShowQuality() } label: {
+                    Label("音质与规格", systemImage: "hifispeaker")
+                }
+            }
+            if let onShowArtwork {
+                Button { onShowArtwork() } label: {
+                    Label("查看封面原图", systemImage: "photo")
+                }
+            }
+            if let onEditSong {
+                Button { onEditSong() } label: {
+                    Label("编辑歌曲信息", systemImage: "pencil")
+                }
+            }
+            if let onShowSongWiki {
+                Button { onShowSongWiki() } label: {
+                    Label("歌曲百科", systemImage: "book.pages")
+                }
+            }
+            if let onShowTogether {
+                Button { onShowTogether() } label: {
+                    Label("一起听", systemImage: "person.2")
+                }
+            }
+            Button { openQueue() } label: {
+                Label("播放队列", systemImage: "music.note.list")
+            }
+            if onDismissPlayer != nil {
+                Divider()
+                Button { handleDismissPlayer() } label: {
+                    Label("收起播放器", systemImage: "chevron.down")
                 }
             }
         }
     }
 
-    // MARK: - Lines List (LazyVStack + 084 动态高亮模糊 + 079 双语/音译 + 165 触觉)
+    // MARK: - Empty State
+
+    private var emptyLyricsView: some View {
+        VStack(spacing: 14) {
+            Spacer()
+            Image(systemName: "text.bubble")
+                .font(.system(size: 36))
+                .foregroundStyle(Color.white.opacity(0.45))
+            Text("暂无歌词")
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(Color.white.opacity(0.85))
+            Text("可点击右上角编辑或重新匹配歌词")
+                .font(.subheadline)
+                .foregroundStyle(Color.white.opacity(0.55))
+            Button("编辑与匹配歌词") { showEditorSheet = true }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .playerDarkLiquidGlassCapsule()
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - Lines List (Large Left-Aligned, Current Bold White, Others Faded)
 
     private var linesList: some View {
         ScrollViewReader { proxy in
             ScrollView(showsIndicators: false) {
-                LazyVStack(spacing: 22) {
+                LazyVStack(alignment: .leading, spacing: isCompact ? 18 : 24) {
                     ForEach(player.lyrics) { line in
                         let active = player.currentLyricIndex == line.id
                         let selected = selectedLineIds.contains(line.id)
@@ -182,35 +383,36 @@ struct LyricsView: View {
                                 player.seek(to: line.seekTime(offset: player.lyricOffset))
                             }
                         } label: {
-                            HStack(spacing: 12) {
+                            HStack(alignment: .top, spacing: 12) {
                                 if isSelectingLines {
                                     Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                                        .foregroundStyle(selected ? theme.accentColor : .secondary)
+                                        .foregroundStyle(selected ? .white : Color.white.opacity(0.45))
                                         .font(.title3)
+                                        .padding(.top, 2)
                                 }
-                                VStack(spacing: 6) {
+                                VStack(alignment: .leading, spacing: 6) {
                                     primaryLyricText(line, active: active)
-                                        .font(.system(size: pageFontSize, weight: active ? .bold : .medium))
-                                        .multilineTextAlignment(isSelectingLines ? .leading : .center)
-                                        .frame(maxWidth: .infinity, alignment: isSelectingLines ? .leading : .center)
+                                        .font(.system(size: effectiveFontSize, weight: active ? .bold : .semibold))
+                                        .multilineTextAlignment(.leading)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
 
                                     if let secondary = secondaryLineText(for: line), !secondary.isEmpty {
                                         Text(secondary)
-                                            .font(.system(size: translationFontSize, weight: .regular))
-                                            .foregroundStyle(active ? theme.accentColor.opacity(0.85) : .secondary)
-                                            .multilineTextAlignment(isSelectingLines ? .leading : .center)
-                                            .frame(maxWidth: .infinity, alignment: isSelectingLines ? .leading : .center)
+                                            .font(.system(size: effectiveTranslationSize, weight: active ? .medium : .regular))
+                                            .foregroundStyle(active ? Color.white.opacity(0.82) : Color.white.opacity(0.32))
+                                            .multilineTextAlignment(.leading)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
                                     }
                                 }
                             }
-                            .scaleEffect(active && !isSelectingLines ? 1.04 : 1.0)
-                            .opacity(active || isSelectingLines ? 1.0 : 0.56)
+                            .scaleEffect(active && !isSelectingLines ? 1.02 : 1.0, anchor: .leading)
+                            .opacity(active || isSelectingLines ? 1.0 : 0.42)
                             .blur(radius: (!active && !isSelectingLines && inactiveBlurEnabled) ? inactiveBlurRadius : 0)
                             .padding(.vertical, 4)
-                            .padding(.horizontal, isSelectingLines ? 12 : 0)
+                            .padding(.horizontal, isSelectingLines ? 10 : 0)
                             .background(
                                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .fill(selected ? theme.accentColor.opacity(0.12) : .clear)
+                                    .fill(selected ? Color.white.opacity(0.14) : .clear)
                             )
                             .contentShape(Rectangle())
                         }
@@ -218,15 +420,26 @@ struct LyricsView: View {
                         .id(line.id)
                     }
                 }
-                .padding(.horizontal, 24)
-                .padding(.vertical, 48)
+                .padding(.vertical, isCompact ? 28 : 44)
             }
+            .mask(
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0.0),
+                        .init(color: .black, location: 0.08),
+                        .init(color: .black, location: 0.90),
+                        .init(color: .clear, location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
             .onChange(of: player.currentLyricIndex, initial: true) { oldIndex, newIndex in
                 guard !isSelectingLines else { return }
                 if oldIndex != nil && oldIndex != newIndex {
                     triggerSelectionHaptic()
                 }
-                withAnimation(.easeInOut(duration: 0.25)) {
+                withAnimation(.easeInOut(duration: 0.28)) {
                     proxy.scrollTo(newIndex ?? 0, anchor: .center)
                 }
             }
@@ -245,16 +458,15 @@ struct LyricsView: View {
         }
 
         guard active else {
-            return Text(primaryString).foregroundColor(.secondary)
+            return Text(primaryString).foregroundColor(Color.white.opacity(0.55))
         }
-        let accent = theme.accentColor
         guard (displayMode == .original || displayMode == .bilingual), !line.words.isEmpty else {
-            return Text(primaryString).foregroundColor(accent)
+            return Text(primaryString).foregroundColor(.white)
         }
         let time = player.currentTime - player.lyricOffset
         return line.words.reduce(Text("")) { result, word in
             let progress = word.progress(at: time)
-            let color = progress == 0 ? Color.secondary : accent.opacity(0.55 + 0.45 * progress)
+            let color = progress == 0 ? Color.white.opacity(0.42) : Color.white.opacity(0.45 + 0.55 * progress)
             return result + Text(verbatim: word.text).foregroundColor(color)
         }
     }
@@ -270,13 +482,114 @@ struct LyricsView: View {
         }
     }
 
-    // MARK: - Bottom Bars
+    // MARK: - Bottom Section (Thin Progress + Prev/Play/Next + 3 Plain White Icons No Capsule)
+
+    private var bottomSection: some View {
+        VStack(spacing: isCompact ? 10 : 14) {
+            MoodWaveProgressBar(
+                currentTime: player.currentTime,
+                duration: player.duration,
+                canSeek: player.canSeek,
+                accentColor: .white,
+                songId: player.currentSong?.id,
+                lyrics: player.lyrics,
+                lyricOffset: player.lyricOffset,
+                onSeek: { player.seek(to: $0) }
+            )
+
+            HStack(spacing: isCompact ? 42 : 52) {
+                Button(action: player.previous) {
+                    Image(systemName: "backward.fill")
+                        .font(.system(size: isCompact ? 22 : 26, weight: .semibold))
+                        .frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("上一首")
+
+                Button(action: player.togglePlayPause) {
+                    Group {
+                        if player.isLoading {
+                            ProgressView().tint(.white)
+                        } else {
+                            Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                                .font(.system(size: isCompact ? 34 : 40, weight: .bold))
+                        }
+                    }
+                    .frame(width: 56, height: 56)
+                }
+                .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
+
+                Button(action: player.next) {
+                    Image(systemName: "forward.fill")
+                        .font(.system(size: isCompact ? 22 : 26, weight: .semibold))
+                        .frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("下一首")
+            }
+            .foregroundStyle(.white)
+            .buttonStyle(.plain)
+
+            // Bottom white icons, NO capsule
+            HStack {
+                Button {
+                    openTimer()
+                } label: {
+                    SleepTimerLabel()
+                        .font(.system(size: isCompact ? 17 : 19, weight: .medium))
+                        .frame(width: 44, height: 40)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("定时关闭")
+
+                Spacer()
+
+                if let onShowSourceSwitch {
+                    Button {
+                        onShowSourceSwitch()
+                    } label: {
+                        Image(systemName: "waveform")
+                            .font(.system(size: isCompact ? 17 : 19, weight: .medium))
+                            .frame(width: 44, height: 40)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("切换音源")
+
+                    Spacer()
+                }
+
+                Button {
+                    openQueue()
+                } label: {
+                    Image(systemName: "music.note.list")
+                        .font(.system(size: isCompact ? 17 : 19, weight: .medium))
+                        .frame(width: 44, height: 40)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("播放队列")
+
+                Spacer()
+
+                Button {
+                    openAddToPlaylist()
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: isCompact ? 18 : 20, weight: .medium))
+                        .frame(width: 44, height: 40)
+                        .contentShape(Rectangle())
+                }
+                .disabled(player.currentSong == nil)
+                .accessibilityLabel("添加到歌单")
+            }
+            .foregroundStyle(Color.white.opacity(0.88))
+            .buttonStyle(.plain)
+            .padding(.horizontal, 20)
+        }
+    }
 
     private var selectionBar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Text("已选 \(selectedLineIds.count) 行")
                 .font(.subheadline.weight(.medium))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.white.opacity(0.78))
             Spacer()
             Button {
                 let text = selectedLines.map(\.text).joined(separator: "\n")
@@ -285,21 +598,35 @@ struct LyricsView: View {
                 selectedLineIds.removeAll()
             } label: {
                 Label("复制", systemImage: "doc.on.doc")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.white.opacity(0.16), in: Capsule(style: .continuous))
+                    .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(.plain)
+            .opacity(selectedLineIds.isEmpty ? 0.45 : 1.0)
             .disabled(selectedLineIds.isEmpty)
 
             Button {
                 showShareSheet = true
             } label: {
                 Label("分享卡", systemImage: "square.and.arrow.up")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(theme.accentColor, in: Capsule(style: .continuous))
+                    .shadow(color: theme.accentColor.opacity(0.36), radius: 8, y: 3)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.plain)
+            .opacity(selectedLineIds.isEmpty ? 0.45 : 1.0)
             .disabled(selectedLineIds.isEmpty)
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 12)
-        .background(.bar)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .playerDarkLiquidGlassCapsule(interactive: false)
     }
 
     private var quickPreferencesPopover: some View {
@@ -314,7 +641,7 @@ struct LyricsView: View {
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                 }
-                Slider(value: $pageFontSize, in: 14...32, step: 1)
+                Slider(value: $pageFontSize, in: 16...34, step: 1)
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -362,21 +689,6 @@ struct LyricsView: View {
         }
         .padding(16)
         .frame(width: 280)
-    }
-
-    private var bottomControls: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 40) {
-                Button(action: player.previous) { Image(systemName: "backward.end.fill") }
-                Button(action: player.togglePlayPause) {
-                    Image(systemName: player.isPlaying || player.isLoading ? "pause.fill" : "play.fill")
-                }
-                Button(action: player.next) { Image(systemName: "forward.end.fill") }
-            }
-            .font(.title2)
-            .frame(height: 52)
-        }
-        .padding(.bottom, 6)
     }
 
     private func toggleSelection(_ id: Int) {
