@@ -49,6 +49,9 @@ final class AudioPlayerManager: ObservableObject {
     @Published private(set) var duration: TimeInterval = 0
     @Published private(set) var resolvedSourceName: String?
     @Published private(set) var errorMessage: String?
+    @Published private(set) var isPrivateFMActive: Bool = false
+    private var privateFMFetcher: (@Sendable () async -> [Song])?
+    private var isRefillingFM = false
     static let playbackRateKey = "playback.rate"
     static let supportedPlaybackRates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
 
@@ -78,7 +81,12 @@ final class AudioPlayerManager: ObservableObject {
     }
     @Published private(set) var sleepTimer: SleepTimer?
     @Published private(set) var lyricOffsetSteps = 0
-    var lyricOffset: Double { Double(lyricOffsetSteps) / 10 }
+    @Published private(set) var lyricSourceKey: LyricOffsetSourceKey?
+    @Published private(set) var lyricSourceLabel: String = "自动"
+    var lyricOffset: Double {
+        let base = lyricSourceKey.map { LyricDefaultOffsetStore.offset(for: $0) } ?? 0
+        return base + Double(lyricOffsetSteps) / 10
+    }
     @Published var preferWordLyrics = UserDefaults.standard.object(forKey: "lyrics.words") as? Bool ?? true {
         didSet {
             UserDefaults.standard.set(preferWordLyrics, forKey: "lyrics.words")
@@ -112,9 +120,12 @@ final class AudioPlayerManager: ObservableObject {
     private var generation = UUID()
     var canSeek: Bool { pendingPosition == nil && player.currentItem?.status == .readyToPlay && duration > 0 }
     private var loadTask: Task<Void, Never>?
+    private var prefetchTask: Task<Void, Never>?
     private var lyricsTask: Task<Void, Never>?
     private var artworkTask: Task<Void, Never>?
     private var cachedArtwork: MPMediaItemArtwork?
+    private var playSessionStartedAt: Date?
+    private var playSessionSongId: String?
 
     private var metadataObservation: AnyCancellable?
     private weak var libraryStore: LibraryStore?
@@ -151,6 +162,7 @@ final class AudioPlayerManager: ObservableObject {
         }
         for (command, token) in targets { command.removeTarget(token) }
         loadTask?.cancel()
+        prefetchTask?.cancel()
         artworkTask?.cancel()
         lyricsTask?.cancel()
         let id = backgroundID
@@ -174,8 +186,19 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     private func checkpoint() {
+        flushPlaySessionDuration()
         checkpointTime = currentTime
         store.saveCursor(currentSong.map { PlaybackCursor(songID: $0.id, seconds: currentTime) })
+    }
+
+    private func flushPlaySessionDuration() {
+        guard let started = playSessionStartedAt, let songId = playSessionSongId else { return }
+        let now = Date()
+        let delta = now.timeIntervalSince(started)
+        if delta >= 1 && delta < 86400 {
+            PlayEventStore.shared.addListeningSeconds(delta, for: songId)
+        }
+        playSessionStartedAt = isPlaying ? now : nil
     }
 
     func setSleepTimer(_ timer: SleepTimer?) {
@@ -219,10 +242,17 @@ final class AudioPlayerManager: ObservableObject {
         updateCurrentLyricIndex(for: currentTime)
     }
 
+    func refreshLyricOffset() {
+        objectWillChange.send()
+        updateCurrentLyricIndex(for: currentTime)
+    }
+
     // MARK: - Playback Controls
 
     func play(song: Song, in newQueue: [Song]? = nil) {
         if let newQueue, !newQueue.isEmpty {
+            isPrivateFMActive = false
+            privateFMFetcher = nil
             history = ShuffleHistory()
             var seen = Set<String>()
             queue = newQueue.filter { seen.insert($0.id).inserted }
@@ -240,6 +270,47 @@ final class AudioPlayerManager: ObservableObject {
         }
         store.saveQueue(queue)
         startCurrentSong()
+    }
+
+    /// 007 私人FM连续播放模式：入队播放，播到末尾自动续拉
+    func startPrivateFM(initialSongs: [Song], fetchMore: @escaping @Sendable () async -> [Song]) {
+        guard let first = initialSongs.first else { return }
+        history = ShuffleHistory()
+        var seen = Set<String>()
+        queue = initialSongs.filter { seen.insert($0.id).inserted }
+        currentIndex = queue.firstIndex(where: { $0.id == first.id }) ?? 0
+        isPrivateFMActive = true
+        privateFMFetcher = fetchMore
+        playMode = .sequence
+        store.saveQueue(queue)
+        startCurrentSong()
+        if queue.count <= 2 {
+            refillPrivateFMIfNeeded(autoplayNext: false)
+        }
+    }
+
+    private func refillPrivateFMIfNeeded(autoplayNext: Bool) {
+        guard isPrivateFMActive, !isRefillingFM, let fetcher = privateFMFetcher else { return }
+        isRefillingFM = true
+        Task { @MainActor [weak self] in
+            let fetched = await fetcher()
+            guard let self else { return }
+            self.isRefillingFM = false
+            guard self.isPrivateFMActive else { return }
+            var existing = Set(self.queue.map(\.id))
+            let additions = fetched.filter { existing.insert($0.id).inserted }
+            guard !additions.isEmpty else {
+                if autoplayNext { self.finishPaused() }
+                return
+            }
+            let previousEnd = self.queue.count
+            self.queue.append(contentsOf: additions)
+            self.store.saveQueue(self.queue)
+            if autoplayNext, previousEnd < self.queue.count {
+                self.currentIndex = previousEnd
+                self.startCurrentSong()
+            }
+        }
     }
 
     func moveQueue(from offsets: IndexSet, to destination: Int) {
@@ -273,6 +344,7 @@ final class AudioPlayerManager: ObservableObject {
 
     func togglePlayPause() {
         guard currentSong != nil else { return }
+        EchoHaptics.impact(.light)
         if wantsPlayback {
             pause()
         } else {
@@ -337,6 +409,7 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     func next() {
+        EchoHaptics.impact(.light)
         advance(natural: false)
     }
 
@@ -345,12 +418,19 @@ final class AudioPlayerManager: ObservableObject {
         let excluded = excludedDislikedIds
         let mode: PlayMode = !natural && playMode == .sequence ? .repeatAll : playMode
         guard let index = playbackSuccessor(in: queue, current: current, mode: mode, excluding: excluded) else {
+            if isPrivateFMActive {
+                refillPrivateFMIfNeeded(autoplayNext: true)
+                return
+            }
             if natural { finishPaused() }
             return
         }
         if playMode == .shuffle { history.remember(song.id) }
         currentIndex = index
         startCurrentSong()
+        if isPrivateFMActive && index >= queue.count - 2 {
+            refillPrivateFMIfNeeded(autoplayNext: false)
+        }
     }
 
     private func finishPaused() {
@@ -360,6 +440,7 @@ final class AudioPlayerManager: ObservableObject {
 
     func previous() {
         guard let current = currentIndex, let song = currentSong else { return }
+        EchoHaptics.impact(.light)
         let excluded = excludedDislikedIds
         if playMode == .shuffle, let index = history.previous(in: queue, current: song.id, excluding: excluded) {
             currentIndex = index
@@ -418,11 +499,16 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     private func resetItem() {
+        flushPlaySessionDuration()
+        playSessionStartedAt = nil
+        playSessionSongId = nil
         pendingPosition = nil
         generation = UUID()
         endBackgroundTime()
         loadTask?.cancel()
         loadTask = nil
+        prefetchTask?.cancel()
+        prefetchTask = nil
         lyricsTask?.cancel()
         artworkTask?.cancel()
         cachedArtwork = nil
@@ -437,6 +523,8 @@ final class AudioPlayerManager: ObservableObject {
 
     func stop() {
         setSleepTimer(nil)
+        isPrivateFMActive = false
+        privateFMFetcher = nil
         history = ShuffleHistory()
         resetItem()
         wantsPlayback = false
@@ -481,7 +569,7 @@ final class AudioPlayerManager: ObservableObject {
 
         let downloadedURL = downloadStore?.localFileURL(for: song.id)
         let localURL = localMusicStore?.localFileURL(for: song)
-        let playQuality = QualitySettings.playQuality.rawValue
+        let playQuality = QualitySettings.effectivePlayQuality(isCellularOnly: NetworkPathObserver.shared.isCellularOnly).rawValue
 
         let effectiveBypassCache = bypassCache || FixedAudioSourceStore.source(for: song) != .auto
         loadTask = Task { [weak self, resolver] in
@@ -496,7 +584,7 @@ final class AudioPlayerManager: ObservableObject {
                     resolved = ResolvedAudio(url: cachedURL, sourceName: "本地缓存")
                 } else {
                     resolved = try await resolver.resolve(song, quality: playQuality)
-                    shouldCacheRemote = !effectiveBypassCache
+                    shouldCacheRemote = !effectiveBypassCache && CacheBehaviorSettings.streamCacheEnabled
                 }
                 guard !Task.isCancelled, let self else { return }
                 self.loadTask = nil
@@ -511,9 +599,34 @@ final class AudioPlayerManager: ObservableObject {
                         await CacheStore.shared.cacheRemoteAudio(songId: song.id, remoteURL: resolved.url)
                     }
                 }
+                self.prefetchNextSongIfNeeded()
             } catch {
                 guard !Task.isCancelled else { return }
                 self?.fail(error)
+            }
+        }
+    }
+
+    /// 058 后台预取下一首直链并预下载到缓存
+    private func prefetchNextSongIfNeeded() {
+        prefetchTask?.cancel()
+        prefetchTask = nil
+        guard CacheBehaviorSettings.prefetchNextEnabled else { return }
+        if CacheBehaviorSettings.prefetchWifiOnly && !NetworkPathObserver.shared.isOnWifi { return }
+        guard let current = currentIndex else { return }
+        let excluded = excludedDislikedIds
+        guard let nextIdx = playbackSuccessor(in: queue, current: current, mode: playMode, excluding: excluded),
+              queue.indices.contains(nextIdx) else { return }
+        let nextSong = queue[nextIdx]
+        guard nextSong.id != currentSong?.id else { return }
+        if downloadStore?.localFileURL(for: nextSong.id) != nil { return }
+        if localMusicStore?.localFileURL(for: nextSong) != nil { return }
+        let quality = QualitySettings.effectivePlayQuality(isCellularOnly: NetworkPathObserver.shared.isCellularOnly).rawValue
+        prefetchTask = Task.detached(priority: .utility) { [resolver] in
+            if await CacheStore.shared.cachedFileURL(for: nextSong.id) != nil { return }
+            guard !Task.isCancelled else { return }
+            if let resolved = try? await resolver.resolve(nextSong, quality: quality), !Task.isCancelled {
+                await CacheStore.shared.cacheRemoteAudio(songId: nextSong.id, remoteURL: resolved.url)
             }
         }
     }
@@ -535,49 +648,70 @@ final class AudioPlayerManager: ObservableObject {
         updateNowPlayingPlaybackState()
     }
 
-    func reloadLyrics() {
+    func reloadLyrics(sourceOverride: LyricSourcePreference? = nil) {
         guard let song = currentSong else { return }
-        fetchLyrics(for: song)
+        fetchLyrics(for: song, sourceOverride: sourceOverride)
     }
 
-    private func fetchLyrics(for song: Song) {
+    private func fetchLyrics(for song: Song, sourceOverride: LyricSourcePreference? = nil) {
         lyricsTask?.cancel()
-        if let overrideText = LyricsOverrideStore.overrideText(for: song.id) {
+        if sourceOverride == nil, let overrideText = LyricsOverrideStore.overrideText(for: song.id) {
             lyrics = LyricsClient.filterCreditLines(LyricsClient.parseDualLRC(overrideText))
+            lyricSourceKey = nil
+            lyricSourceLabel = "自定义歌词"
+            MoodChorusStore.recordLocalMoodIfNeeded(for: song.id, lyrics: lyrics)
             updateCurrentLyricIndex(for: currentTime)
             return
         }
         let isLocal = localMusicStore?.localFileURL(for: song) != nil
         let embedded = localMusicStore?.embeddedLyrics(for: song)
-        if isLocal {
+        if isLocal && sourceOverride == nil {
             if let embedded, !embedded.isEmpty {
                 lyrics = LyricsClient.filterCreditLines(LocalMusicStore.parseEmbeddedLyrics(embedded))
+                lyricSourceKey = nil
+                lyricSourceLabel = "内嵌歌词"
+                MoodChorusStore.recordLocalMoodIfNeeded(for: song.id, lyrics: lyrics)
                 updateCurrentLyricIndex(for: currentTime)
             } else {
                 lyrics = []
+                lyricSourceKey = nil
+                lyricSourceLabel = "无歌词"
                 currentLyricIndex = nil
             }
             return
         }
         lyricsTask = Task { [weak self, lyricsClient, preferWordLyrics] in
             do {
-                let lines = try await lyricsClient.lyrics(song, preferWords: preferWordLyrics)
+                let result = try await lyricsClient.fetchLyrics(song, preferWords: preferWordLyrics, sourceOverride: sourceOverride)
                 guard !Task.isCancelled, let self else { return }
-                if !lines.isEmpty {
-                    self.lyrics = LyricsClient.filterCreditLines(lines)
+                if !result.lines.isEmpty {
+                    self.lyrics = LyricsClient.filterCreditLines(result.lines)
+                    self.lyricSourceKey = result.sourceKey
+                    self.lyricSourceLabel = result.sourceLabel
+                    MoodChorusStore.recordLocalMoodIfNeeded(for: song.id, lyrics: self.lyrics)
                 } else if let embedded, !embedded.isEmpty {
                     self.lyrics = LyricsClient.filterCreditLines(LocalMusicStore.parseEmbeddedLyrics(embedded))
+                    self.lyricSourceKey = nil
+                    self.lyricSourceLabel = "内嵌歌词"
+                    MoodChorusStore.recordLocalMoodIfNeeded(for: song.id, lyrics: self.lyrics)
                 } else {
                     self.lyrics = []
+                    self.lyricSourceKey = nil
+                    self.lyricSourceLabel = "无歌词"
                 }
                 self.updateCurrentLyricIndex(for: self.currentTime)
             } catch {
                 if Task.isCancelled { return }
                 if let embedded, !embedded.isEmpty, let self {
                     self.lyrics = LyricsClient.filterCreditLines(LocalMusicStore.parseEmbeddedLyrics(embedded))
+                    self.lyricSourceKey = nil
+                    self.lyricSourceLabel = "内嵌歌词"
+                    MoodChorusStore.recordLocalMoodIfNeeded(for: song.id, lyrics: self.lyrics)
                     self.updateCurrentLyricIndex(for: self.currentTime)
                 } else {
                     self?.lyrics = []
+                    self?.lyricSourceKey = nil
+                    self?.lyricSourceLabel = "无歌词"
                     self?.currentLyricIndex = nil
                 }
             }
@@ -640,9 +774,14 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     private func syncPlayback() {
+        let wasPlaying = isPlaying
         isPlaying = wantsPlayback && !interrupted && player.timeControlStatus == .playing
         isLoading = wantsPlayback && !interrupted && !isPlaying
         if isPlaying {
+            if !wasPlaying {
+                playSessionStartedAt = Date()
+                playSessionSongId = currentSong?.id
+            }
             if abs(player.rate - playbackRate) > 0.01 {
                 player.rate = playbackRate
             }
@@ -651,6 +790,8 @@ final class AudioPlayerManager: ObservableObject {
                 recorded = true
                 libraryStore?.recordPlayed(song)
             }
+        } else if wasPlaying {
+            flushPlaySessionDuration()
         }
         readTime()
         updateNowPlayingPlaybackState()

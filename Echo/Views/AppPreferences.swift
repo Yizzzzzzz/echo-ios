@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 
 enum EchoStartTab: String, CaseIterable, Identifiable {
     case discover
@@ -51,6 +52,56 @@ enum EchoAppStorageKeys {
     static let pinnedShortcuts = "echo.mine.pinnedShortcuts"
     static let hideHomeTab = "echo.nav.hideHomeTab"
     static let mineCategoryOrder = "echo.mine.categoryOrder"
+    static let listDensity = "echo.ui.listDensity"
+    static let hapticsEnabled = "echo.ui.hapticsEnabled"
+}
+
+enum EchoListDensity: String, CaseIterable, Identifiable {
+    case comfortable
+    case compact
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .comfortable: return "舒适"
+        case .compact: return "紧凑"
+        }
+    }
+
+    var artworkSize: CGFloat {
+        switch self {
+        case .comfortable: return 48
+        case .compact: return 38
+        }
+    }
+
+    var rowSpacing: CGFloat {
+        switch self {
+        case .comfortable: return 12
+        case .compact: return 9
+        }
+    }
+
+    var verticalPadding: CGFloat {
+        switch self {
+        case .comfortable: return 4
+        case .compact: return 0
+        }
+    }
+}
+
+enum EchoHaptics {
+    static var isEnabled: Bool {
+        UserDefaults.standard.object(forKey: EchoAppStorageKeys.hapticsEnabled) as? Bool ?? true
+    }
+
+    @MainActor
+    static func impact(_ style: UIImpactFeedbackGenerator.FeedbackStyle = .light) {
+        guard isEnabled else { return }
+        let generator = UIImpactFeedbackGenerator(style: style)
+        generator.impactOccurred()
+    }
 }
 
 enum MineCategoryOrder {
@@ -81,6 +132,8 @@ struct HomeSectionConfig: Identifiable, Codable, Equatable {
 
     static let defaultSections: [HomeSectionConfig] = [
         HomeSectionConfig(id: "continuePlaying", title: "继续播放", isVisible: true),
+        HomeSectionConfig(id: "dailyRecommend", title: "每日推荐", isVisible: true),
+        HomeSectionConfig(id: "personalFm", title: "私人 FM", isVisible: true),
         HomeSectionConfig(id: "privateRadar", title: "私人雷达", isVisible: true),
         HomeSectionConfig(id: "radarPlaylists", title: "雷达歌单", isVisible: true),
         HomeSectionConfig(id: "soaring", title: "热力飙升", isVisible: true),
@@ -160,17 +213,18 @@ enum MineShortcut: String, CaseIterable, Identifiable {
 
     static let defaultPinned: [MineShortcut] = [.favorites, .downloads, .local, .sources]
 
+    static let emptyMarker = "__none__"
+
     static func decode(from raw: String) -> [MineShortcut] {
+        if raw == emptyMarker { return [] }
+        guard !raw.isEmpty else { return defaultPinned }
         let items = raw.split(separator: ",").compactMap { MineShortcut(rawValue: String($0)) }
         var seen = Set<MineShortcut>()
         let unique = items.filter { seen.insert($0).inserted }
-        if unique.count >= 2 && unique.count <= 4 {
-            return unique
-        }
-        return defaultPinned
+        return unique.isEmpty ? defaultPinned : unique
     }
 
     static func encode(_ items: [MineShortcut]) -> String {
-        items.map(\.rawValue).joined(separator: ",")
+        items.isEmpty ? emptyMarker : items.map(\.rawValue).joined(separator: ",")
     }
 }

@@ -1,5 +1,46 @@
 import SwiftUI
 
+enum SearchCategory: String, CaseIterable, Identifiable {
+    case song
+    case playlist
+    case video
+    case creator
+
+    var id: String { rawValue }
+
+    func label(for platform: Platform) -> String {
+        switch self {
+        case .song: return "歌曲"
+        case .playlist: return "歌单"
+        case .video: return "视频"
+        case .creator: return platform == .bilibili ? "UP主" : "歌手"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .song: return "music.note"
+        case .playlist: return "music.note.list"
+        case .video: return "video"
+        case .creator: return "person"
+        }
+    }
+
+    static func supported(for platform: Platform) -> [SearchCategory] {
+        switch platform {
+        case .netease: return [.song, .playlist, .creator]
+        case .bilibili: return [.video, .creator]
+        case .kugou, .kuwo, .migu, .qq: return [.song]
+        }
+    }
+}
+
+private enum SearchLinkDestination: Hashable {
+    case neteasePlaylist(id: String)
+    case neteaseArtist(id: String)
+    case biliUploader(mid: String)
+}
+
 @MainActor
 struct SearchView: View {
     var isActive: Bool = true
@@ -11,7 +52,10 @@ struct SearchView: View {
 
     @State private var keyword: String = ""
     @State private var selectedPlatform: Platform = Platform.searchOrder.first ?? .kugou
+    @State private var selectedCategory: SearchCategory = .song
     @State private var results: [Song] = []
+    @State private var playlistResults: [SearchPlaylistResult] = []
+    @State private var creatorResults: [SearchCreatorResult] = []
     @State private var submittedQuery = ""
     @State private var currentPage = 0
     @State private var isSearching: Bool = false
@@ -19,10 +63,24 @@ struct SearchView: View {
     @State private var errorMessage: String?
     @State private var searchTask: Task<Void, Never>?
     @State private var confirmingClearHistory = false
+    @State private var linkDestination: SearchLinkDestination?
+    @State private var linkNotice: String?
 
     private let searchClient = SearchClient()
 
     @FocusState private var focused: Bool
+
+    private var supportedCategories: [SearchCategory] {
+        SearchCategory.supported(for: selectedPlatform)
+    }
+
+    private var currentResultCount: Int {
+        switch selectedCategory {
+        case .song, .video: return results.count
+        case .playlist: return playlistResults.count
+        case .creator: return creatorResults.count
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -30,10 +88,10 @@ struct SearchView: View {
                 HStack(spacing: 10) {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(.secondary)
-                    TextField("搜索歌曲、歌手或专辑", text: $keyword)
+                    TextField("搜索歌曲、歌手、歌单或粘贴链接", text: $keyword)
                         .focused($focused)
                         .submitLabel(.search)
-                        .onSubmit { triggerSearch(reset: true) }
+                        .onSubmit { handleSubmit() }
                     if !keyword.isEmpty {
                         Button {
                             keyword = ""
@@ -51,6 +109,29 @@ struct SearchView: View {
                 .padding(.horizontal)
                 .padding(.top, 4)
                 .padding(.bottom, 10)
+
+                if let recognized = LinkRecognizer.recognize(keyword) {
+                    Button {
+                        handleRecognizedLink(recognized)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "link")
+                            Text(linkBannerTitle(for: recognized))
+                                .lineLimit(1)
+                            Spacer()
+                            Text("打开")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .font(.subheadline)
+                        .foregroundStyle(theme.current.accentColor)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(theme.current.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .padding(.horizontal)
+                        .padding(.bottom, 8)
+                    }
+                    .buttonStyle(.plain)
+                }
 
                 ScrollView {
                     LazyVStack(spacing: 14) {
@@ -72,8 +153,8 @@ struct SearchView: View {
                                 "搜索音乐",
                                 systemImage: "magnifyingglass",
                                 description: Text(selectedPlatform == .bilibili
-                                                  ? "在哔哩哔哩搜索歌曲、视频或创作者"
-                                                  : "在 \(selectedPlatform.displayName) 搜索歌曲")
+                                                  ? "在哔哩哔哩搜索视频或 UP 主，或粘贴 BV 号/链接"
+                                                  : "在 \(selectedPlatform.displayName) 搜索，或粘贴网易云/B站/QQ 链接")
                             )
                             .padding(.top, 24)
                         } else {
@@ -87,19 +168,45 @@ struct SearchView: View {
             .background(Color(.systemGroupedBackground))
             .navigationTitle("搜索")
             .navigationBarTitleDisplayMode(.large)
+            .navigationDestination(item: $linkDestination) { dest in
+                switch dest {
+                case .neteasePlaylist(let id):
+                    RemotePlaylistSongsView(title: "网易云歌单", playlistId: id)
+                case .neteaseArtist(let id):
+                    ArtistDetailView(platform: .netease, artistId: id, name: "网易云歌手")
+                case .biliUploader(let mid):
+                    ArtistDetailView(platform: .bilibili, artistId: mid, name: "UP主 \(mid)")
+                }
+            }
+            .alert("链接识别", isPresented: Binding(
+                get: { linkNotice != nil },
+                set: { if !$0 { linkNotice = nil } }
+            )) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text(linkNotice ?? "")
+            }
             // 进入搜索页不自动弹出输入法，仅点击搜索框时聚焦（用户 2026-12-23 要求）
             .onChange(of: isActive) { _, active in
                 if !active {
                     focused = false
                 }
             }
-            .onChange(of: selectedPlatform) { _, _ in triggerSearch(reset: true) }
+            .onChange(of: selectedPlatform) { _, newPlatform in
+                let supported = SearchCategory.supported(for: newPlatform)
+                if !supported.contains(selectedCategory) {
+                    selectedCategory = supported.first ?? .song
+                }
+                if !submittedQuery.isEmpty {
+                    triggerSearch(reset: true)
+                }
+            }
             .onChange(of: keyword) { _, value in
                 if value.trimmingCharacters(in: .whitespacesAndNewlines) != submittedQuery {
                     submittedQuery = ""
                     isSearching = false
                     searchTask?.cancel()
-                    results = []
+                    clearResults()
                     errorMessage = nil
                     hasMore = false
                 }
@@ -111,36 +218,133 @@ struct SearchView: View {
         }
     }
 
+    private func clearResults() {
+        results = []
+        playlistResults = []
+        creatorResults = []
+    }
+
     private var resultsView: some View {
-        let types = selectedPlatform == .bilibili ? ["歌曲", "视频", "创作者"] : ["歌曲", "歌单"]
-        return LazyVStack(spacing: 0) {
+        LazyVStack(spacing: 0) {
             HStack(spacing: 8) {
-                ForEach(types, id: \.self) { type in
-                    Label(type, systemImage: type == "歌曲" ? "music.note" : type == "视频" ? "video" : type == "创作者" ? "person" : "music.note.list")
-                        .padding(.horizontal, 12)
-                        .frame(height: 30)
-                        .foregroundStyle(type == "歌曲" ? theme.current.accentColor : .secondary)
-                        .background(Color(.secondarySystemFill), in: Capsule())
+                ForEach(supportedCategories) { cat in
+                    let isSelected = cat == selectedCategory
+                    Button {
+                        if selectedCategory != cat {
+                            selectedCategory = cat
+                            triggerSearch(reset: true)
+                        }
+                    } label: {
+                        Label(cat.label(for: selectedPlatform), systemImage: cat.systemImage)
+                            .padding(.horizontal, 12)
+                            .frame(height: 30)
+                            .foregroundStyle(isSelected ? theme.current.accentColor : .secondary)
+                            .background(
+                                isSelected ? theme.current.accentColor.opacity(0.14) : Color(.secondarySystemFill),
+                                in: Capsule()
+                            )
+                    }
+                    .buttonStyle(.plain)
                 }
                 Spacer()
             }
             .font(.subheadline)
             .padding(.vertical, 6)
 
-            if !results.isEmpty {
-                VStack(spacing: 0) {
-                    ForEach(Array(results.enumerated()), id: \.element.id) { index, song in
-                        SongRowView(song: song, isCurrent: player.currentSong?.id == song.id) {
-                            player.play(song: song, in: results)
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        if index + 1 < results.count {
-                            Divider().padding(.leading, 74)
+            switch selectedCategory {
+            case .song, .video:
+                if !results.isEmpty {
+                    VStack(spacing: 0) {
+                        ForEach(Array(results.enumerated()), id: \.element.id) { index, song in
+                            SongRowView(song: song, isCurrent: player.currentSong?.id == song.id) {
+                                player.play(song: song, in: results)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            if index + 1 < results.count {
+                                Divider().padding(.leading, 74)
+                            }
                         }
                     }
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
-                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+            case .playlist:
+                if !playlistResults.isEmpty {
+                    VStack(spacing: 0) {
+                        ForEach(Array(playlistResults.enumerated()), id: \.element.id) { index, list in
+                            NavigationLink {
+                                RemotePlaylistSongsView(title: list.name, playlistId: list.id)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    SongArtworkView(url: list.coverURL, size: 48, cornerRadius: 8)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(list.name)
+                                            .font(.body.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Text([list.creatorName.isEmpty ? nil : list.creatorName, list.trackCount > 0 ? "\(list.trackCount) 首" : nil].compactMap { $0 }.joined(separator: " · "))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                            }
+                            .buttonStyle(.plain)
+                            if index + 1 < playlistResults.count {
+                                Divider().padding(.leading, 74)
+                            }
+                        }
+                    }
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+
+            case .creator:
+                if !creatorResults.isEmpty {
+                    VStack(spacing: 0) {
+                        ForEach(Array(creatorResults.enumerated()), id: \.element.id) { index, creator in
+                            NavigationLink {
+                                ArtistDetailView(
+                                    platform: creator.platform,
+                                    artistId: creator.id,
+                                    name: creator.name,
+                                    avatarURL: creator.avatarURL
+                                )
+                            } label: {
+                                HStack(spacing: 12) {
+                                    ArtistAvatarView(name: creator.name, size: 46, avatarURL: creator.avatarURL)
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(creator.name)
+                                            .font(.body.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Text(creator.subtitle)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                            }
+                            .buttonStyle(.plain)
+                            if index + 1 < creatorResults.count {
+                                Divider().padding(.leading, 72)
+                            }
+                        }
+                    }
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
             }
 
             if isSearching {
@@ -149,11 +353,11 @@ struct SearchView: View {
                 VStack(spacing: 8) {
                     Text("处理搜索结果时出错")
                         .foregroundStyle(.secondary)
-                    Button("重试") { triggerSearch(reset: results.isEmpty) }
+                    Button("重试") { triggerSearch(reset: currentResultCount == 0) }
                         .buttonStyle(.bordered)
                 }
                 .padding()
-            } else if results.isEmpty {
+            } else if currentResultCount == 0 {
                 ContentUnavailableView.search(text: submittedQuery)
                     .padding(.top, 20)
             } else if hasMore {
@@ -183,7 +387,7 @@ struct SearchView: View {
                         HStack(spacing: 6) {
                             Button(item) {
                                 keyword = item
-                                triggerSearch(reset: true)
+                                handleSubmit()
                             }
                             .lineLimit(1)
                             Button {
@@ -207,16 +411,92 @@ struct SearchView: View {
         .padding(.horizontal)
     }
 
+    // MARK: - Link Recognition (012)
+
+    private func linkBannerTitle(for link: RecognizedLink) -> String {
+        switch link {
+        case .neteaseSong(let id): return "识别到网易云歌曲 (ID: \(id))"
+        case .neteasePlaylist(let id): return "识别到网易云歌单 (ID: \(id))"
+        case .neteaseArtist(let id): return "识别到网易云歌手 (ID: \(id))"
+        case .bilibiliVideo(let bvid): return "识别到 B站视频 (\(bvid))"
+        case .bilibiliUploader(let mid): return "识别到 B站 UP主 (UID: \(mid))"
+        case .qqSong(let mid): return "识别到 QQ 音乐歌曲 (\(mid))"
+        case .kugouShare: return "识别到酷狗分享链接（将按关键词搜索）"
+        }
+    }
+
+    private func handleSubmit() {
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if let recognized = LinkRecognizer.recognize(trimmed) {
+            handleRecognizedLink(recognized)
+        } else {
+            triggerSearch(reset: true)
+        }
+    }
+
+    private func handleRecognizedLink(_ link: RecognizedLink) {
+        focused = false
+        switch link {
+        case .neteasePlaylist(let id):
+            linkDestination = .neteasePlaylist(id: id)
+        case .neteaseArtist(let id):
+            linkDestination = .neteaseArtist(id: id)
+        case .bilibiliUploader(let mid):
+            linkDestination = .biliUploader(mid: mid)
+        case .neteaseSong(let id):
+            Task { @MainActor in
+                isSearching = true
+                defer { isSearching = false }
+                if let song = try? await searchClient.fetchNeteaseSongById(id) {
+                    player.play(song: song)
+                } else {
+                    linkNotice = "未能解析该网易云歌曲 (ID: \(id))，请检查链接是否有效。"
+                }
+            }
+        case .bilibiliVideo(let bvid):
+            Task { @MainActor in
+                isSearching = true
+                defer { isSearching = false }
+                if let song = try? await searchClient.fetchBiliVideoByBvid(bvid) {
+                    player.play(song: song)
+                } else {
+                    linkNotice = "未能解析该 B站视频 (\(bvid))，请检查 BV 号是否有效。"
+                }
+            }
+        case .qqSong(let mid):
+            Task { @MainActor in
+                isSearching = true
+                defer { isSearching = false }
+                if let songs = try? await searchClient.search(platform: .qq, keyword: mid, page: 1, pageSize: 5),
+                   let first = songs.first {
+                    player.play(song: first, in: songs)
+                } else {
+                    triggerSearch(reset: true)
+                }
+            }
+        case .kugouShare:
+            triggerSearch(reset: true)
+        }
+    }
+
+    // MARK: - Search Execution
+
     private func triggerSearch(reset: Bool) {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         focused = false
 
+        let supported = SearchCategory.supported(for: selectedPlatform)
+        if !supported.contains(selectedCategory) {
+            selectedCategory = supported.first ?? .song
+        }
+
         searchTask?.cancel()
         if reset {
             submittedQuery = trimmed
             currentPage = 0
-            results = []
+            clearResults()
             errorMessage = nil
             if recordHistory {
                 library.addSearchQuery(trimmed)
@@ -225,17 +505,44 @@ struct SearchView: View {
 
         let pageToLoad = currentPage + 1
         let platform = selectedPlatform
+        let category = selectedCategory
         isSearching = true
 
         searchTask = Task { @MainActor in
             do {
-                let fetched = try await searchClient.search(platform: platform, keyword: trimmed, page: pageToLoad)
-                if Task.isCancelled { return }
-                var ids = Set(results.map(\.id))
-                let additions = fetched.filter { ids.insert($0.id).inserted }
-                results.append(contentsOf: additions)
-                currentPage = pageToLoad
-                hasMore = !additions.isEmpty
+                switch category {
+                case .song, .video:
+                    let fetched = try await searchClient.search(platform: platform, keyword: trimmed, page: pageToLoad)
+                    if Task.isCancelled { return }
+                    var ids = Set(results.map(\.id))
+                    let additions = fetched.filter { ids.insert($0.id).inserted }
+                    results.append(contentsOf: additions)
+                    currentPage = pageToLoad
+                    hasMore = !additions.isEmpty
+
+                case .playlist:
+                    let fetched = try await searchClient.searchNeteasePlaylists(keyword: trimmed, page: pageToLoad)
+                    if Task.isCancelled { return }
+                    var ids = Set(playlistResults.map(\.id))
+                    let additions = fetched.filter { ids.insert($0.id).inserted }
+                    playlistResults.append(contentsOf: additions)
+                    currentPage = pageToLoad
+                    hasMore = !additions.isEmpty
+
+                case .creator:
+                    let fetched: [SearchCreatorResult]
+                    if platform == .bilibili {
+                        fetched = try await searchClient.searchBiliUsers(keyword: trimmed, page: pageToLoad)
+                    } else {
+                        fetched = try await searchClient.searchNeteaseArtists(keyword: trimmed, page: pageToLoad)
+                    }
+                    if Task.isCancelled { return }
+                    var ids = Set(creatorResults.map(\.id))
+                    let additions = fetched.filter { ids.insert($0.id).inserted }
+                    creatorResults.append(contentsOf: additions)
+                    currentPage = pageToLoad
+                    hasMore = !additions.isEmpty
+                }
                 errorMessage = nil
             } catch {
                 if Task.isCancelled { return }

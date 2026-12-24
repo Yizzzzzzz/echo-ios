@@ -2,6 +2,8 @@ import SwiftUI
 
 @MainActor
 struct MiniPlayerBar: View {
+    var coverNamespace: Namespace.ID? = nil
+    var isExpanded: Bool = false
     let onExpand: () -> Void
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var player: AudioPlayerManager
@@ -15,7 +17,7 @@ struct MiniPlayerBar: View {
             HStack(spacing: 8) {
                 Button(action: onExpand) {
                     HStack(spacing: 12) {
-                        SongArtworkView(url: song.coverURL, size: 44, cornerRadius: 10)
+                        artworkView(url: display.coverURL)
                         Text(subtitleText)
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.primary)
@@ -63,6 +65,16 @@ struct MiniPlayerBar: View {
                 }
             })
             .padding(.horizontal, 16)
+        }
+    }
+
+    @ViewBuilder
+    private func artworkView(url: URL?) -> some View {
+        if let ns = coverNamespace, !isExpanded {
+            SongArtworkView(url: url, size: 44, cornerRadius: 10)
+                .matchedGeometryEffect(id: "sharedPlayerCover", in: ns)
+        } else {
+            SongArtworkView(url: url, size: 44, cornerRadius: 10)
         }
     }
 }

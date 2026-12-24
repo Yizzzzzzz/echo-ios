@@ -16,6 +16,7 @@ private enum MineRoute: Hashable {
     case deleted
     case biliFavFolder(BiliFavFolder)
     case biliToView
+    case remotePlaylist(RemotePlaylistSummary)
 }
 
 @MainActor
@@ -30,7 +31,14 @@ struct MineView: View {
     @AppStorage(EchoAppStorageKeys.profilePlatform) private var profilePlatform = "自动"
     @AppStorage(BiliProfileStorage.nicknameKey) private var biliNickname = ""
     @AppStorage(BiliProfileStorage.avatarKey) private var biliAvatar = ""
+    @AppStorage(PlatformProfileStorage.neteaseNicknameKey) private var neteaseNickname = ""
+    @AppStorage(PlatformProfileStorage.neteaseAvatarKey) private var neteaseAvatar = ""
+    @AppStorage(PlatformProfileStorage.qqNicknameKey) private var qqNickname = ""
+    @AppStorage(PlatformProfileStorage.qqAvatarKey) private var qqAvatar = ""
+    @AppStorage(PlatformProfileStorage.kugouNicknameKey) private var kugouNickname = ""
+    @AppStorage(PlatformProfileStorage.kugouAvatarKey) private var kugouAvatar = ""
     @AppStorage(EchoAppStorageKeys.mineCategoryOrder) private var categoryOrderRaw = ""
+    @AppStorage(EchoAppStorageKeys.pinnedShortcuts) private var pinnedShortcutsRaw = ""
 
     @State private var route: MineRoute?
     @State private var category = "本地"
@@ -40,12 +48,29 @@ struct MineView: View {
     @State private var creating = false
     @State private var newPlaylistName = ""
     @State private var selectingPlatform = false
-    @State private var searchQuery = ""
     @State private var biliFolders: [BiliFavFolder] = []
     @State private var biliLoading = false
     @State private var biliError: String?
     @State private var biliLoadedOnce = false
     @State private var biliLoadGeneration = 0
+
+    @State private var neteasePlaylists: [RemotePlaylistSummary] = []
+    @State private var neteaseLoading = false
+    @State private var neteaseError: String?
+    @State private var neteaseLoadedOnce = false
+    @State private var neteaseLoadGeneration = 0
+
+    @State private var qqPlaylists: [RemotePlaylistSummary] = []
+    @State private var qqLoading = false
+    @State private var qqError: String?
+    @State private var qqLoadedOnce = false
+    @State private var qqLoadGeneration = 0
+
+    @State private var kugouPlaylists: [RemotePlaylistSummary] = []
+    @State private var kugouLoading = false
+    @State private var kugouError: String?
+    @State private var kugouLoadedOnce = false
+    @State private var kugouLoadGeneration = 0
 
     private var categories: [String] { MineCategoryOrder.decode(from: categoryOrderRaw) }
     private let autoPlatformOrder: [CredentialPlatform] = [.qq, .netease, .bilibili, .kugou]
@@ -82,21 +107,29 @@ struct MineView: View {
         }
 
         if let activePlatform {
-            if activePlatform == .bilibili {
-                let biliTrimmed = biliNickname.trimmingCharacters(in: .whitespacesAndNewlines)
-                let fallbackTrimmed = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
-                let resolvedName = !biliTrimmed.isEmpty ? biliTrimmed : (fallbackTrimmed.isEmpty ? "我的音乐库" : fallbackTrimmed)
-                return ResolvedProfile(
-                    platform: activePlatform,
-                    nickname: resolvedName,
-                    avatarURL: BiliProfileStorage.avatarURL
-                )
+            let platformNick: String
+            let platformAvatarURL: URL?
+            switch activePlatform {
+            case .bilibili:
+                platformNick = biliNickname.trimmingCharacters(in: .whitespacesAndNewlines)
+                platformAvatarURL = PlatformCookieUtils.normalizeImageURL(biliAvatar)
+            case .netease:
+                platformNick = neteaseNickname.trimmingCharacters(in: .whitespacesAndNewlines)
+                platformAvatarURL = PlatformCookieUtils.normalizeImageURL(neteaseAvatar)
+            case .qq:
+                platformNick = qqNickname.trimmingCharacters(in: .whitespacesAndNewlines)
+                platformAvatarURL = PlatformCookieUtils.normalizeImageURL(qqAvatar)
+            case .kugou:
+                platformNick = kugouNickname.trimmingCharacters(in: .whitespacesAndNewlines)
+                platformAvatarURL = PlatformCookieUtils.normalizeImageURL(kugouAvatar)
             }
-            let trimmed = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanPlatformNick = PlatformProfileStorage.isPlaceholderNickname(platformNick) ? "" : platformNick
+            let fallbackTrimmed = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedName = !cleanPlatformNick.isEmpty ? cleanPlatformNick : (fallbackTrimmed.isEmpty ? "我的音乐库" : fallbackTrimmed)
             return ResolvedProfile(
                 platform: activePlatform,
-                nickname: trimmed.isEmpty ? "我的音乐库" : trimmed,
-                avatarURL: nil
+                nickname: resolvedName,
+                avatarURL: platformAvatarURL
             )
         } else {
             return ResolvedProfile(
@@ -150,32 +183,6 @@ struct MineView: View {
         ArtistGroup.group(library.favorites, display: library.displaySong)
     }
 
-    private var trimmedSearch: String {
-        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var filteredPlaylists: [UserPlaylist] {
-        guard !trimmedSearch.isEmpty else { return library.playlists }
-        return library.playlists.filter { list in
-            list.name.localizedCaseInsensitiveContains(trimmedSearch)
-                || list.songs.contains { song in
-                    let d = library.displaySong(song)
-                    return d.title.localizedCaseInsensitiveContains(trimmedSearch)
-                        || d.artist.localizedCaseInsensitiveContains(trimmedSearch)
-                }
-        }
-    }
-
-    private var filteredFavorites: [Song] {
-        guard !trimmedSearch.isEmpty else { return [] }
-        return library.favorites.filter { song in
-            let d = library.displaySong(song)
-            return d.title.localizedCaseInsensitiveContains(trimmedSearch)
-                || d.artist.localizedCaseInsensitiveContains(trimmedSearch)
-                || (d.album?.localizedCaseInsensitiveContains(trimmedSearch) ?? false)
-        }
-    }
-
     var body: some View {
         NavigationStack {
             ScrollViewReader { proxy in
@@ -185,25 +192,20 @@ struct MineView: View {
                             saveErrorCard(message: message)
                         }
 
-                        if !trimmedSearch.isEmpty {
-                            searchResultsSections
-                        } else {
-                            profileSection
-                            shortcutsSection(scrollProxy: proxy)
-                            if !library.recentlyPlayed.isEmpty {
-                                recentSection
-                            }
-                            categorySection
-                                .id("mine_category_anchor")
-                            categoryContentSection
+                        profileSection
+                        shortcutsSection(scrollProxy: proxy)
+                        if !library.recentlyPlayed.isEmpty {
+                            recentSection
                         }
+                        categorySection
+                            .id("mine_category_anchor")
+                        categoryContentSection
                     }
                     .padding(.top, 8)
                     .padding(.bottom, 120)
                 }
             }
             .background(Color(.systemGroupedBackground))
-            .searchable(text: $searchQuery, prompt: "搜索歌单、收藏歌曲或歌手")
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
             .navigationDestination(item: $route) { destination in
@@ -276,7 +278,7 @@ struct MineView: View {
                         } header: {
                             Text("选择头像与资料来源")
                         } footer: {
-                            Text("自动模式按 QQ音乐 > 网易云 > 哔哩哔哩 > 酷狗 顺序使用已登录平台；所选平台退出登录后将自动回退为自动。当前 iOS 端暂未同步平台头像与昵称，登录状态下将显示本地昵称与占位头像。")
+                            Text("自动模式按 QQ音乐 > 网易云 > 哔哩哔哩 > 酷狗 顺序使用已登录平台；所选平台退出登录后将自动回退为自动。")
                         }
                     }
                     .listStyle(.insetGrouped)
@@ -292,28 +294,53 @@ struct MineView: View {
             }
             .onAppear {
                 reconcileProfilePlatform()
-                if category == "哔哩哔哩" && isPlatformLoggedIn(.bilibili) && !biliLoadedOnce {
-                    Task { await loadBiliFolders(force: false) }
-                }
+                triggerLoadForCurrentCategory(force: false)
             }
-            .onChange(of: credentials.metadata) { _, _ in
+            .onChange(of: credentials.metadata) { oldMeta, newMeta in
                 reconcileProfilePlatform()
-                if isPlatformLoggedIn(.bilibili) {
-                    if category == "哔哩哔哩" {
-                        Task { await loadBiliFolders(force: true) }
-                    }
-                } else {
+                if oldMeta[.bilibili] != newMeta[.bilibili] {
                     biliLoadGeneration += 1
                     biliLoading = false
                     biliFolders = []
                     biliError = nil
                     biliLoadedOnce = false
+                    if isPlatformLoggedIn(.bilibili) && category == "哔哩哔哩" {
+                        Task { await loadBiliFolders(force: true) }
+                    }
+                }
+                if oldMeta[.netease] != newMeta[.netease] {
+                    neteaseLoadGeneration += 1
+                    neteaseLoading = false
+                    neteasePlaylists = []
+                    neteaseError = nil
+                    neteaseLoadedOnce = false
+                    if isPlatformLoggedIn(.netease) && category == "网易云" {
+                        Task { await loadNeteasePlaylists(force: true) }
+                    }
+                }
+                if oldMeta[.qq] != newMeta[.qq] {
+                    qqLoadGeneration += 1
+                    qqLoading = false
+                    qqPlaylists = []
+                    qqError = nil
+                    qqLoadedOnce = false
+                    if isPlatformLoggedIn(.qq) && category == "QQ音乐" {
+                        Task { await loadQqPlaylists(force: true) }
+                    }
+                }
+                if oldMeta[.kugou] != newMeta[.kugou] {
+                    kugouLoadGeneration += 1
+                    kugouLoading = false
+                    kugouPlaylists = []
+                    kugouError = nil
+                    kugouLoadedOnce = false
+                    if isPlatformLoggedIn(.kugou) && category == "酷狗" {
+                        Task { await loadKugouPlaylists(force: true) }
+                    }
                 }
             }
-            .onChange(of: category) { _, newValue in
-                if newValue == "哔哩哔哩" && isPlatformLoggedIn(.bilibili) && !biliLoadedOnce {
-                    Task { await loadBiliFolders(force: false) }
-                }
+            .onChange(of: category) { _, _ in
+                triggerLoadForCurrentCategory(force: false)
             }
         }
     }
@@ -358,6 +385,8 @@ struct MineView: View {
             BiliFavSongsView(title: folder.title, mediaId: folder.id, totalCount: folder.mediaCount)
         case .biliToView:
             BiliFavSongsView(title: "稍后再看", mediaId: nil, totalCount: nil)
+        case .remotePlaylist(let summary):
+            RemotePlatformPlaylistView(playlist: summary)
         }
     }
 
@@ -457,27 +486,50 @@ struct MineView: View {
         }
     }
 
-    private func shortcutsSection(scrollProxy: ScrollViewProxy) -> some View {
-        let items: [(title: String, systemImage: String, action: () -> Void)] = [
-            ("我喜欢", "heart.fill", { route = .shortcut(.favorites) }),
-            ("下载", "arrow.down.circle", { route = .shortcut(.downloads) }),
-            ("本地", "folder", {
-                category = "本地"
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    scrollProxy.scrollTo("mine_category_anchor", anchor: .top)
-                }
-            }),
-            ("音源", "waveform.badge.magnifyingglass", { route = .shortcut(.sources) })
-        ]
+    private var pinnedShortcuts: [MineShortcut] {
+        MineShortcut.decode(from: pinnedShortcutsRaw)
+    }
 
+    private var orderedShortcuts: [MineShortcut] {
+        let pinned = pinnedShortcuts
+        let pinnedSet = Set(pinned)
+        let unpinned = MineShortcut.allCases.filter { !pinnedSet.contains($0) }
+        return pinned + unpinned
+    }
+
+    private func togglePin(for shortcut: MineShortcut) {
+        var current = pinnedShortcuts
+        if let idx = current.firstIndex(of: shortcut) {
+            current.remove(at: idx)
+        } else {
+            guard current.count < 8 else { return }
+            current.insert(shortcut, at: 0)
+        }
+        pinnedShortcutsRaw = MineShortcut.encode(current)
+        EchoHaptics.impact(.light)
+    }
+
+    private func shortcutsSection(scrollProxy: ScrollViewProxy) -> some View {
+        let pinnedSet = Set(pinnedShortcuts)
+        let items = orderedShortcuts
         let columns = Array(repeating: GridItem(.flexible(), spacing: 10), count: 4)
         return LazyVGrid(columns: columns, spacing: 10) {
-            ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                Button(action: item.action) {
+            ForEach(items) { item in
+                let isPinned = pinnedSet.contains(item)
+                Button {
+                    if item == .local {
+                        category = "本地"
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            scrollProxy.scrollTo("mine_category_anchor", anchor: .top)
+                        }
+                    } else {
+                        route = .shortcut(item)
+                    }
+                } label: {
                     VStack(spacing: 6) {
                         Image(systemName: item.systemImage)
                             .font(.title3)
-                            .foregroundStyle(theme.current.accentColor)
+                            .foregroundStyle(theme.accentColor)
                             .frame(height: 24)
                         Text(item.title)
                             .font(.caption.weight(.medium))
@@ -487,8 +539,25 @@ struct MineView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 14)
                     .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(alignment: .topTrailing) {
+                        if isPinned {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(theme.accentColor.opacity(0.85))
+                                .padding(6)
+                        }
+                    }
                 }
                 .buttonStyle(.plain)
+                .contextMenu {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            togglePin(for: item)
+                        }
+                    } label: {
+                        Label(isPinned ? "取消置顶" : "置顶到最前", systemImage: isPinned ? "pin.slash" : "pin")
+                    }
+                }
             }
         }
         .padding(.horizontal, 16)
@@ -678,27 +747,16 @@ struct MineView: View {
     }
 
     private var qqMusicCategoryContent: some View {
-        let loggedIn = isPlatformLoggedIn(.qq)
-        return VStack(alignment: .leading, spacing: 16) {
-            groupedSection(title: "我的歌单") {
-                if loggedIn {
-                    emptyInfoRow("已登录 QQ音乐，暂未同步云端歌单")
-                } else {
-                    actionRow(title: "登录 QQ音乐 账号以同步歌单", systemImage: "person.crop.circle") {
-                        route = .platformAccounts
-                    }
-                }
-            }
-            groupedSection(title: "收藏的歌单") {
-                if loggedIn {
-                    emptyInfoRow("暂无收藏的 QQ音乐 歌单")
-                } else {
-                    actionRow(title: "登录 QQ音乐 账号查看收藏歌单", systemImage: "person.crop.circle") {
-                        route = .platformAccounts
-                    }
-                }
-            }
-        }
+        remotePlatformCategoryContent(
+            platform: .qq,
+            loggedIn: isPlatformLoggedIn(.qq),
+            playlists: qqPlaylists,
+            isLoading: qqLoading,
+            error: qqError,
+            loginPrompt: "登录 QQ音乐 账号以同步歌单",
+            emptyPrompt: "暂无 QQ音乐 歌单",
+            onRefresh: { Task { await loadQqPlaylists(force: true) } }
+        )
     }
 
     private var neteaseCategoryContent: some View {
@@ -706,19 +764,25 @@ struct MineView: View {
         return VStack(alignment: .leading, spacing: 14) {
             subTabBar(items: ["歌单", "专辑"], selection: $neteaseSubTab)
 
-            plainCard {
-                actionRow(title: "网易云云盘", systemImage: "icloud") {
-                    route = .platformAccounts
-                }
-                Divider().padding(.leading, 52)
-                if loggedIn {
-                    emptyInfoRow(neteaseSubTab == "歌单" ? "已登录网易云音乐，暂未同步歌单" : "已登录网易云音乐，暂未同步专辑")
-                } else {
-                    actionRow(
-                        title: neteaseSubTab == "歌单" ? "登录网易云音乐账号以同步歌单" : "登录网易云音乐账号以同步专辑",
-                        systemImage: "person.crop.circle"
-                    ) {
-                        route = .platformAccounts
+            if neteaseSubTab == "歌单" {
+                remotePlatformCategoryContent(
+                    platform: .netease,
+                    loggedIn: loggedIn,
+                    playlists: neteasePlaylists,
+                    isLoading: neteaseLoading,
+                    error: neteaseError,
+                    loginPrompt: "登录网易云音乐账号以同步歌单",
+                    emptyPrompt: "暂无网易云音乐歌单",
+                    onRefresh: { Task { await loadNeteasePlaylists(force: true) } }
+                )
+            } else {
+                plainCard {
+                    if loggedIn {
+                        emptyInfoRow("专辑同步将在后续版本支持")
+                    } else {
+                        actionRow(title: "登录网易云音乐账号以同步专辑", systemImage: "person.crop.circle") {
+                            route = .platformAccounts
+                        }
                     }
                 }
             }
@@ -851,51 +915,314 @@ struct MineView: View {
     }
 
     private var kugouCategoryContent: some View {
-        let loggedIn = isPlatformLoggedIn(.kugou)
-        return plainCard {
-            if loggedIn {
-                emptyInfoRow("暂无酷狗歌单")
-            } else {
-                actionRow(title: "登录酷狗账号以同步歌单", systemImage: "person.crop.circle") {
+        remotePlatformCategoryContent(
+            platform: .kugou,
+            loggedIn: isPlatformLoggedIn(.kugou),
+            playlists: kugouPlaylists,
+            isLoading: kugouLoading,
+            error: kugouError,
+            loginPrompt: "登录酷狗账号以同步歌单",
+            emptyPrompt: "暂无酷狗歌单",
+            onRefresh: { Task { await loadKugouPlaylists(force: true) } }
+        )
+    }
+
+    @ViewBuilder
+    private func remotePlatformCategoryContent(
+        platform: CredentialPlatform,
+        loggedIn: Bool,
+        playlists: [RemotePlaylistSummary],
+        isLoading: Bool,
+        error: String?,
+        loginPrompt: String,
+        emptyPrompt: String,
+        onRefresh: @escaping () -> Void
+    ) -> some View {
+        if !loggedIn {
+            plainCard {
+                actionRow(title: loginPrompt, systemImage: "person.crop.circle") {
                     route = .platformAccounts
+                }
+            }
+        } else if isLoading && playlists.isEmpty {
+            plainCard {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在加载\(platform.displayName)歌单…")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
+            }
+        } else if let error, playlists.isEmpty {
+            plainCard {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(error)
+                        .font(.subheadline)
+                        .foregroundStyle(.red)
+                    Button("重试", action: onRefresh)
+                        .font(.subheadline.weight(.medium))
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
+            }
+        } else if playlists.isEmpty {
+            plainCard {
+                HStack {
+                    Text(emptyPrompt)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("刷新", action: onRefresh)
+                        .font(.caption.weight(.medium))
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
+            }
+        } else {
+            let liked = playlists.filter { $0.kind == .liked }
+            let created = playlists.filter { $0.kind == .created || $0.kind == .other }
+            let collected = playlists.filter { $0.kind == .collected }
+            let mineList = liked + created
+
+            VStack(alignment: .leading, spacing: 16) {
+                if let error {
+                    plainCard {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(error)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                            HStack(spacing: 12) {
+                                Button("重试", action: onRefresh)
+                                    .font(.caption.weight(.semibold))
+                                Button("账号管理") {
+                                    route = .platformAccounts
+                                }
+                                .font(.caption.weight(.medium))
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                    }
+                }
+                if !mineList.isEmpty {
+                    groupedSection(title: "创建的歌单") {
+                        ForEach(Array(mineList.enumerated()), id: \.element.id) { index, item in
+                            if index > 0 {
+                                Divider().padding(.leading, 68)
+                            }
+                            remotePlaylistRow(item)
+                        }
+                    }
+                }
+                if !collected.isEmpty {
+                    groupedSection(title: "收藏的歌单") {
+                        ForEach(Array(collected.enumerated()), id: \.element.id) { index, item in
+                            if index > 0 {
+                                Divider().padding(.leading, 68)
+                            }
+                            remotePlaylistRow(item)
+                        }
+                    }
+                }
+                HStack {
+                    Spacer()
+                    Button {
+                        onRefresh()
+                    } label: {
+                        Label(isLoading ? "正在刷新…" : "刷新歌单", systemImage: "arrow.clockwise")
+                            .font(.caption.weight(.medium))
+                    }
+                    .disabled(isLoading)
+                    Spacer()
                 }
             }
         }
     }
 
-    // MARK: - Search Results
+    private func remotePlaylistRow(_ item: RemotePlaylistSummary) -> some View {
+        Button {
+            route = .remotePlaylist(item)
+        } label: {
+            HStack(spacing: 12) {
+                if item.coverURL != nil {
+                    SongArtworkView(url: item.coverURL, size: 44, cornerRadius: 8)
+                } else {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(theme.current.accentColor.opacity(0.14))
+                            .frame(width: 44, height: 44)
+                        Image(systemName: item.kind == .liked ? "heart.fill" : "music.note.list")
+                            .foregroundStyle(item.kind == .liked ? Color.red : theme.current.accentColor)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(item.name)
+                            .font(.body)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        if item.kind == .liked {
+                            Text("我喜欢")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.red.opacity(0.12), in: Capsule())
+                                .foregroundStyle(.red)
+                        }
+                    }
+                    Text("\(item.songCount) 首歌曲")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
 
-    @ViewBuilder
-    private var searchResultsSections: some View {
-        if filteredPlaylists.isEmpty && filteredFavorites.isEmpty {
-            ContentUnavailableView.search(text: trimmedSearch)
-                .frame(maxWidth: .infinity)
-                .padding(.top, 40)
-        } else {
-            if !filteredPlaylists.isEmpty {
-                groupedSection(title: "匹配的歌单") {
-                    ForEach(Array(filteredPlaylists.enumerated()), id: \.element.id) { index, list in
-                        if index > 0 {
-                            Divider().padding(.leading, 68)
-                        }
-                        playlistRow(list)
+    private func triggerLoadForCurrentCategory(force: Bool) {
+        switch category {
+        case "哔哩哔哩":
+            if isPlatformLoggedIn(.bilibili) && (force || !biliLoadedOnce) {
+                Task { await loadBiliFolders(force: force) }
+            }
+        case "网易云":
+            if isPlatformLoggedIn(.netease) && (force || !neteaseLoadedOnce) {
+                Task { await loadNeteasePlaylists(force: force) }
+            }
+        case "QQ音乐":
+            if isPlatformLoggedIn(.qq) && (force || !qqLoadedOnce) {
+                Task { await loadQqPlaylists(force: force) }
+            }
+        case "酷狗":
+            if isPlatformLoggedIn(.kugou) && (force || !kugouLoadedOnce) {
+                Task { await loadKugouPlaylists(force: force) }
+            }
+        default:
+            break
+        }
+    }
+
+    private func loadNeteasePlaylists(force: Bool) async {
+        if !force && (neteaseLoading || neteaseLoadedOnce) { return }
+        guard let cookie = credentials.loadCredentialIfEnabled(for: .netease) else {
+            neteaseLoadGeneration += 1
+            neteaseLoading = false
+            neteasePlaylists = []
+            neteaseError = nil
+            neteaseLoadedOnce = false
+            return
+        }
+        neteaseLoadGeneration += 1
+        let gen = neteaseLoadGeneration
+        neteaseLoading = true
+        neteaseError = nil
+        defer { if gen == neteaseLoadGeneration { neteaseLoading = false } }
+
+        do {
+            var uid = Int64(PlatformProfileStorage.userId(for: .netease)) ?? 0
+            if uid <= 0 || PlatformProfileStorage.nickname(for: .netease) == nil {
+                if let profile = try? await NeteaseAccountAPI.fetchProfile(cookieHeader: cookie) {
+                    guard gen == neteaseLoadGeneration else { return }
+                    PlatformProfileStorage.save(profile, for: .netease)
+                    if let parsedUid = Int64(profile.userId), parsedUid > 0 {
+                        uid = parsedUid
                     }
+                } else if uid <= 0 {
+                    let profile = try await NeteaseAccountAPI.fetchProfile(cookieHeader: cookie)
+                    guard gen == neteaseLoadGeneration else { return }
+                    PlatformProfileStorage.save(profile, for: .netease)
+                    uid = Int64(profile.userId) ?? 0
                 }
             }
-            if !filteredFavorites.isEmpty {
-                groupedSection(title: "匹配的收藏歌曲") {
-                    ForEach(Array(filteredFavorites.enumerated()), id: \.element.id) { index, song in
-                        if index > 0 {
-                            Divider().padding(.leading, 68)
-                        }
-                        SongRowView(song: song, isCurrent: player.currentSong?.id == song.id) {
-                            player.play(song: song, in: filteredFavorites)
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                    }
+            guard uid > 0 else {
+                throw PlatformAccountError.notLoggedIn("网易云音乐")
+            }
+            let lists = try await NeteaseAccountAPI.fetchAllUserPlaylists(userId: uid, cookieHeader: cookie)
+            guard gen == neteaseLoadGeneration else { return }
+            neteasePlaylists = lists
+            neteaseLoadedOnce = true
+        } catch {
+            guard gen == neteaseLoadGeneration else { return }
+            neteaseError = "加载网易云歌单失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func loadQqPlaylists(force: Bool) async {
+        if !force && (qqLoading || qqLoadedOnce) { return }
+        guard let credential = credentials.loadCredentialIfEnabled(for: .qq) else {
+            qqLoadGeneration += 1
+            qqLoading = false
+            qqPlaylists = []
+            qqError = nil
+            qqLoadedOnce = false
+            return
+        }
+        qqLoadGeneration += 1
+        let gen = qqLoadGeneration
+        qqLoading = true
+        qqError = nil
+        defer { if gen == qqLoadGeneration { qqLoading = false } }
+
+        do {
+            if PlatformProfileStorage.nickname(for: .qq) == nil {
+                if let profile = try? await QqMusicAccountAPI.fetchProfile(credential: credential) {
+                    guard gen == qqLoadGeneration else { return }
+                    PlatformProfileStorage.save(profile, for: .qq)
                 }
             }
+            let result = try await QqMusicAccountAPI.fetchAllPlaylistsWithWarning(credential: credential)
+            guard gen == qqLoadGeneration else { return }
+            qqPlaylists = result.playlists
+            qqError = result.partialError
+            qqLoadedOnce = true
+        } catch {
+            guard gen == qqLoadGeneration else { return }
+            qqError = "加载 QQ音乐歌单失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func loadKugouPlaylists(force: Bool) async {
+        if !force && (kugouLoading || kugouLoadedOnce) { return }
+        guard let credential = credentials.loadCredentialIfEnabled(for: .kugou) else {
+            kugouLoadGeneration += 1
+            kugouLoading = false
+            kugouPlaylists = []
+            kugouError = nil
+            kugouLoadedOnce = false
+            return
+        }
+        kugouLoadGeneration += 1
+        let gen = kugouLoadGeneration
+        kugouLoading = true
+        kugouError = nil
+        defer { if gen == kugouLoadGeneration { kugouLoading = false } }
+
+        do {
+            if PlatformProfileStorage.nickname(for: .kugou) == nil {
+                if let profile = try? await KugouAccountAPI.fetchProfile(credential: credential) {
+                    guard gen == kugouLoadGeneration else { return }
+                    PlatformProfileStorage.save(profile, for: .kugou)
+                }
+            }
+            let lists = try await KugouAccountAPI.fetchAllPlaylists(credential: credential)
+            guard gen == kugouLoadGeneration else { return }
+            kugouPlaylists = lists
+            kugouLoadedOnce = true
+        } catch {
+            guard gen == kugouLoadGeneration else { return }
+            kugouError = "加载酷狗歌单失败：\(error.localizedDescription)"
         }
     }
 
@@ -1098,9 +1425,9 @@ struct PinnedShortcutsSettingsView: View {
                     }
                 }
             } header: {
-                Text("选择 2 至 4 个置顶快捷入口")
+                Text("选择 0 至 8 个置顶快捷入口")
             } footer: {
-                Text("已选择 \(selected.count) / 4 个入口。")
+                Text("已选择 \(selected.count) / 8 个入口。")
             }
 
             Section {
@@ -1117,10 +1444,9 @@ struct PinnedShortcutsSettingsView: View {
     private func toggle(_ item: MineShortcut) {
         var current = selected
         if let idx = current.firstIndex(of: item) {
-            guard current.count > 2 else { return }
             current.remove(at: idx)
         } else {
-            guard current.count < 4 else { return }
+            guard current.count < 8 else { return }
             current.append(item)
         }
         pinnedRaw = MineShortcut.encode(current)

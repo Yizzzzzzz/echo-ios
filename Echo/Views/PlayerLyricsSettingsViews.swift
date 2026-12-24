@@ -89,15 +89,36 @@ struct LyricsSettingsView: View {
 
     @AppStorage(EchoPlayerStorageKeys.lyricDisplayMode) private var displayModeRaw = LyricDisplayMode.bilingual.rawValue
     @AppStorage(EchoPlayerStorageKeys.filterLyricCredits) private var filterLyricCredits = false
+    @AppStorage(EchoPlayerStorageKeys.preferredLyricSource) private var preferredSourceRaw = LyricSourcePreference.auto.rawValue
+    @AppStorage(EchoPlayerStorageKeys.biliSubtitleAsLyrics) private var biliSubtitleAsLyrics = true
     @AppStorage(EchoPlayerStorageKeys.coverLyricFontSize) private var coverFontSize: Double = 16
     @AppStorage(EchoPlayerStorageKeys.pageLyricFontSize) private var pageFontSize: Double = 20
     @AppStorage(EchoPlayerStorageKeys.translationFontSize) private var translationFontSize: Double = 14
     @AppStorage(EchoPlayerStorageKeys.inactiveLyricBlurEnabled) private var inactiveBlurEnabled = true
     @AppStorage(EchoPlayerStorageKeys.inactiveLyricBlurRadius) private var inactiveBlurRadius: Double = 1.6
+    @State private var defaultOffsets: [LyricOffsetSourceKey: Double] = {
+        var map: [LyricOffsetSourceKey: Double] = [:]
+        for key in LyricOffsetSourceKey.allCases {
+            map[key] = LyricDefaultOffsetStore.offset(for: key)
+        }
+        return map
+    }()
 
     var body: some View {
         List {
-            Section("歌词来源与语言") {
+            Section {
+                Picker("优先歌词来源", selection: $preferredSourceRaw) {
+                    ForEach(LyricSourcePreference.allCases) { source in
+                        Text(source.displayName).tag(source.rawValue)
+                    }
+                }
+                .onChange(of: preferredSourceRaw) { _, _ in
+                    player.reloadLyrics()
+                }
+                Toggle("B站字幕作歌词", isOn: $biliSubtitleAsLyrics)
+                    .onChange(of: biliSubtitleAsLyrics) { _, _ in
+                        player.reloadLyrics()
+                    }
                 Toggle("优先逐字歌词", isOn: $player.preferWordLyrics)
                 Toggle("过滤作词 / 作曲等制作人员行", isOn: $filterLyricCredits)
                     .onChange(of: filterLyricCredits) { _, _ in
@@ -108,6 +129,41 @@ struct LyricsSettingsView: View {
                         Text(mode.displayName).tag(mode.rawValue)
                     }
                 }
+            } header: {
+                Text("歌词来源与语言")
+            } footer: {
+                Text("优先来源拉取失败时自动回退其他来源；AMLL 暂不可用会自动跳过。B站歌曲默认优先读取 CC/AI 中文字幕，无字幕时回退普通歌词搜索。")
+            }
+
+            Section {
+                ForEach(LyricOffsetSourceKey.allCases) { source in
+                    let value = defaultOffsets[source] ?? 0
+                    Stepper(
+                        value: Binding(
+                            get: { defaultOffsets[source] ?? 0 },
+                            set: { newVal in
+                                let rounded = (newVal * 2).rounded() / 2
+                                defaultOffsets[source] = rounded
+                                LyricDefaultOffsetStore.setOffset(rounded, for: source)
+                                player.refreshLyricOffset()
+                            }
+                        ),
+                        in: -10.0...10.0,
+                        step: 0.5
+                    ) {
+                        HStack {
+                            Text(source.displayName)
+                            Spacer()
+                            Text(String(format: "%+.1f 秒", value))
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                    }
+                }
+            } header: {
+                Text("各来源默认歌词偏移")
+            } footer: {
+                Text("步进 0.5 秒，正值延后歌词显示，负值提前歌词显示；与播放页单曲微调叠加生效。")
             }
 
             Section("字号设置") {

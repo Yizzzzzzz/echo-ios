@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 @main
@@ -32,6 +33,7 @@ struct EchoApp: App {
             .tint(themeManager.accentColor)
             .preferredColorScheme(themeManager.colorSchemePreference.preferredColorScheme)
             .onAppear {
+                _ = NetworkPathObserver.shared
                 safeModeManager.installHandlersAndEvaluateLaunch()
                 playerManager.attachLibraryStore(libraryStore)
                 playerManager.attachDownloadStore(downloadStore)
@@ -130,6 +132,13 @@ private struct MainTabView: View {
     @AppStorage(EchoAppStorageKeys.hideHomeTab) private var hideHomeTab = false
     @State private var selectedTab: Int = EchoStartTab.resolveInitialTab()
     @State private var showFullPlayer: Bool = false
+    @Namespace private var playerCoverNamespace
+    @Namespace private var tabGlassNamespace
+    @State private var dragPosition: Double?
+    @State private var previewVisibleIndex: Int?
+    @State private var isPressingTabBar: Bool = false
+    @State private var tabBarContentSize: CGSize = .zero
+    @State private var tabHapticTrigger: Int = 0
 
     private let tabs: [TabItemSpec] = [
         TabItemSpec(index: 0, title: "首页", icon: "house", activeIcon: "house.fill"),
@@ -142,15 +151,32 @@ private struct MainTabView: View {
     }
 
     var body: some View {
-        GeometryReader { geometry in
-            let isWide = horizontalSizeClass == .regular || geometry.size.width > 700
-            if isWide {
-                wideLayout
-            } else {
-                compactLayout
+        ZStack {
+            GeometryReader { geometry in
+                let isWide = horizontalSizeClass == .regular || geometry.size.width > 700
+                if isWide {
+                    wideLayout
+                } else {
+                    compactLayout
+                }
+            }
+
+            if showFullPlayer {
+                FullPlayerView(
+                    coverNamespace: playerCoverNamespace,
+                    onDismiss: {
+                        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                            showFullPlayer = false
+                        }
+                    }
+                )
+                .transition(.asymmetric(
+                    insertion: .opacity.combined(with: .scale(scale: 0.96)),
+                    removal: .opacity.combined(with: .scale(scale: 0.96))
+                ))
+                .zIndex(100)
             }
         }
-        .fullScreenCover(isPresented: $showFullPlayer) { FullPlayerView() }
         .onChange(of: selectedTab) { _, newTab in
             UserDefaults.standard.set(newTab, forKey: EchoStartTab.lastTabKey)
         }
@@ -226,7 +252,11 @@ private struct MainTabView: View {
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: 8) {
                     if player.currentSong != nil {
-                        MiniPlayerBar { showFullPlayer = true }
+                        MiniPlayerBar(coverNamespace: playerCoverNamespace, isExpanded: showFullPlayer) {
+                            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                                showFullPlayer = true
+                            }
+                        }
                     }
                     floatingCapsuleBar
                 }
@@ -242,9 +272,13 @@ private struct MainTabView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     if player.currentSong != nil {
-                        MiniPlayerBar { showFullPlayer = true }
-                            .frame(maxWidth: 560)
-                            .padding(.bottom, 10)
+                        MiniPlayerBar(coverNamespace: playerCoverNamespace, isExpanded: showFullPlayer) {
+                            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                                showFullPlayer = true
+                            }
+                        }
+                        .frame(maxWidth: 560)
+                        .padding(.bottom, 10)
                     }
                 }
         }
@@ -260,42 +294,164 @@ private struct MainTabView: View {
         }
     }
 
+    private var selectedVisiblePosition: Int {
+        visibleTabs.firstIndex(where: { $0.index == selectedTab }) ?? 0
+    }
+
+    private func rubberBand(_ value: Double, min minVal: Double, max maxVal: Double, limit: Double = 0.22) -> Double {
+        if value < minVal {
+            let over = minVal - value
+            return minVal - limit * (1 - exp(-over / limit))
+        } else if value > maxVal {
+            let over = value - maxVal
+            return maxVal + limit * (1 - exp(-over / limit))
+        }
+        return value
+    }
+
+    private func selectTab(_ index: Int) {
+        guard selectedTab != index else { return }
+        tabHapticTrigger += 1
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.78)) {
+            selectedTab = index
+        }
+    }
+
     private var floatingCapsuleBar: some View {
         let selectedFill = colorScheme == .dark ? Color.white.opacity(0.9) : Color.black.opacity(0.85)
         let selectedForeground: Color = colorScheme == .dark ? .black : .white
+        let tabsList = visibleTabs
+        let tabCount = max(tabsList.count, 1)
+        let maxVisibleIndex = Double(max(tabCount - 1, 0))
+        let activeVisibleIndex = previewVisibleIndex ?? selectedVisiblePosition
+        let continuousPos = dragPosition ?? Double(selectedVisiblePosition)
+        let segmentWidth = tabBarContentSize.width / CGFloat(tabCount)
+        let pillHeight = tabBarContentSize.height
+        let innerPadding: CGFloat = 5
 
-        return HStack(spacing: 4) {
-            ForEach(visibleTabs, id: \.index) { item in
-                let active = selectedTab == item.index
-                Button {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
-                        selectedTab = item.index
+        let dragGesture = DragGesture(minimumDistance: 0, coordinateSpace: .local)
+            .onChanged { value in
+                guard segmentWidth > 0, !tabsList.isEmpty else { return }
+                let innerX = value.location.x - innerPadding
+                let rawPos = Double(innerX / segmentWidth) - 0.5
+                let damped = rubberBand(rawPos, min: 0, max: maxVisibleIndex)
+                let nearest = min(max(Int(round(damped)), 0), tabCount - 1)
+
+                if !isPressingTabBar {
+                    if nearest != selectedVisiblePosition {
+                        tabHapticTrigger += 1
                     }
-                } label: {
-                    VStack(spacing: 2) {
-                        Image(systemName: active ? item.activeIcon : item.icon)
-                            .font(.system(size: 18, weight: active ? .semibold : .regular))
-                        Text(item.title)
-                            .font(.caption2.weight(active ? .semibold : .medium))
+                    previewVisibleIndex = nearest
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.78)) {
+                        isPressingTabBar = true
+                        dragPosition = damped
                     }
-                    .foregroundStyle(active ? selectedForeground : Color.secondary)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-                    .background {
-                        if active {
-                            Capsule()
-                                .fill(selectedFill)
+                } else if abs(value.translation.width) > 4 {
+                    dragPosition = damped
+                    if nearest != previewVisibleIndex {
+                        previewVisibleIndex = nearest
+                        tabHapticTrigger += 1
+                    }
+                }
+            }
+            .onEnded { value in
+                guard segmentWidth > 0, !tabsList.isEmpty else {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.78)) {
+                        isPressingTabBar = false
+                        dragPosition = nil
+                        previewVisibleIndex = nil
+                    }
+                    return
+                }
+                let innerX = value.location.x - innerPadding
+                let finalVisibleIndex: Int
+                if abs(value.translation.width) <= 4 {
+                    finalVisibleIndex = min(max(Int(floor(innerX / segmentWidth)), 0), tabCount - 1)
+                } else {
+                    let rawPos = Double(innerX / segmentWidth) - 0.5
+                    let damped = rubberBand(rawPos, min: 0, max: maxVisibleIndex)
+                    finalVisibleIndex = min(max(Int(round(damped)), 0), tabCount - 1)
+                }
+
+                let targetTab = tabsList[finalVisibleIndex].index
+                if finalVisibleIndex != previewVisibleIndex && targetTab != selectedTab {
+                    tabHapticTrigger += 1
+                }
+
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.78)) {
+                    selectedTab = targetTab
+                    isPressingTabBar = false
+                    dragPosition = nil
+                    previewVisibleIndex = nil
+                }
+            }
+
+        return EchoGlassContainer(spacing: 0) {
+            ZStack(alignment: .leading) {
+                if segmentWidth > 0 && pillHeight > 0 {
+                    Color.clear
+                        .frame(width: segmentWidth, height: pillHeight)
+                        .echoTabHighlightGlass(
+                            tint: selectedFill,
+                            id: "tabHighlight",
+                            namespace: tabGlassNamespace
+                        )
+                        .scaleEffect(isPressingTabBar ? 1.06 : 1.0)
+                        .offset(x: CGFloat(continuousPos) * segmentWidth)
+                        .animation(.spring(response: 0.35, dampingFraction: 0.78), value: selectedVisiblePosition)
+                        .allowsHitTesting(false)
+                }
+
+                HStack(spacing: 0) {
+                    ForEach(Array(tabsList.enumerated()), id: \.element.index) { visibleIdx, item in
+                        let active = activeVisibleIndex == visibleIdx
+                        VStack(spacing: 2) {
+                            Image(systemName: active ? item.activeIcon : item.icon)
+                                .font(.system(size: 18, weight: active ? .semibold : .regular))
+                            Text(item.title)
+                                .font(.caption2.weight(active ? .semibold : .medium))
+                        }
+                        .foregroundStyle(active ? selectedForeground : Color.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .contentShape(Rectangle())
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel(item.title)
+                        .accessibilityAddTraits(active ? [.isButton, .isSelected] : [.isButton])
+                        .accessibilityAction {
+                            selectTab(item.index)
                         }
                     }
-                    .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(active ? .isSelected : [])
+                .background(
+                    GeometryReader { proxy in
+                        Color.clear
+                            .onAppear { tabBarContentSize = proxy.size }
+                            .onChange(of: proxy.size) { _, newSize in
+                                tabBarContentSize = newSize
+                            }
+                    }
+                )
             }
+            .padding(innerPadding)
+            .echoInteractiveGlassCapsule()
         }
-        .padding(5)
-        .echoGlassCapsule()
-        .shadow(color: Color.black.opacity(0.12), radius: 12, x: 0, y: 4)
+        .contentShape(Capsule())
+        .gesture(dragGesture)
+        .scaleEffect(isPressingTabBar ? 1.015 : 1.0)
+        .shadow(
+            color: Color.black.opacity(isPressingTabBar ? 0.18 : 0.12),
+            radius: isPressingTabBar ? 16 : 12,
+            x: 0,
+            y: isPressingTabBar ? 6 : 4
+        )
+        .animation(.spring(response: 0.35, dampingFraction: 0.78), value: isPressingTabBar)
+        .sensoryFeedback(.selection, trigger: tabHapticTrigger)
+        .onDisappear {
+            isPressingTabBar = false
+            dragPosition = nil
+            previewVisibleIndex = nil
+        }
         .padding(.horizontal, 16)
     }
 

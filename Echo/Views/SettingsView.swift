@@ -46,7 +46,7 @@ struct SettingsView: View {
                 SettingsEntrySpec("自定义音源", icon: "waveform", keywords: ["脚本", "LX", "音源", "GD"])
             ]),
             SettingsSectionSpec(id: "general", items: [
-                SettingsEntrySpec("通用", icon: "gearshape", keywords: ["搜索历史", "快捷入口", "开发模式", "安全模式"])
+                SettingsEntrySpec("通用", icon: "gearshape", keywords: ["搜索历史", "快捷入口", "开发模式", "安全模式", "密度", "紧凑", "舒适", "触觉", "震动", "反馈"])
             ]),
             SettingsSectionSpec(id: "playback", title: "播放", items: [
                 SettingsEntrySpec("音质设置", icon: "hifispeaker", keywords: ["无损", "FLAC", "320k", "128k", "试听", "下载音质"]),
@@ -83,10 +83,15 @@ struct SettingsView: View {
     }
 
     var body: some View {
+        let filteredSections = sections.compactMap { section -> (SettingsSectionSpec, [SettingsEntrySpec])? in
+            let visible = section.items.filter { $0.matches(query) }
+            return visible.isEmpty ? nil : (section, visible)
+        }
         List {
-            ForEach(sections) { section in
-                let visible = section.items.filter { $0.matches(query) }
-                if !visible.isEmpty {
+            if filteredSections.isEmpty {
+                ContentUnavailableView.search(text: query)
+            } else {
+                ForEach(filteredSections, id: \.0.id) { section, visible in
                     if let title = section.title {
                         Section(title) {
                             ForEach(visible) { item in
@@ -191,10 +196,25 @@ private struct PlaybackRateSettingsView: View {
 @MainActor
 private struct GeneralSettingsView: View {
     @AppStorage(EchoAppStorageKeys.recordSearchHistory) private var recordSearchHistory = true
+    @AppStorage(EchoAppStorageKeys.listDensity) private var listDensityRaw = EchoListDensity.comfortable.rawValue
+    @AppStorage(EchoAppStorageKeys.hapticsEnabled) private var hapticsEnabled = true
     @AppStorage(CrashAndSafeModeManager.developerModeKey) private var developerMode = false
 
     var body: some View {
         List {
+            Section {
+                Picker("列表密度", selection: $listDensityRaw) {
+                    ForEach(EchoListDensity.allCases) { item in
+                        Text(item.displayName).tag(item.rawValue)
+                    }
+                }
+                .pickerStyle(.segmented)
+                Toggle("触觉反馈", isOn: $hapticsEnabled)
+            } header: {
+                Text("界面与交互")
+            } footer: {
+                Text("列表密度影响歌曲行高与间距；开启触觉反馈后，播放、暂停、切歌与收藏等关键操作将触发轻触震动。")
+            }
             Section("搜索") {
                 Toggle("记录搜索历史", isOn: $recordSearchHistory)
             }

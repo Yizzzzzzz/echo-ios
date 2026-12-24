@@ -26,9 +26,18 @@ enum EchoPlayerStorageKeys {
     static let lyricDisplayMode = "echo.lyrics.displayMode"
     // 078
     static let filterLyricCredits = "echo.lyrics.filterCredits"
+    // 080
+    static let preferredLyricSource = "echo.lyrics.preferredSource"
+    // 081
+    static let biliSubtitleAsLyrics = "echo.lyrics.biliSubtitleAsLyrics"
 
     static var isFilterLyricCreditsEnabled: Bool {
         UserDefaults.standard.bool(forKey: filterLyricCredits)
+    }
+
+    static var isBiliSubtitleAsLyricsEnabled: Bool {
+        if UserDefaults.standard.object(forKey: biliSubtitleAsLyrics) == nil { return true }
+        return UserDefaults.standard.bool(forKey: biliSubtitleAsLyrics)
     }
 
     // 084
@@ -188,6 +197,76 @@ enum FloatingLyricsColorPreset: String, CaseIterable, Identifiable {
     }
 }
 
+// MARK: - 080 / 082 Lyric Source & Default Offset
+
+enum LyricSourcePreference: String, CaseIterable, Identifiable, Sendable {
+    case auto
+    case netease
+    case kugou
+    case qq
+    case lrclib
+    case amll
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .auto: return "自动"
+        case .netease: return "网易云"
+        case .kugou: return "酷狗"
+        case .qq: return "QQ音乐"
+        case .lrclib: return "LRCLIB"
+        case .amll: return "AMLL（暂不可用）"
+        }
+    }
+
+    var isAvailable: Bool {
+        self != .amll
+    }
+
+    static var current: LyricSourcePreference {
+        get {
+            LyricSourcePreference(rawValue: UserDefaults.standard.string(forKey: EchoPlayerStorageKeys.preferredLyricSource) ?? "") ?? .auto
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: EchoPlayerStorageKeys.preferredLyricSource)
+        }
+    }
+}
+
+enum LyricOffsetSourceKey: String, CaseIterable, Identifiable, Sendable {
+    case netease
+    case kugou
+    case qq
+    case lrclib
+    case bilibili
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .netease: return "网易云"
+        case .kugou: return "酷狗"
+        case .qq: return "QQ音乐"
+        case .lrclib: return "LRCLIB"
+        case .bilibili: return "B站字幕"
+        }
+    }
+}
+
+enum LyricDefaultOffsetStore {
+    private static let prefix = "echo.lyrics.defaultOffset."
+
+    static func offset(for source: LyricOffsetSourceKey) -> Double {
+        UserDefaults.standard.double(forKey: prefix + source.rawValue)
+    }
+
+    static func setOffset(_ seconds: Double, for source: LyricOffsetSourceKey) {
+        let clamped = max(-10.0, min(10.0, (seconds * 2).rounded() / 2))
+        UserDefaults.standard.set(clamped, forKey: prefix + source.rawValue)
+    }
+}
+
 // MARK: - 083 Lyrics Override Store
 
 enum LyricsOverrideStore {
@@ -257,9 +336,9 @@ enum MoodChorusStore {
         UserDefaults.standard.removeObject(forKey: keyPrefix + songId)
     }
 
-    /// 本地启发式情绪色估算（无后端/音频分析管线数据时的降级填充，仅根据歌词文本关键词粗分，并非真实音频分析）。
-    static func estimatedMoodColor(from lyrics: [LyricLine], fallback: Color) -> Color {
-        guard !lyrics.isEmpty else { return fallback.opacity(0.32) }
+    /// 本地启发式情绪键估算（仅根据歌词文本关键词粗分，非真实音频分析）。
+    static func estimatedMoodKey(from lyrics: [LyricLine]) -> String? {
+        guard !lyrics.isEmpty else { return nil }
         let joined = lyrics.map(\.text).joined(separator: " ").lowercased()
 
         let energeticKeywords = ["燃", "狂", "飞", "火", "光", "跳", "摇滚", "rock", "fire", "fly", "run", "jump", "party"]
@@ -278,9 +357,30 @@ enum MoodChorusStore {
             ("calm", score(calmKeywords))
         ]
         guard let top = scores.max(by: { $0.1 < $1.1 }), top.1 > 0 else {
+            return nil
+        }
+        return top.0
+    }
+
+    /// 将本地歌词启发式分析得到的情绪标签写入 MoodChorusStore（仅在尚无记录时写入，注明本地分析来源）。
+    static func recordLocalMoodIfNeeded(for songId: String, lyrics: [LyricLine]) {
+        guard load(for: songId) == nil,
+              let moodKey = estimatedMoodKey(from: lyrics) else { return }
+        let record = MoodChorusData(
+            songId: songId,
+            segments: [MoodSegment(start: 0, end: 1, mood: moodKey)],
+            chorusRanges: [],
+            updatedAt: Date()
+        )
+        save(record)
+    }
+
+    /// 本地启发式情绪色估算（无后端/音频分析管线数据时的降级填充，仅根据歌词文本关键词粗分，并非真实音频分析）。
+    static func estimatedMoodColor(from lyrics: [LyricLine], fallback: Color) -> Color {
+        guard let moodKey = estimatedMoodKey(from: lyrics) else {
             return fallback.opacity(0.32)
         }
-        return moodColor(for: top.0, fallback: fallback)
+        return moodColor(for: moodKey, fallback: fallback)
     }
 
     static func moodColor(for mood: String, fallback: Color) -> Color {
@@ -290,6 +390,48 @@ enum MoodChorusStore {
         case "melancholy": return Color(red: 0.44, green: 0.54, blue: 0.82).opacity(0.45)
         case "calm": return Color(red: 0.38, green: 0.72, blue: 0.68).opacity(0.45)
         default: return fallback.opacity(0.32)
+        }
+    }
+
+    /// 137 情绪标签展示：优先使用已存储的真实分析结果，其次使用本地歌词启发式；无数据时返回 nil（不编造）。
+    static func storedMoodTag(for songId: String) -> String? {
+        guard let raw = load(for: songId)?.segments.first?.mood else { return nil }
+        return localizedMoodLabel(raw)
+    }
+
+    static func moodTag(for songId: String, lyrics: [LyricLine]) -> String? {
+        if let stored = storedMoodTag(for: songId) {
+            return stored
+        }
+        guard !lyrics.isEmpty else { return nil }
+        let joined = lyrics.map(\.text).joined(separator: " ").lowercased()
+        let energeticKeywords = ["燃", "狂", "飞", "火", "光", "跳", "摇滚", "rock", "fire", "fly", "run", "jump", "party"]
+        let warmKeywords = ["爱", "甜", "暖", "笑", "幸福", "阳光", "喜欢", "love", "sweet", "warm", "smile", "sun"]
+        let melancholyKeywords = ["泪", "痛", "伤", "哭", "孤独", "离开", "雨", "夜", "遗憾", "sad", "cry", "rain", "alone", "lost"]
+        let calmKeywords = ["风", "海", "梦", "静", "星", "晚安", "月", "云", "wind", "sea", "dream", "moon", "quiet"]
+        func score(_ keywords: [String]) -> Int {
+            keywords.reduce(0) { $0 + (joined.contains($1) ? 1 : 0) }
+        }
+        let scores: [(String, Int)] = [
+            ("energetic", score(energeticKeywords)),
+            ("warm", score(warmKeywords)),
+            ("melancholy", score(melancholyKeywords)),
+            ("calm", score(calmKeywords))
+        ]
+        guard let top = scores.max(by: { $0.1 < $1.1 }), top.1 > 0 else { return nil }
+        return localizedMoodLabel(top.0)
+    }
+
+    static func localizedMoodLabel(_ raw: String) -> String? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "energetic": return "燃向"
+        case "warm": return "温暖"
+        case "melancholy": return "忧郁"
+        case "calm": return "平静"
+        case "neutral": return "舒缓"
+        default:
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
         }
     }
 }

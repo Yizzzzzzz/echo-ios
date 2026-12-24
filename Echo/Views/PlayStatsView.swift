@@ -10,11 +10,37 @@ struct PlayStatsView: View {
     @ObservedObject private var eventStore = PlayEventStore.shared
 
     @State private var rankingTab: RankingTab = .songs
+    @State private var dateRange: StatsDateRange = .all
+    @State private var moodSpectrum: [(mood: String, label: String, count: Int)] = []
+
+    private enum StatsDateRange: String, CaseIterable, Identifiable {
+        case last7Days = "近 7 天"
+        case last30Days = "近 30 天"
+        case all = "全部"
+        var id: String { rawValue }
+    }
 
     private enum RankingTab: String, CaseIterable, Identifiable {
         case songs = "歌曲排行"
         case artists = "歌手排行"
         var id: String { rawValue }
+    }
+
+    private var filteredEvents: [PlayEvent] {
+        switch dateRange {
+        case .all:
+            return eventStore.events
+        case .last7Days:
+            let cutoff = Calendar.current.date(byAdding: .day, value: -7, to: Date()) ?? .distantPast
+            return eventStore.events.filter { $0.playedAt >= cutoff }
+        case .last30Days:
+            let cutoff = Calendar.current.date(byAdding: .day, value: -30, to: Date()) ?? .distantPast
+            return eventStore.events.filter { $0.playedAt >= cutoff }
+        }
+    }
+
+    private var effectiveLegacyCounts: [String: Int] {
+        dateRange == .all ? library.playCounts : [:]
     }
 
     private var knownSongsById: [String: Song] {
@@ -28,17 +54,17 @@ struct PlayStatsView: View {
     }
 
     private var totalPlays: Int {
-        PlayStatsAggregator.totalPlays(events: eventStore.events, legacyPlayCounts: library.playCounts)
+        PlayStatsAggregator.totalPlays(events: filteredEvents, legacyPlayCounts: effectiveLegacyCounts)
     }
 
     private var uniqueSongs: Int {
-        PlayStatsAggregator.uniqueSongCount(events: eventStore.events, legacyPlayCounts: library.playCounts)
+        PlayStatsAggregator.uniqueSongCount(events: filteredEvents, legacyPlayCounts: effectiveLegacyCounts)
     }
 
     private var topSongs: [RankedSongStat] {
         PlayStatsAggregator.topSongs(
-            events: eventStore.events,
-            legacyPlayCounts: library.playCounts,
+            events: filteredEvents,
+            legacyPlayCounts: effectiveLegacyCounts,
             knownSongs: knownSongsById,
             limit: 20
         )
@@ -46,8 +72,8 @@ struct PlayStatsView: View {
 
     private var topArtists: [RankedArtistStat] {
         PlayStatsAggregator.topArtists(
-            events: eventStore.events,
-            legacyPlayCounts: library.playCounts,
+            events: filteredEvents,
+            legacyPlayCounts: effectiveLegacyCounts,
             knownSongs: knownSongsById,
             limit: 20
         )
@@ -55,25 +81,59 @@ struct PlayStatsView: View {
 
     private var insights: PlayInsights {
         PlayStatsAggregator.insights(
-            events: eventStore.events,
-            legacyPlayCounts: library.playCounts,
+            events: filteredEvents,
+            legacyPlayCounts: effectiveLegacyCounts,
             knownSongs: knownSongsById
         )
     }
 
     private var hourly: [HourlyPlayCount] {
-        PlayStatsAggregator.hourlyDistribution(events: eventStore.events)
+        PlayStatsAggregator.hourlyDistribution(events: filteredEvents)
     }
 
     private var heatmap: [DailyPlayCount] {
-        PlayStatsAggregator.dailyHeatmap(events: eventStore.events, days: 84)
+        let days: Int
+        switch dateRange {
+        case .last7Days: days = 7
+        case .last30Days: days = 30
+        case .all: days = 84
+        }
+        return PlayStatsAggregator.dailyHeatmap(events: filteredEvents, days: days)
+    }
+
+    /// 135 真实已存储的情绪色谱分布（无数据时为空，视图自动隐藏）
+    private static func loadMoodSpectrum() -> [(mood: String, label: String, count: Int)] {
+        let defaults = UserDefaults.standard.dictionaryRepresentation()
+        var counts: [String: Int] = [:]
+        for (key, value) in defaults where key.hasPrefix("echo.moodChorus.") {
+            guard let data = value as? Data,
+                  let record = try? JSONDecoder().decode(MoodChorusData.self, from: data),
+                  let mood = record.segments.first?.mood.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !mood.isEmpty else { continue }
+            counts[mood, default: 0] += 1
+        }
+        return counts.compactMap { mood, count in
+            guard let label = MoodChorusStore.localizedMoodLabel(mood) else { return nil }
+            return (mood: mood, label: label, count: count)
+        }.sorted { $0.count > $1.count }
     }
 
     var body: some View {
         List {
+            Section {
+                Picker("统计区间", selection: $dateRange) {
+                    ForEach(StatsDateRange.allCases) { range in
+                        Text(range.rawValue).tag(range)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
             summarySection
             reportEntrySection
             insightsSection
+            if !moodSpectrum.isEmpty {
+                moodSpectrumSection
+            }
             hourlyChartSection
             heatmapSection
             rankingSection
@@ -81,6 +141,40 @@ struct PlayStatsView: View {
         .listStyle(.insetGrouped)
         .navigationTitle("播放统计")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            moodSpectrum = Self.loadMoodSpectrum()
+        }
+    }
+
+    private var moodSpectrumSection: some View {
+        let total = max(1, moodSpectrum.reduce(0) { $0 + $1.count })
+        return Section("情绪色谱") {
+            GeometryReader { geo in
+                HStack(spacing: 2) {
+                    ForEach(moodSpectrum, id: \.mood) { item in
+                        let width = max(8, geo.size.width * CGFloat(item.count) / CGFloat(total))
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(MoodChorusStore.moodColor(for: item.mood, fallback: theme.accentColor))
+                            .frame(width: width)
+                    }
+                }
+            }
+            .frame(height: 14)
+            .padding(.vertical, 4)
+
+            ForEach(moodSpectrum, id: \.mood) { item in
+                HStack {
+                    Circle()
+                        .fill(MoodChorusStore.moodColor(for: item.mood, fallback: theme.accentColor))
+                        .frame(width: 10, height: 10)
+                    Text(item.label)
+                    Spacer()
+                    Text("\(item.count) 首 (\(Int((Double(item.count) / Double(total) * 100).rounded()))%)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
     }
 
     private var summarySection: some View {
@@ -156,15 +250,21 @@ struct PlayStatsView: View {
             LabeledContent("连续听歌") {
                 Text("\(insights.streakDays) 天")
             }
-            LabeledContent("估算累计时长") {
-                Text("\(insights.totalEstimatedMinutes) 分钟")
+            if dateRange == .all && eventStore.totalActualListeningSeconds >= 60 {
+                LabeledContent("实测累计播放时长") {
+                    Text("\(Int((eventStore.totalActualListeningSeconds / 60).rounded())) 分钟")
+                }
+            } else {
+                LabeledContent("估算累计时长") {
+                    Text("\(insights.totalEstimatedMinutes) 分钟")
+                }
             }
         }
     }
 
     private var hourlyChartSection: some View {
         Section("24 小时节律") {
-            if eventStore.events.isEmpty {
+            if filteredEvents.isEmpty {
                 Text("暂无时段记录")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
@@ -206,9 +306,17 @@ struct PlayStatsView: View {
             }
             .padding(.vertical, 6)
         } header: {
-            Text("近 12 周日历热力")
+            Text(heatmapTitle)
         } footer: {
             Text("颜色越深表示当日播放次数越多。")
+        }
+    }
+
+    private var heatmapTitle: String {
+        switch dateRange {
+        case .last7Days: return "近 7 天日历热力"
+        case .last30Days: return "近 30 天日历热力"
+        case .all: return "近 12 周日历热力"
         }
     }
 
@@ -267,19 +375,30 @@ struct PlayStatsView: View {
                     Text("暂无歌手排行").foregroundStyle(.secondary)
                 } else {
                     ForEach(Array(topArtists.enumerated()), id: \.element.id) { index, item in
-                        HStack(spacing: 12) {
-                            Text("\(index + 1)")
-                                .font(.subheadline.weight(.bold).monospacedDigit())
-                                .foregroundStyle(index < 3 ? theme.accentColor : .secondary)
-                                .frame(width: 24, alignment: .trailing)
-                            Text(item.artist)
-                                .font(.body)
-                                .lineLimit(1)
-                            Spacer()
-                            Text("\(item.count) 次")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                        Button {
+                            let artistSongs = knownSongsById.values.filter {
+                                $0.artist.localizedCaseInsensitiveContains(item.artist)
+                            }
+                            if let first = artistSongs.first {
+                                player.play(song: first, in: artistSongs)
+                            }
+                        } label: {
+                            HStack(spacing: 12) {
+                                Text("\(index + 1)")
+                                    .font(.subheadline.weight(.bold).monospacedDigit())
+                                    .foregroundStyle(index < 3 ? theme.accentColor : .secondary)
+                                    .frame(width: 24, alignment: .trailing)
+                                Text(item.artist)
+                                    .font(.body)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Spacer()
+                                Text("\(item.count) 次")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
                         }
+                        .buttonStyle(.plain)
                     }
                 }
             }

@@ -28,6 +28,29 @@ struct Song: Identifiable, Codable, Equatable, Hashable {
     let duration: TimeInterval?
     /// Raw platform payload kept for LX script resolution (musicInfo).
     let raw: [String: String]
+    let artistId: String?
+
+    init(
+        platform: Platform,
+        platformId: String,
+        title: String,
+        artist: String,
+        album: String?,
+        coverURL: URL?,
+        duration: TimeInterval?,
+        raw: [String: String],
+        artistId: String? = nil
+    ) {
+        self.platform = platform
+        self.platformId = platformId
+        self.title = title
+        self.artist = artist
+        self.album = album
+        self.coverURL = coverURL
+        self.duration = duration
+        self.raw = raw
+        self.artistId = artistId
+    }
 }
 
 struct ResolvedAudio {

@@ -176,6 +176,74 @@ struct EchoGlassButtonCapsuleModifier: ViewModifier {
     }
 }
 
+struct EchoInteractiveGlassCapsuleModifier: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        if !reduceTransparency {
+            #if compiler(>=6.2)
+            if #available(iOS 26, *) {
+                content
+                    .glassEffect(.regular.interactive(), in: .capsule)
+            } else {
+                blurFallback(content)
+            }
+            #else
+            blurFallback(content)
+            #endif
+        } else {
+            solidFallback(content)
+        }
+    }
+
+    private func blurFallback(_ content: Content) -> some View {
+        content
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+            )
+    }
+
+    private func solidFallback(_ content: Content) -> some View {
+        content
+            .background(Color(.secondarySystemBackground), in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+            )
+    }
+}
+
+struct EchoTabHighlightGlassModifier<ID: Hashable & Sendable>: ViewModifier {
+    let tint: Color
+    let id: ID
+    let namespace: Namespace.ID
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        if !reduceTransparency {
+            #if compiler(>=6.2)
+            if #available(iOS 26, *) {
+                content
+                    .glassEffect(.regular.tint(tint).interactive(), in: .capsule)
+                    .glassEffectID(id, in: namespace)
+            } else {
+                content
+                    .background(tint, in: Capsule())
+            }
+            #else
+            content
+                .background(tint, in: Capsule())
+            #endif
+        } else {
+            content
+                .background(tint, in: Capsule())
+        }
+    }
+}
+
 extension View {
     func echoGlass(cornerRadius: CGFloat = 20) -> some View {
         modifier(EchoGlassModifier(cornerRadius: cornerRadius, isCapsule: false))
@@ -183,6 +251,18 @@ extension View {
 
     func echoGlassCapsule() -> some View {
         modifier(EchoGlassModifier(cornerRadius: 0, isCapsule: true))
+    }
+
+    func echoInteractiveGlassCapsule() -> some View {
+        modifier(EchoInteractiveGlassCapsuleModifier())
+    }
+
+    func echoTabHighlightGlass<ID: Hashable & Sendable>(
+        tint: Color,
+        id: ID,
+        namespace: Namespace.ID
+    ) -> some View {
+        modifier(EchoTabHighlightGlassModifier(tint: tint, id: id, namespace: namespace))
     }
 
     func echoGlassButtonCapsule(selected: Bool = false) -> some View {

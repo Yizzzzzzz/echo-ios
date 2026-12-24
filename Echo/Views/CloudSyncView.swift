@@ -19,7 +19,10 @@ struct CloudSyncView: View {
     @State private var syncing = false
     @State private var statusMessage = ""
     @State private var errorMessage = ""
+    @State private var showWebDAVConflict = false
+    @State private var webdavConflictDetail = ""
 
+    private static let davLastMetaKey = "echo.sync.dav.lastRemoteMeta"
     private let service = CloudSyncService()
 
     var body: some View {
@@ -64,10 +67,23 @@ struct CloudSyncView: View {
                     Task { await syncGitHub() }
                 }
                 .disabled(syncing || !githubConfig.isValid)
+                HStack {
+                    Button("仅下载合并") {
+                        Task { await pullGitHubOnly() }
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(syncing || !githubConfig.isValid)
+                    Spacer()
+                    Button("仅上传覆盖") {
+                        Task { await pushGitHubOnly() }
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(syncing || !githubConfig.isValid)
+                }
             } header: {
                 Text("GitHub 同步")
             } footer: {
-                Text("通过 GitHub Contents API 同步音乐库 JSON，PAT 仅保存在系统钥匙串（Keychain）中。")
+                Text("通过 GitHub Contents API 同步音乐库 JSON，PAT 仅保存在系统钥匙串（Keychain）中，不会写入日志。")
             }
 
             Section {
@@ -85,10 +101,23 @@ struct CloudSyncView: View {
                     Task { await syncWebDAV() }
                 }
                 .disabled(syncing || !webdavConfig.isValid)
+                HStack {
+                    Button("仅下载合并") {
+                        Task { await pullWebDAVOnly() }
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(syncing || !webdavConfig.isValid)
+                    Spacer()
+                    Button("上传（带冲突检测）") {
+                        Task { await pushWebDAVChecked(force: false) }
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(syncing || !webdavConfig.isValid)
+                }
             } header: {
                 Text("WebDAV 同步")
             } footer: {
-                Text("通过 WebDAV GET/PUT 同步音乐库 JSON，密码仅保存在系统钥匙串（Keychain）中。")
+                Text("通过 WebDAV GET/PUT 同步音乐库 JSON，密码仅保存在系统钥匙串（Keychain）中。上传前会检查远端修改时间/ETag，发现冲突时提示选择。")
             }
 
             if syncing {
@@ -115,6 +144,17 @@ struct CloudSyncView: View {
         .onAppear {
             ghToken = KeychainStore.load(account: "github.pat")
             davPassword = KeychainStore.load(account: "webdav.password")
+        }
+        .confirmationDialog("检测到 WebDAV 远端冲突", isPresented: $showWebDAVConflict, titleVisibility: .visible) {
+            Button("拉取合并后再上传") {
+                Task { await syncWebDAV() }
+            }
+            Button("强制覆盖远端", role: .destructive) {
+                Task { await pushWebDAVChecked(force: true) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(webdavConflictDetail)
         }
     }
 
@@ -145,6 +185,39 @@ struct CloudSyncView: View {
         }
     }
 
+    private func pullGitHubOnly() async {
+        syncing = true
+        statusMessage = ""
+        errorMessage = ""
+        defer { syncing = false }
+        do {
+            let remote = try await service.pullGitHub(githubConfig)
+            guard let remoteData = remote.data else {
+                statusMessage = "GitHub 远端尚无备份文件。"
+                return
+            }
+            let report = try library.importData(remoteData)
+            statusMessage = "已从 GitHub 下载并合并。\(report)"
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func pushGitHubOnly() async {
+        syncing = true
+        statusMessage = ""
+        errorMessage = ""
+        defer { syncing = false }
+        do {
+            let remote = try await service.pullGitHub(githubConfig)
+            let localData = try library.exportData()
+            try await service.pushGitHub(githubConfig, data: localData, sha: remote.sha)
+            statusMessage = "已上传本地备份到 GitHub。"
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     private func syncWebDAV() async {
         syncing = true
         statusMessage = ""
@@ -158,7 +231,57 @@ struct CloudSyncView: View {
             }
             let mergedData = try library.exportData()
             try await service.pushWebDAV(webdavConfig, data: mergedData)
+            if let meta = try? await service.headWebDAV(webdavConfig) {
+                UserDefaults.standard.set(meta.token, forKey: Self.davLastMetaKey)
+            }
             statusMessage = "WebDAV 同步成功。\(mergeReport)"
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func pullWebDAVOnly() async {
+        syncing = true
+        statusMessage = ""
+        errorMessage = ""
+        defer { syncing = false }
+        do {
+            let remoteData = try await service.pullWebDAV(webdavConfig)
+            guard let remoteData else {
+                statusMessage = "WebDAV 远端尚无备份文件。"
+                return
+            }
+            let report = try library.importData(remoteData)
+            if let meta = try? await service.headWebDAV(webdavConfig) {
+                UserDefaults.standard.set(meta.token, forKey: Self.davLastMetaKey)
+            }
+            statusMessage = "已从 WebDAV 下载并合并。\(report)"
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func pushWebDAVChecked(force: Bool) async {
+        syncing = true
+        statusMessage = ""
+        errorMessage = ""
+        defer { syncing = false }
+        do {
+            if !force, let remoteMeta = try await service.headWebDAV(webdavConfig) {
+                let lastToken = UserDefaults.standard.string(forKey: Self.davLastMetaKey) ?? ""
+                if !remoteMeta.token.isEmpty && remoteMeta.token != "|" && remoteMeta.token != lastToken {
+                    let modText = remoteMeta.lastModified ?? "未知时间"
+                    webdavConflictDetail = "远端文件已更新（Last-Modified: \(modText)），直接上传可能覆盖其他设备的改动。请选择处理方式："
+                    showWebDAVConflict = true
+                    return
+                }
+            }
+            let localData = try library.exportData()
+            try await service.pushWebDAV(webdavConfig, data: localData)
+            if let meta = try? await service.headWebDAV(webdavConfig) {
+                UserDefaults.standard.set(meta.token, forKey: Self.davLastMetaKey)
+            }
+            statusMessage = force ? "已强制覆盖上传到 WebDAV。" : "已上传本地备份到 WebDAV。"
         } catch {
             errorMessage = error.localizedDescription
         }

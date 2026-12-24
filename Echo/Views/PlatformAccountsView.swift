@@ -11,6 +11,7 @@ struct PlatformAccountsView: View {
     @State private var noticeMessage: String?
     @State private var pendingNoticeMessage: String?
     @State private var showingBiliQrLogin = false
+    @State private var qrLoginPlatform: CredentialPlatform?
 
     var body: some View {
         List {
@@ -32,8 +33,12 @@ struct PlatformAccountsView: View {
                             Text(platform.displayName)
                                 .font(.headline)
                             if meta.length > 0 {
-                                if platform == .bilibili, let biliName = BiliProfileStorage.nickname {
-                                    Text("已登录 · \(biliName)")
+                                if !meta.enabled {
+                                    Text("已停用 · \(meta.length) 字符")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                } else if let savedNick = PlatformProfileStorage.nickname(for: platform) {
+                                    Text("已登录 · \(savedNick)")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 } else {
@@ -63,6 +68,12 @@ struct PlatformAccountsView: View {
                     if platform == .bilibili {
                         Button {
                             showingBiliQrLogin = true
+                        } label: {
+                            Label("扫码登录", systemImage: "qrcode.viewfinder")
+                        }
+                    } else {
+                        Button {
+                            qrLoginPlatform = platform
                         } label: {
                             Label("扫码登录", systemImage: "qrcode.viewfinder")
                         }
@@ -106,9 +117,7 @@ struct PlatformAccountsView: View {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("保存") {
                             if store.saveCredential(draftCookie, for: platform) {
-                                if platform == .bilibili {
-                                    BiliProfileStorage.clear()
-                                }
+                                PlatformProfileStorage.clear(for: platform)
                                 noticeMessage = "已将 \(platform.displayName) 凭据保存至 Keychain（状态：未验证）。"
                             } else {
                                 noticeMessage = "保存失败，请确认内容非空。"
@@ -132,10 +141,8 @@ struct PlatformAccountsView: View {
             if let target = logoutTarget {
                 Button("删除 \(target.displayName) 凭据与网页缓存", role: .destructive) {
                     Task {
+                        PlatformProfileStorage.clear(for: target)
                         await store.logout(platform: target)
-                        if target == .bilibili {
-                            BiliProfileStorage.clear()
-                        }
                         noticeMessage = "已清理 \(target.displayName) 的 Keychain 凭据与对应域名网页数据。"
                     }
                     logoutTarget = nil
@@ -160,6 +167,16 @@ struct PlatformAccountsView: View {
             }
         }) {
             BiliQrLoginSheet { message in
+                pendingNoticeMessage = message
+            }
+        }
+        .sheet(item: $qrLoginPlatform, onDismiss: {
+            if let pending = pendingNoticeMessage {
+                pendingNoticeMessage = nil
+                noticeMessage = pending
+            }
+        }) { platform in
+            PlatformQrLoginSheet(platform: platform) { message in
                 pendingNoticeMessage = message
             }
         }

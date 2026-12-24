@@ -107,6 +107,16 @@ struct LyricsView: View {
                                         Text(mode.displayName).tag(mode.rawValue)
                                     }
                                 }
+                                Menu("切换歌词来源（\(player.lyricSourceLabel)）") {
+                                    ForEach(LyricSourcePreference.allCases) { source in
+                                        Button {
+                                            player.reloadLyrics(sourceOverride: source)
+                                        } label: {
+                                            Text(source.isAvailable ? source.displayName : "\(source.displayName)（需镜像配置）")
+                                        }
+                                        .disabled(!source.isAvailable)
+                                    }
+                                }
                                 Button {
                                     showQuickPreferences = true
                                 } label: {
@@ -344,7 +354,8 @@ struct LyricsView: View {
                         get: { player.lyricOffsetSteps },
                         set: { player.setLyricOffset($0) }
                     ),
-                    in: -600...600
+                    in: -600...600,
+                    step: 5
                 )
                 .font(.subheadline)
             }

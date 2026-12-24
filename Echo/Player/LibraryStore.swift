@@ -61,7 +61,8 @@ final class LibraryStore: ObservableObject {
                 album: base.album,
                 coverURL: mappedCover,
                 duration: base.duration,
-                raw: base.raw
+                raw: base.raw,
+                artistId: base.artistId
             )
         }
         return base
@@ -78,6 +79,8 @@ final class LibraryStore: ObservableObject {
 
     func restore(_ song: Song) {
         overrides[song.id] = nil
+        CoverUrlMappingStore.shared.remove(for: song.id)
+        LyricsOverrideStore.removeOverride(for: song.id)
         save()
     }
 
@@ -86,6 +89,7 @@ final class LibraryStore: ObservableObject {
     func toggleFavorite(_ song: Song) {
         if isFavorite(song) { favorites.removeAll { $0.id == song.id } }
         else { favorites.insert(song, at: 0) }
+        EchoHaptics.impact(.medium)
         save()
     }
 
@@ -208,8 +212,31 @@ final class LibraryStore: ObservableObject {
         try write(payload)
     }
 
+    func insertionIndex(for playlistId: UUID, position: PlaylistInsertPosition, currentPlayingSongId: String? = nil) -> Int {
+        guard let list = playlists.first(where: { $0.id == playlistId }) else { return 0 }
+        switch position {
+        case .beginning:
+            return 0
+        case .end:
+            return list.songs.count
+        case .afterCurrentPlaying:
+            if let currentId = currentPlayingSongId,
+               let idx = list.songs.firstIndex(where: { $0.id == currentId }) {
+                return idx + 1
+            }
+            return list.songs.count
+        }
+    }
+
     func addSong(_ song: Song, to playlistId: UUID) {
         if change(playlistId, "添加歌曲", { $0.prepend([song], at: Date()) }) {
+            save()
+        }
+    }
+
+    func addSong(_ song: Song, to playlistId: UUID, at position: PlaylistInsertPosition, currentPlayingSongId: String? = nil) {
+        let targetIndex = insertionIndex(for: playlistId, position: position, currentPlayingSongId: currentPlayingSongId)
+        if change(playlistId, "添加歌曲", { $0.insert(song, at: targetIndex, time: Date()) }) {
             save()
         }
     }
