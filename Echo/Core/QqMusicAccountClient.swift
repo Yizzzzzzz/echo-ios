@@ -172,6 +172,7 @@ actor QqMusicQrLoginClient {
     private var currentWxUuid: String?
 
     private let session: URLSession
+    private let redirectDelegate: PlatformRedirectCookieDelegate
     private let noRedirectSession: URLSession
     private let noRedirectDelegate: PlatformNoRedirectDelegate
 
@@ -180,14 +181,18 @@ actor QqMusicQrLoginClient {
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        let delegate = PlatformNoRedirectDelegate()
-        self.noRedirectDelegate = delegate
-        self.session = URLSession(configuration: config)
-        self.noRedirectSession = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        config.waitsForConnectivity = false
+        let redirectDelegate = PlatformRedirectCookieDelegate()
+        let noRedirectDelegate = PlatformNoRedirectDelegate()
+        self.redirectDelegate = redirectDelegate
+        self.noRedirectDelegate = noRedirectDelegate
+        self.session = URLSession(configuration: config, delegate: redirectDelegate, delegateQueue: nil)
+        self.noRedirectSession = URLSession(configuration: config, delegate: noRedirectDelegate, delegateQueue: nil)
     }
 
     func reset() {
         cookies.removeAll()
+        redirectDelegate.reset()
         currentQrsig = nil
         currentWxUuid = nil
     }
@@ -202,12 +207,12 @@ actor QqMusicQrLoginClient {
         }
     }
 
-    func poll(channel: QqMusicLoginChannel) async throws -> QqMusicQrPollState {
+    func poll(channel: QqMusicLoginChannel, timeoutInterval: TimeInterval? = nil) async throws -> QqMusicQrPollState {
         switch channel {
         case .qq:
-            return try await pollQq()
+            return try await pollQq(timeoutInterval: timeoutInterval)
         case .wechat:
-            return try await pollWx()
+            return try await pollWx(timeoutInterval: timeoutInterval)
         }
     }
 
@@ -241,7 +246,7 @@ actor QqMusicQrLoginClient {
         return .qq(imageData: data)
     }
 
-    private func pollQq() async throws -> QqMusicQrPollState {
+    private func pollQq(timeoutInterval: TimeInterval? = nil) async throws -> QqMusicQrPollState {
         guard let qrsig = currentQrsig, !qrsig.isEmpty else {
             return .failed("QQ 扫码会话未初始化")
         }
@@ -268,37 +273,51 @@ actor QqMusicQrLoginClient {
         ]
         guard let url = comps?.url else { throw PlatformAccountError.invalidURL }
 
-        var req = URLRequest(url: url, timeoutInterval: 15)
+        let timeout = timeoutInterval.map { max(1, min(10, $0)) } ?? 10
+        var req = URLRequest(url: url, timeoutInterval: timeout)
         req.setValue(Self.webUA, forHTTPHeaderField: "User-Agent")
         req.setValue("https://xui.ptlogin2.qq.com/", forHTTPHeaderField: "Referer")
         req.setValue("qrsig=\(qrsig)", forHTTPHeaderField: "Cookie")
 
         let (data, resp) = try await session.data(for: req)
+        let redirectUpdates = redirectDelegate.drainCookieUpdates()
+        for name in redirectUpdates.removed {
+            cookies.removeValue(forKey: name)
+        }
+        if !redirectUpdates.set.isEmpty {
+            cookies = PlatformCookieUtils.mergeCookies(cookies, with: redirectUpdates.set)
+        }
         guard let http = resp as? HTTPURLResponse else {
             throw PlatformAccountError.emptyResponse("QQ音乐")
         }
+        let fresh = PlatformCookieUtils.captureSetCookies(from: http, url: url)
+        cookies = PlatformCookieUtils.mergeCookies(cookies, with: fresh)
         guard (200...299).contains(http.statusCode) else {
             throw PlatformAccountError.httpStatus(http.statusCode, "轮询 QQ 扫码状态失败")
         }
-        let fresh = PlatformCookieUtils.captureSetCookies(from: http, url: url)
-        cookies = PlatformCookieUtils.mergeCookies(cookies, with: fresh)
 
         let body = String(decoding: data, as: UTF8.self)
         guard let parsed = Self.parsePtuiCallback(body) else {
-            return .failed("无法解析 QQ 扫码响应")
+            throw PlatformAccountError.invalidJSON("QQ音乐")
         }
 
         switch parsed.code {
         case 66: return .waiting
         case 67: return .scanned
         case 65: return .expired
+        case 68: return .failed(parsed.message.isEmpty ? "已取消 QQ 登录" : parsed.message)
         case 0:
             guard !parsed.redirectUrl.isEmpty else {
                 return .failed("QQ 登录确认后缺少跳转地址")
             }
             return try await completeQqLogin(checkSigUrl: parsed.redirectUrl, nickname: parsed.nickname)
         default:
-            return .failed(parsed.message.isEmpty ? "QQ 扫码登录失败 (code=\(parsed.code))" : parsed.message)
+            LogStore.shared.log(
+                "QQ 扫码轮询返回未知状态码 code=\(parsed.code)",
+                level: .warning,
+                category: "QrLogin"
+            )
+            return .waiting
         }
     }
 
@@ -406,7 +425,7 @@ actor QqMusicQrLoginClient {
         return .wechat(uuid: uuid, qrContent: "https://open.weixin.qq.com/connect/confirm?uuid=\(uuid)")
     }
 
-    private func pollWx() async throws -> QqMusicQrPollState {
+    private func pollWx(timeoutInterval: TimeInterval? = nil) async throws -> QqMusicQrPollState {
         guard let uuid = currentWxUuid, !uuid.isEmpty else {
             return .failed("微信扫码会话未初始化")
         }
@@ -417,20 +436,32 @@ actor QqMusicQrLoginClient {
         ]
         guard let url = comps?.url else { throw PlatformAccountError.invalidURL }
 
-        var req = URLRequest(url: url, timeoutInterval: 20)
+        let timeout = timeoutInterval.map { max(1, min(35, $0)) } ?? 35
+        var req = URLRequest(url: url, timeoutInterval: timeout)
         req.setValue(Self.webUA, forHTTPHeaderField: "User-Agent")
         req.setValue("https://open.weixin.qq.com/", forHTTPHeaderField: "Referer")
 
         let (data, resp) = try await session.data(for: req)
+        let redirectUpdates = redirectDelegate.drainCookieUpdates()
+        for name in redirectUpdates.removed {
+            cookies.removeValue(forKey: name)
+        }
+        if !redirectUpdates.set.isEmpty {
+            cookies = PlatformCookieUtils.mergeCookies(cookies, with: redirectUpdates.set)
+        }
         guard let http = resp as? HTTPURLResponse else {
             throw PlatformAccountError.emptyResponse("QQ音乐")
+        }
+        let fresh = PlatformCookieUtils.captureSetCookies(from: http, url: url)
+        if !fresh.isEmpty {
+            cookies = PlatformCookieUtils.mergeCookies(cookies, with: fresh)
         }
         guard (200...299).contains(http.statusCode) else {
             throw PlatformAccountError.httpStatus(http.statusCode, "轮询微信扫码状态失败")
         }
         let body = String(decoding: data, as: UTF8.self)
         guard let parsed = Self.parseWxPoll(body) else {
-            return .failed("无法解析微信扫码响应")
+            throw PlatformAccountError.invalidJSON("QQ音乐")
         }
 
         switch parsed.errCode {
@@ -450,7 +481,12 @@ actor QqMusicQrLoginClient {
             )
             return .success(bundle)
         default:
-            return .failed("微信扫码登录失败 (code=\(parsed.errCode))")
+            LogStore.shared.log(
+                "微信扫码轮询返回未知状态码 errCode=\(parsed.errCode)",
+                level: .warning,
+                category: "QrLogin"
+            )
+            return .waiting
         }
     }
 
@@ -475,14 +511,21 @@ actor QqMusicQrLoginClient {
         }
 
         let (data, resp) = try await session.data(for: req)
+        let redirectUpdates = redirectDelegate.drainCookieUpdates()
+        for name in redirectUpdates.removed {
+            cookies.removeValue(forKey: name)
+        }
+        if !redirectUpdates.set.isEmpty {
+            cookies = PlatformCookieUtils.mergeCookies(cookies, with: redirectUpdates.set)
+        }
         guard let http = resp as? HTTPURLResponse else {
             throw PlatformAccountError.emptyResponse("QQ音乐")
         }
+        let fresh = PlatformCookieUtils.captureSetCookies(from: http, url: url)
+        cookies = PlatformCookieUtils.mergeCookies(cookies, with: fresh)
         guard (200...299).contains(http.statusCode) else {
             throw PlatformAccountError.httpStatus(http.statusCode, "QQ音乐换取凭据失败")
         }
-        let fresh = PlatformCookieUtils.captureSetCookies(from: http, url: url)
-        cookies = PlatformCookieUtils.mergeCookies(cookies, with: fresh)
 
         let body = String(decoding: data, as: UTF8.self)
         return try Self.parseMusicuLoginResponse(

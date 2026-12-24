@@ -75,25 +75,31 @@ actor NeteaseQrLoginClient {
     private static let desktopUA =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) " +
         "AppleWebKit/537.36 (KHTML, like Gecko) " +
-        "Chrome/124.0.0.0 Safari/537.36"
+        "Chrome/149.0.0.0 Safari/537.36 Edg/149.0.0.0"
 
     private var cookies: [String: String] = [:]
     private let session: URLSession
+    private let redirectDelegate: PlatformRedirectCookieDelegate?
 
     init(session: URLSession? = nil) {
         if let session {
             self.session = session
+            self.redirectDelegate = nil
         } else {
             let config = URLSessionConfiguration.ephemeral
             config.httpShouldSetCookies = false
             config.httpCookieAcceptPolicy = .never
             config.requestCachePolicy = .reloadIgnoringLocalCacheData
-            self.session = URLSession(configuration: config)
+            config.waitsForConnectivity = false
+            let delegate = PlatformRedirectCookieDelegate()
+            self.redirectDelegate = delegate
+            self.session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         }
     }
 
     func reset() {
         cookies.removeAll()
+        redirectDelegate?.reset()
     }
 
     func createSession() async throws -> NeteaseQrLoginSession {
@@ -137,7 +143,8 @@ actor NeteaseQrLoginClient {
             extraHeaders: [
                 "x-loginmethod": "QrCode",
                 "x-login-chain-id": qrSession.chainId
-            ]
+            ],
+            timeoutInterval: 10
         )
         let code = PlatformCookieUtils.readInt(json, keys: ["code"]) ?? -1
         let msg = PlatformCookieUtils.readString(json, keys: ["message", "msg"])
@@ -162,7 +169,8 @@ actor NeteaseQrLoginClient {
             _ = try? await executeWeApiPost(
                 path: "/weapi/w/nuser/account/get",
                 params: verifyParams,
-                queryCsrf: csrf
+                queryCsrf: csrf,
+                timeoutInterval: 10
             )
 
             let merged = NeteaseAccountAPI.mergeRequestCookies(persisted: cookies, runtime: [:])
@@ -171,7 +179,12 @@ actor NeteaseQrLoginClient {
             }
             return .success(cookieHeader: PlatformCookieUtils.formatCookieHeader(merged))
         default:
-            return .failed(msg.isEmpty ? "网易云扫码登录异常 (code=\(code))" : "\(msg) (code=\(code))")
+            LogStore.shared.log(
+                "网易云扫码轮询返回未知状态码 code=\(code)",
+                level: .warning,
+                category: "QrLogin"
+            )
+            return .waiting
         }
     }
 
@@ -179,7 +192,8 @@ actor NeteaseQrLoginClient {
         path: String,
         params: [String: Any],
         extraHeaders: [String: String] = [:],
-        queryCsrf: String = ""
+        queryCsrf: String = "",
+        timeoutInterval: TimeInterval = 15
     ) async throws -> ([String: Any], String) {
         var comps = URLComponents(string: "https://music.163.com" + path)
         if !queryCsrf.isEmpty {
@@ -192,17 +206,19 @@ actor NeteaseQrLoginClient {
         let encrypted = try NeteaseCrypto.weApiEncrypt(payload: params)
         let formString = query(encrypted)
 
-        var request = URLRequest(url: url, timeoutInterval: 15)
+        var request = URLRequest(url: url, timeoutInterval: timeoutInterval)
         request.httpMethod = "POST"
         request.httpBody = Data(formString.utf8)
         request.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
         request.setValue("*/*", forHTTPHeaderField: "Accept")
         request.setValue("zh-CN,zh-Hans;q=0.9", forHTTPHeaderField: "Accept-Language")
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        request.setValue("no-cache", forHTTPHeaderField: "Pragma")
         request.setValue(Self.origin, forHTTPHeaderField: "Referer")
         request.setValue("https://music.163.com", forHTTPHeaderField: "Origin")
         request.setValue(Self.desktopUA, forHTTPHeaderField: "User-Agent")
         request.setValue("web", forHTTPHeaderField: "x-os")
+        request.setValue("undefined", forHTTPHeaderField: "x-channelsource")
         request.setValue("1", forHTTPHeaderField: "nm-gcore-status")
         for (k, v) in extraHeaders {
             request.setValue(v, forHTTPHeaderField: k)
@@ -213,11 +229,22 @@ actor NeteaseQrLoginClient {
         }
 
         let (data, response) = try await session.data(for: request)
+        if let redirectUpdates = redirectDelegate?.drainCookieUpdates() {
+            for name in redirectUpdates.removed {
+                cookies.removeValue(forKey: name)
+            }
+            if !redirectUpdates.set.isEmpty {
+                cookies = PlatformCookieUtils.mergeCookies(cookies, with: redirectUpdates.set)
+            }
+        }
         guard let http = response as? HTTPURLResponse else {
             throw PlatformAccountError.emptyResponse("网易云音乐")
         }
-        let setCookies = PlatformCookieUtils.captureSetCookies(from: http, url: url)
-        cookies = PlatformCookieUtils.mergeCookies(cookies, with: setCookies)
+        let updates = PlatformCookieUtils.captureSetCookieUpdates(from: http, url: url)
+        for name in updates.removed {
+            cookies.removeValue(forKey: name)
+        }
+        cookies = PlatformCookieUtils.mergeCookies(cookies, with: updates.set)
         let refreshToken = http.value(forHTTPHeaderField: "x-refresh-token") ?? ""
 
         guard (200...299).contains(http.statusCode) else {
@@ -239,7 +266,7 @@ enum NeteaseAccountAPI {
     private static let desktopUA =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) " +
         "AppleWebKit/537.36 (KHTML, like Gecko) " +
-        "Chrome/124.0.0.0 Safari/537.36"
+        "Chrome/149.0.0.0 Safari/537.36 Edg/149.0.0.0"
 
     private static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral

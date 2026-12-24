@@ -2,6 +2,59 @@ import CommonCrypto
 import Foundation
 import Security
 
+// MARK: - QR Login Diagnostics (Never logs cookie or credential values)
+
+enum PlatformQrDiagnostics {
+    /// Returns a safe, structured technical summary for LogStore without any cookie/credential values.
+    static func technicalSummary(for error: Error) -> String {
+        if let urlError = error as? URLError {
+            return "URLError(\(urlError.code.rawValue))"
+        }
+        if let accountError = error as? PlatformAccountError {
+            switch accountError {
+            case .invalidURL:
+                return "PlatformAccountError.invalidURL"
+            case .network:
+                return "PlatformAccountError.network"
+            case .httpStatus(let code, _):
+                return "HTTP(\(code))"
+            case .emptyResponse:
+                return "PlatformAccountError.emptyResponse"
+            case .invalidJSON:
+                return "PlatformAccountError.invalidJSON"
+            case .apiError(_, let code, _):
+                return "API(code=\(code))"
+            case .notLoggedIn:
+                return "PlatformAccountError.notLoggedIn"
+            case .invalidCredential:
+                return "PlatformAccountError.invalidCredential"
+            case .incompletePagination(let loaded, let total, _):
+                return "IncompletePagination(\(loaded)/\(total))"
+            case .cryptoError:
+                return "PlatformAccountError.cryptoError"
+            }
+        }
+        if let biliError = error as? BiliQrLoginError {
+            switch biliError {
+            case .invalidURL:
+                return "BiliQrLoginError.invalidURL"
+            case .httpStatus(let code, _):
+                return "HTTP(\(code))"
+            case .emptyResponse:
+                return "BiliQrLoginError.emptyResponse"
+            case .invalidJSON:
+                return "BiliQrLoginError.invalidJSON"
+            case .apiError(let code, _):
+                return "API(code=\(code))"
+            case .notLoggedIn:
+                return "BiliQrLoginError.notLoggedIn"
+            }
+        }
+        let nsError = error as NSError
+        return "\(nsError.domain)(\(nsError.code))"
+    }
+}
+
 // MARK: - Unified Account Error
 
 enum PlatformAccountError: LocalizedError, Equatable {
@@ -284,21 +337,156 @@ enum PlatformCookieUtils {
     }
 
     static func captureSetCookies(from response: HTTPURLResponse, url: URL) -> [String: String] {
+        captureSetCookieUpdates(from: response, url: url).set
+    }
+
+    static func captureSetCookieUpdates(
+        from response: HTTPURLResponse,
+        url: URL
+    ) -> (set: [String: String], removed: Set<String>) {
         var stringHeaders: [String: String] = [:]
+        var rawSetCookieValues: [String] = []
         for (k, v) in response.allHeaderFields {
-            if let key = k as? String, let val = v as? String {
+            guard let key = k as? String, let val = v as? String else { continue }
+            if key.caseInsensitiveCompare("Set-Cookie") == .orderedSame {
+                rawSetCookieValues.append(val)
+                stringHeaders["Set-Cookie"] = val
+            } else {
                 stringHeaders[key] = val
             }
         }
-        var out: [String: String] = [:]
-        let parsed = HTTPCookie.cookies(withResponseHeaderFields: stringHeaders, for: url)
+
+        var setCookies: [String: String] = [:]
+        var removedCookies: Set<String> = []
+        let now = Date()
+
+        // 1. Primary parse via Foundation HTTPCookie (with normalized "Set-Cookie" key)
+        let parsed = HTTPCookie.cookies(withResponseHeaderFields: stringHeaders, for: response.url ?? url)
         for cookie in parsed {
-            let isExpired = cookie.expiresDate.map { $0 <= Date(timeIntervalSince1970: 1) } ?? false
-            if !cookie.value.isEmpty && !isExpired {
-                out[cookie.name] = cookie.value
+            let isExpired = cookie.expiresDate.map { $0 <= now } ?? false
+            if cookie.value.isEmpty || isExpired {
+                removedCookies.insert(cookie.name)
+                setCookies.removeValue(forKey: cookie.name)
+            } else {
+                removedCookies.remove(cookie.name)
+                setCookies[cookie.name] = cookie.value
             }
         }
-        return out
+
+        // 2. Fallback direct parser so cookies dropped by HTTPCookie domain/format strictness are preserved
+        for rawHeader in rawSetCookieValues {
+            let direct = parseSetCookieHeaderString(rawHeader, now: now)
+            for (name, value) in direct.set where setCookies[name] == nil && !removedCookies.contains(name) {
+                setCookies[name] = value
+            }
+            for name in direct.removed {
+                removedCookies.insert(name)
+                setCookies.removeValue(forKey: name)
+            }
+        }
+
+        return (set: setCookies, removed: removedCookies)
+    }
+
+    /// Splits a combined HTTP Set-Cookie header value (comma-joined by URLSession/HTTPURLResponse)
+    /// without breaking on commas inside `Expires=Thu, 01 Jan 1970 00:00:00 GMT`.
+    static func parseSetCookieHeaderString(
+        _ rawHeader: String,
+        now: Date = Date()
+    ) -> (set: [String: String], removed: Set<String>) {
+        let entries = splitCombinedSetCookieHeader(rawHeader)
+        var setCookies: [String: String] = [:]
+        var removedCookies: Set<String> = []
+
+        for entry in entries {
+            let parts = entry.split(separator: ";").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            guard let first = parts.first, let eqIdx = first.firstIndex(of: "=") else { continue }
+            let name = String(first[..<eqIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = String(first[first.index(after: eqIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { continue }
+
+            let isExpired = value.isEmpty || parts.dropFirst().contains { attr in
+                let lower = attr.lowercased()
+                if lower == "max-age=0" || lower.hasPrefix("max-age=-") {
+                    return true
+                }
+                if lower.hasPrefix("expires=") {
+                    let dateStr = String(attr.dropFirst("expires=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let expiresDate = parseHttpCookieDate(dateStr) {
+                        return expiresDate <= now
+                    }
+                    if lower.contains("1970") {
+                        return true
+                    }
+                }
+                return false
+            }
+
+            if isExpired {
+                removedCookies.insert(name)
+                setCookies.removeValue(forKey: name)
+            } else {
+                removedCookies.remove(name)
+                setCookies[name] = value
+            }
+        }
+        return (set: setCookies, removed: removedCookies)
+    }
+
+    private static func parseHttpCookieDate(_ raw: String) -> Date? {
+        guard !raw.isEmpty else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        let formats = [
+            "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "EEE, dd-MMM-yyyy HH:mm:ss zzz",
+            "EEE, dd-MMM-yy HH:mm:ss zzz",
+            "EEEE, dd-MMM-yy HH:mm:ss zzz",
+            "EEE MMM d HH:mm:ss yyyy"
+        ]
+        for format in formats {
+            formatter.dateFormat = format
+            if let date = formatter.date(from: raw) {
+                return date
+            }
+        }
+        return nil
+    }
+
+    private static func splitCombinedSetCookieHeader(_ raw: String) -> [String] {
+        // Split on commas that are NOT part of an Expires= weekday (e.g. "Mon,", "Thu,")
+        // and ARE followed by a cookie `name=value` token.
+        let weekdays: Set<String> = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+        var results: [String] = []
+        var currentStart = raw.startIndex
+        var idx = raw.startIndex
+
+        while idx < raw.endIndex {
+            if raw[idx] == "," {
+                // Check if the 3 chars immediately before ',' are a weekday name (e.g. "Expires=Thu,")
+                let beforeSlice = raw[currentStart..<idx].trimmingCharacters(in: .whitespaces)
+                let lastWord = beforeSlice.split(whereSeparator: { !$0.isLetter }).last.map { $0.lowercased() } ?? ""
+                if !weekdays.contains(lastWord) {
+                    let nextStart = raw.index(after: idx)
+                    let remainder = raw[nextStart...].trimmingCharacters(in: .whitespaces)
+                    // Next segment must start with a plausible cookie name=value before any ';'
+                    let firstPart = remainder.split(separator: ";", maxSplits: 1).first ?? ""
+                    if let eq = firstPart.firstIndex(of: "="), eq > firstPart.startIndex {
+                        let candidateName = firstPart[..<eq].trimmingCharacters(in: .whitespaces)
+                        if !candidateName.isEmpty && !candidateName.contains(" ") {
+                            let piece = raw[currentStart..<idx].trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !piece.isEmpty { results.append(piece) }
+                            currentStart = nextStart
+                        }
+                    }
+                }
+            }
+            idx = raw.index(after: idx)
+        }
+        let tail = raw[currentStart..<raw.endIndex].trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tail.isEmpty { results.append(tail) }
+        return results
     }
 
     static func normalizeImageURL(_ raw: String) -> URL? {
@@ -369,6 +557,59 @@ final class PlatformNoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unche
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
         completionHandler(nil)
+    }
+}
+
+/// Follows HTTP redirects while capturing any intermediate Set-Cookie headers
+/// that URLSession would otherwise drop when httpShouldSetCookies is false.
+final class PlatformRedirectCookieDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var captured: [String: String] = [:]
+    private var removed: Set<String> = []
+
+    func drainCookieUpdates() -> (set: [String: String], removed: Set<String>) {
+        lock.lock()
+        defer { lock.unlock() }
+        let out = (set: captured, removed: removed)
+        captured.removeAll()
+        removed.removeAll()
+        return out
+    }
+
+    func drainCookies() -> [String: String] {
+        drainCookieUpdates().set
+    }
+
+    func reset() {
+        lock.lock()
+        captured.removeAll()
+        removed.removeAll()
+        lock.unlock()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        if let url = response.url ?? request.url {
+            let updates = PlatformCookieUtils.captureSetCookieUpdates(from: response, url: url)
+            if !updates.set.isEmpty || !updates.removed.isEmpty {
+                lock.lock()
+                for name in updates.removed {
+                    captured.removeValue(forKey: name)
+                    removed.insert(name)
+                }
+                for (name, value) in updates.set {
+                    removed.remove(name)
+                    captured[name] = value
+                }
+                lock.unlock()
+            }
+        }
+        completionHandler(request)
     }
 }
 

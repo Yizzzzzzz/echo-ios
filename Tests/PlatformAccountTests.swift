@@ -120,6 +120,24 @@ final class PlatformAccountTests: XCTestCase {
         XCTAssertEqual(merged["os"], "pc")
     }
 
+    func testSetCookieCombinedHeaderParsingHandlesExpiresCommasAndMaxAgeZero() {
+        let combined =
+            "SESSDATA=abc%2Cdef; Domain=.bilibili.com; Expires=Sun, 20 Jun 2027 02:00:00 GMT; Path=/; HttpOnly; Secure, " +
+            "bili_jct=csrf_token_123; Domain=.bilibili.com; Expires=Sun, 20 Jun 2027 02:00:00 GMT; Path=/, " +
+            "old_cookie=deleted; Path=/; Max-Age=0, " +
+            "expired_cookie=stale; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/, " +
+            "past_cookie=oldval; Expires=Mon, 01 Jan 2024 00:00:00 GMT; Path=/"
+        let result = PlatformCookieUtils.parseSetCookieHeaderString(combined)
+        XCTAssertEqual(result.set["SESSDATA"], "abc%2Cdef")
+        XCTAssertEqual(result.set["bili_jct"], "csrf_token_123")
+        XCTAssertNil(result.set["old_cookie"])
+        XCTAssertNil(result.set["expired_cookie"])
+        XCTAssertNil(result.set["past_cookie"])
+        XCTAssertTrue(result.removed.contains("old_cookie"))
+        XCTAssertTrue(result.removed.contains("expired_cookie"))
+        XCTAssertTrue(result.removed.contains("past_cookie"))
+    }
+
     // MARK: - Netease Crypto & Parsers
 
     func testNeteaseWeApiEncryptKnownAnswerVector() throws {

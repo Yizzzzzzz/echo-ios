@@ -156,6 +156,7 @@ actor KugouGateway {
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.waitsForConnectivity = false
         let delegate = PlatformNoRedirectDelegate()
         self.noRedirectDelegate = delegate
         self.session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
@@ -167,7 +168,8 @@ actor KugouGateway {
         params: [String: String],
         account: KugouAuthBundle? = nil,
         body: String = "",
-        signature: KugouSignature = .android
+        signature: KugouSignature = .android,
+        timeoutInterval: TimeInterval = 20
     ) async throws -> [String: Any] {
         var invalidDfid: String?
         for attempt in 0..<2 {
@@ -190,7 +192,8 @@ actor KugouGateway {
                 account: account,
                 body: body,
                 signature: signature,
-                decrypt: nil
+                decrypt: nil,
+                timeoutInterval: timeoutInterval
             )
             let code = errorCode(of: root)
             if attempt == 0 && code == 20028 {
@@ -292,7 +295,8 @@ actor KugouGateway {
         account: KugouAuthBundle?,
         body: String,
         signature: KugouSignature,
-        decrypt: ((Data) -> Data)?
+        decrypt: ((Data) -> Data)?,
+        timeoutInterval: TimeInterval = 20
     ) async throws -> [String: Any] {
         var params: [String: String] = [
             "dfid": device.dfid.isEmpty ? "-" : device.dfid,
@@ -312,12 +316,14 @@ actor KugouGateway {
 
         let sig = signature.sign(params: params, body: body)
         var comps = URLComponents(string: "https://gateway.kugou.com" + path)
-        var queryItems = params.keys.sorted().map { URLQueryItem(name: $0, value: params[$0]) }
-        queryItems.append(URLQueryItem(name: "signature", value: sig))
-        comps?.queryItems = queryItems
+        var queryItems = params.keys.sorted().map {
+            URLQueryItem(name: encoded($0), value: encoded(params[$0] ?? ""))
+        }
+        queryItems.append(URLQueryItem(name: "signature", value: encoded(sig)))
+        comps?.percentEncodedQueryItems = queryItems
         guard let url = comps?.url else { throw PlatformAccountError.invalidURL }
 
-        var req = URLRequest(url: url, timeoutInterval: 20)
+        var req = URLRequest(url: url, timeoutInterval: timeoutInterval)
         if let router, !router.isEmpty {
             req.setValue(router, forHTTPHeaderField: "x-router")
         }
@@ -435,7 +441,8 @@ actor KugouQrLoginClient {
                 "qrcode": session.key,
                 "dev": "Android"
             ],
-            signature: .web
+            signature: .web,
+            timeoutInterval: 10
         )
         let status = PlatformCookieUtils.readInt(data, keys: ["status"]) ?? -1
         switch status {
@@ -453,7 +460,12 @@ actor KugouQrLoginClient {
             let avatar = PlatformCookieUtils.normalizeImageURL(avatarRaw.replacingOccurrences(of: "{size}", with: "400"))?.absoluteString ?? ""
             return .success(KugouAuthBundle(userId: uid, token: token, nickname: nickname, avatarUrl: avatar))
         default:
-            return .failed("酷狗扫码失败 (status=\(status))")
+            LogStore.shared.log(
+                "酷狗扫码轮询返回未知状态码 status=\(status)",
+                level: .warning,
+                category: "QrLogin"
+            )
+            return .waiting
         }
     }
 }

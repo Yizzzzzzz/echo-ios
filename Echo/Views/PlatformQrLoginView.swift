@@ -12,11 +12,26 @@ struct PlatformQrLoginSheet: View {
     @State private var qqChannel: QqMusicLoginChannel = .qq
     @State private var qrImage: UIImage?
     @State private var statusText = "正在获取二维码…"
+    @State private var subtleHint: String?
     @State private var errorMessage: String?
     @State private var isExpired = false
+    @State private var isNetworkPaused = false
     @State private var isLoading = false
     @State private var pollTask: Task<Void, Never>?
     @State private var flowGeneration = 0
+    @State private var resumePollAction: (() -> Void)?
+
+    private static let maxConsecutiveErrors = 10
+    private static let maxErrorStreakSeconds: TimeInterval = 30
+    private static let maxWeChatErrorStreakSeconds: TimeInterval = 90
+
+    private static func pollDelayNanoseconds(consecutiveErrors: Int) -> UInt64 {
+        switch consecutiveErrors {
+        case ...1: return 2_000_000_000
+        case 2: return 3_000_000_000
+        default: return 5_000_000_000
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -74,6 +89,12 @@ struct PlatformQrLoginSheet: View {
                     Text(statusText)
                         .font(.subheadline.weight(.medium))
                         .multilineTextAlignment(.center)
+                    if let subtleHint {
+                        Text(subtleHint)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
                     if let errorMessage {
                         Text(errorMessage)
                             .font(.caption)
@@ -83,13 +104,23 @@ struct PlatformQrLoginSheet: View {
                 }
                 .padding(.horizontal, 24)
 
-                Button {
-                    startQrFlow()
-                } label: {
-                    Label("重新获取二维码", systemImage: "arrow.clockwise")
+                HStack(spacing: 12) {
+                    if isNetworkPaused, let resume = resumePollAction {
+                        Button {
+                            resume()
+                        } label: {
+                            Label("继续等待", systemImage: "play.circle")
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    Button {
+                        startQrFlow()
+                    } label: {
+                        Label("重新获取二维码", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(isLoading)
                 }
-                .buttonStyle(.bordered)
-                .disabled(isLoading)
 
                 Spacer()
             }
@@ -118,6 +149,9 @@ struct PlatformQrLoginSheet: View {
         pollTask?.cancel()
         isLoading = true
         isExpired = false
+        isNetworkPaused = false
+        resumePollAction = nil
+        subtleHint = nil
         errorMessage = nil
         qrImage = nil
         statusText = "正在获取二维码…"
@@ -146,9 +180,14 @@ struct PlatformQrLoginSheet: View {
             session = try await client.createSession()
         } catch {
             guard !Task.isCancelled, generation == flowGeneration else { return }
+            LogStore.shared.log(
+                "[platform=netease][stage=create] \(PlatformQrDiagnostics.technicalSummary(for: error))",
+                level: .warning,
+                category: "QrLogin"
+            )
             isLoading = false
-            statusText = "获取二维码失败"
-            errorMessage = error.localizedDescription
+            statusText = "网易云扫码：获取二维码失败"
+            errorMessage = "网易云扫码：获取二维码失败，请刷新重试"
             return
         }
 
@@ -158,15 +197,28 @@ struct PlatformQrLoginSheet: View {
         statusText = "请使用网易云音乐 App 扫描二维码"
 
         let deadline = Date().addingTimeInterval(180)
+        await pollNeteaseLoop(client: client, session: session, deadline: deadline, generation: generation)
+    }
+
+    private func pollNeteaseLoop(
+        client: NeteaseQrLoginClient,
+        session: NeteaseQrLoginSession,
+        deadline: Date,
+        generation: Int
+    ) async {
         var consecutiveErrors = 0
+        var firstErrorAt: Date?
 
         while !Task.isCancelled, generation == flowGeneration {
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            let delay = Self.pollDelayNanoseconds(consecutiveErrors: consecutiveErrors)
+            try? await Task.sleep(nanoseconds: delay)
             guard !Task.isCancelled, generation == flowGeneration else { return }
 
             if Date() >= deadline {
-                statusText = "二维码已过期，请刷新"
+                statusText = "网易云扫码：二维码已过期，请刷新"
+                subtleHint = nil
                 errorMessage = nil
+                isNetworkPaused = false
                 isExpired = true
                 return
             }
@@ -175,6 +227,9 @@ struct PlatformQrLoginSheet: View {
                 let state = try await client.poll(session: session)
                 guard !Task.isCancelled, generation == flowGeneration else { return }
                 consecutiveErrors = 0
+                firstErrorAt = nil
+                subtleHint = nil
+                isNetworkPaused = false
 
                 switch state {
                 case .waiting:
@@ -184,13 +239,14 @@ struct PlatformQrLoginSheet: View {
                     statusText = "已扫码，请在手机上确认登录"
                     errorMessage = nil
                 case .expired:
-                    statusText = "二维码已过期，请刷新"
+                    statusText = "网易云扫码：二维码已过期，请刷新"
                     errorMessage = nil
                     isExpired = true
                     return
-                case .failed(let reason):
-                    statusText = "登录失败"
-                    errorMessage = reason
+                case .failed:
+                    LogStore.shared.log("[platform=netease][stage=poll] failed", level: .warning, category: "QrLogin")
+                    statusText = "网易云扫码：登录失败，请刷新二维码重试"
+                    errorMessage = nil
                     isExpired = true
                     return
                 case .success(let cookieHeader):
@@ -201,13 +257,44 @@ struct PlatformQrLoginSheet: View {
             } catch {
                 guard !Task.isCancelled, generation == flowGeneration else { return }
                 consecutiveErrors += 1
-                if consecutiveErrors >= 5 {
-                    statusText = "轮询多次失败，请刷新二维码重试"
-                    errorMessage = error.localizedDescription
-                    isExpired = true
+                let now = Date()
+                if firstErrorAt == nil { firstErrorAt = now }
+                LogStore.shared.log(
+                    "[platform=netease][stage=poll] attempt=\(consecutiveErrors) \(PlatformQrDiagnostics.technicalSummary(for: error))",
+                    level: .warning,
+                    category: "QrLogin"
+                )
+                let streakExceeded = consecutiveErrors >= Self.maxConsecutiveErrors
+                    || now.timeIntervalSince(firstErrorAt ?? now) >= Self.maxErrorStreakSeconds
+                if streakExceeded {
+                    if now >= deadline {
+                        statusText = "网易云扫码：二维码已过期，请刷新"
+                        subtleHint = nil
+                        isExpired = true
+                    } else {
+                        statusText = "网易云扫码：网络不稳定，暂时无法获取登录状态"
+                        subtleHint = "若已在手机上确认登录，可点击「继续等待」重试"
+                        errorMessage = nil
+                        isNetworkPaused = true
+                        resumePollAction = {
+                            isNetworkPaused = false
+                            subtleHint = "网易云扫码：网络不稳定，正在重试"
+                            pollTask?.cancel()
+                            pollTask = Task {
+                                await pollNeteaseLoop(
+                                    client: client,
+                                    session: session,
+                                    deadline: deadline,
+                                    generation: generation
+                                )
+                            }
+                        }
+                    }
                     return
                 }
-                errorMessage = "轮询失败：\(error.localizedDescription)"
+                if consecutiveErrors >= 2 {
+                    subtleHint = "网易云扫码：网络不稳定，正在重试"
+                }
             }
         }
     }
@@ -253,9 +340,14 @@ struct PlatformQrLoginSheet: View {
             session = try await client.createSession(channel: channel)
         } catch {
             guard !Task.isCancelled, generation == flowGeneration else { return }
+            LogStore.shared.log(
+                "[platform=qq][channel=\(channel.rawValue)][stage=create] \(PlatformQrDiagnostics.technicalSummary(for: error))",
+                level: .warning,
+                category: "QrLogin"
+            )
             isLoading = false
-            statusText = "获取二维码失败"
-            errorMessage = error.localizedDescription
+            statusText = "QQ音乐扫码：获取二维码失败"
+            errorMessage = "QQ音乐扫码：获取二维码失败，请刷新重试"
             return
         }
 
@@ -263,9 +355,10 @@ struct PlatformQrLoginSheet: View {
         switch session {
         case .qq(let imageData):
             guard let img = UIImage(data: imageData) else {
+                LogStore.shared.log("QQ二维码图片数据损坏", level: .warning, category: "QrLogin")
                 isLoading = false
                 statusText = "获取二维码失败"
-                errorMessage = "二维码图片数据已损坏，请刷新重试"
+                errorMessage = "登录失败，请刷新二维码重试"
                 isExpired = true
                 return
             }
@@ -278,23 +371,40 @@ struct PlatformQrLoginSheet: View {
         isLoading = false
 
         let deadline = Date().addingTimeInterval(180)
+        await pollQqLoop(client: client, channel: channel, deadline: deadline, generation: generation)
+    }
+
+    private func pollQqLoop(
+        client: QqMusicQrLoginClient,
+        channel: QqMusicLoginChannel,
+        deadline: Date,
+        generation: Int
+    ) async {
         var consecutiveErrors = 0
+        var firstErrorAt: Date?
 
         while !Task.isCancelled, generation == flowGeneration {
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            let delay = Self.pollDelayNanoseconds(consecutiveErrors: consecutiveErrors)
+            try? await Task.sleep(nanoseconds: delay)
             guard !Task.isCancelled, generation == flowGeneration else { return }
 
             if Date() >= deadline {
-                statusText = "二维码已过期，请刷新"
+                statusText = "QQ音乐扫码：二维码已过期，请刷新"
+                subtleHint = nil
                 errorMessage = nil
+                isNetworkPaused = false
                 isExpired = true
                 return
             }
 
             do {
-                let state = try await client.poll(channel: channel)
+                let remaining = deadline.timeIntervalSinceNow
+                let state = try await client.poll(channel: channel, timeoutInterval: remaining)
                 guard !Task.isCancelled, generation == flowGeneration else { return }
                 consecutiveErrors = 0
+                firstErrorAt = nil
+                subtleHint = nil
+                isNetworkPaused = false
 
                 switch state {
                 case .waiting:
@@ -304,13 +414,14 @@ struct PlatformQrLoginSheet: View {
                     statusText = "已扫码，请在手机上确认登录"
                     errorMessage = nil
                 case .expired:
-                    statusText = "二维码已过期，请刷新"
+                    statusText = "QQ音乐扫码：二维码已过期，请刷新"
                     errorMessage = nil
                     isExpired = true
                     return
-                case .failed(let reason):
-                    statusText = "登录失败"
-                    errorMessage = reason
+                case .failed:
+                    LogStore.shared.log("[platform=qq][channel=\(channel.rawValue)][stage=poll] failed", level: .warning, category: "QrLogin")
+                    statusText = "QQ音乐扫码：登录失败，请刷新二维码重试"
+                    errorMessage = nil
                     isExpired = true
                     return
                 case .success(let bundle):
@@ -321,13 +432,45 @@ struct PlatformQrLoginSheet: View {
             } catch {
                 guard !Task.isCancelled, generation == flowGeneration else { return }
                 consecutiveErrors += 1
-                if consecutiveErrors >= 5 {
-                    statusText = "轮询多次失败，请刷新二维码重试"
-                    errorMessage = error.localizedDescription
-                    isExpired = true
+                let now = Date()
+                if firstErrorAt == nil { firstErrorAt = now }
+                LogStore.shared.log(
+                    "[platform=qq][channel=\(channel.rawValue)][stage=poll] attempt=\(consecutiveErrors) \(PlatformQrDiagnostics.technicalSummary(for: error))",
+                    level: .warning,
+                    category: "QrLogin"
+                )
+                let maxStreakSeconds = (channel == .wechat) ? Self.maxWeChatErrorStreakSeconds : Self.maxErrorStreakSeconds
+                let streakExceeded = consecutiveErrors >= Self.maxConsecutiveErrors
+                    || now.timeIntervalSince(firstErrorAt ?? now) >= maxStreakSeconds
+                if streakExceeded {
+                    if now >= deadline {
+                        statusText = "QQ音乐扫码：二维码已过期，请刷新"
+                        subtleHint = nil
+                        isExpired = true
+                    } else {
+                        statusText = "QQ音乐扫码：网络不稳定，暂时无法获取登录状态"
+                        subtleHint = "若已在手机上确认登录，可点击「继续等待」重试"
+                        errorMessage = nil
+                        isNetworkPaused = true
+                        resumePollAction = {
+                            isNetworkPaused = false
+                            subtleHint = "QQ音乐扫码：网络不稳定，正在重试"
+                            pollTask?.cancel()
+                            pollTask = Task {
+                                await pollQqLoop(
+                                    client: client,
+                                    channel: channel,
+                                    deadline: deadline,
+                                    generation: generation
+                                )
+                            }
+                        }
+                    }
                     return
                 }
-                errorMessage = "轮询失败：\(error.localizedDescription)"
+                if consecutiveErrors >= 2 {
+                    subtleHint = "QQ音乐扫码：网络不稳定，正在重试"
+                }
             }
         }
     }
@@ -383,9 +526,14 @@ struct PlatformQrLoginSheet: View {
             session = try await client.createSession()
         } catch {
             guard !Task.isCancelled, generation == flowGeneration else { return }
+            LogStore.shared.log(
+                "[platform=kugou][stage=create] \(PlatformQrDiagnostics.technicalSummary(for: error))",
+                level: .warning,
+                category: "QrLogin"
+            )
             isLoading = false
-            statusText = "获取二维码失败"
-            errorMessage = error.localizedDescription
+            statusText = "酷狗音乐扫码：获取二维码失败"
+            errorMessage = "酷狗音乐扫码：获取二维码失败，请刷新重试"
             return
         }
 
@@ -395,15 +543,28 @@ struct PlatformQrLoginSheet: View {
         statusText = "请使用酷狗音乐 App 扫描二维码"
 
         let deadline = Date().addingTimeInterval(180)
+        await pollKugouLoop(client: client, session: session, deadline: deadline, generation: generation)
+    }
+
+    private func pollKugouLoop(
+        client: KugouQrLoginClient,
+        session: KugouQrSession,
+        deadline: Date,
+        generation: Int
+    ) async {
         var consecutiveErrors = 0
+        var firstErrorAt: Date?
 
         while !Task.isCancelled, generation == flowGeneration {
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            let delay = Self.pollDelayNanoseconds(consecutiveErrors: consecutiveErrors)
+            try? await Task.sleep(nanoseconds: delay)
             guard !Task.isCancelled, generation == flowGeneration else { return }
 
             if Date() >= deadline {
-                statusText = "二维码已过期，请刷新"
+                statusText = "酷狗音乐扫码：二维码已过期，请刷新"
+                subtleHint = nil
                 errorMessage = nil
+                isNetworkPaused = false
                 isExpired = true
                 return
             }
@@ -412,6 +573,9 @@ struct PlatformQrLoginSheet: View {
                 let state = try await client.poll(session: session)
                 guard !Task.isCancelled, generation == flowGeneration else { return }
                 consecutiveErrors = 0
+                firstErrorAt = nil
+                subtleHint = nil
+                isNetworkPaused = false
 
                 switch state {
                 case .waiting:
@@ -421,13 +585,14 @@ struct PlatformQrLoginSheet: View {
                     statusText = "已扫码，请在手机上确认登录"
                     errorMessage = nil
                 case .expired:
-                    statusText = "二维码已过期，请刷新"
+                    statusText = "酷狗音乐扫码：二维码已过期，请刷新"
                     errorMessage = nil
                     isExpired = true
                     return
-                case .failed(let reason):
-                    statusText = "登录失败"
-                    errorMessage = reason
+                case .failed:
+                    LogStore.shared.log("[platform=kugou][stage=poll] failed", level: .warning, category: "QrLogin")
+                    statusText = "酷狗音乐扫码：登录失败，请刷新二维码重试"
+                    errorMessage = nil
                     isExpired = true
                     return
                 case .success(let bundle):
@@ -438,13 +603,44 @@ struct PlatformQrLoginSheet: View {
             } catch {
                 guard !Task.isCancelled, generation == flowGeneration else { return }
                 consecutiveErrors += 1
-                if consecutiveErrors >= 5 {
-                    statusText = "轮询多次失败，请刷新二维码重试"
-                    errorMessage = error.localizedDescription
-                    isExpired = true
+                let now = Date()
+                if firstErrorAt == nil { firstErrorAt = now }
+                LogStore.shared.log(
+                    "[platform=kugou][stage=poll] attempt=\(consecutiveErrors) \(PlatformQrDiagnostics.technicalSummary(for: error))",
+                    level: .warning,
+                    category: "QrLogin"
+                )
+                let streakExceeded = consecutiveErrors >= Self.maxConsecutiveErrors
+                    || now.timeIntervalSince(firstErrorAt ?? now) >= Self.maxErrorStreakSeconds
+                if streakExceeded {
+                    if now >= deadline {
+                        statusText = "酷狗音乐扫码：二维码已过期，请刷新"
+                        subtleHint = nil
+                        isExpired = true
+                    } else {
+                        statusText = "酷狗音乐扫码：网络不稳定，暂时无法获取登录状态"
+                        subtleHint = "若已在手机上确认登录，可点击「继续等待」重试"
+                        errorMessage = nil
+                        isNetworkPaused = true
+                        resumePollAction = {
+                            isNetworkPaused = false
+                            subtleHint = "酷狗音乐扫码：网络不稳定，正在重试"
+                            pollTask?.cancel()
+                            pollTask = Task {
+                                await pollKugouLoop(
+                                    client: client,
+                                    session: session,
+                                    deadline: deadline,
+                                    generation: generation
+                                )
+                            }
+                        }
+                    }
                     return
                 }
-                errorMessage = "轮询失败：\(error.localizedDescription)"
+                if consecutiveErrors >= 2 {
+                    subtleHint = "酷狗音乐扫码：网络不稳定，正在重试"
+                }
             }
         }
     }

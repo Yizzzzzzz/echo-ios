@@ -130,21 +130,27 @@ actor BiliQrLoginClient {
 
     private var cookieStore: [String: String] = [:]
     private let session: URLSession
+    private let redirectDelegate: PlatformRedirectCookieDelegate?
 
     init(session: URLSession? = nil) {
         if let session {
             self.session = session
+            self.redirectDelegate = nil
         } else {
             let config = URLSessionConfiguration.ephemeral
             config.httpShouldSetCookies = false
             config.httpCookieAcceptPolicy = .never
             config.requestCachePolicy = .reloadIgnoringLocalCacheData
-            self.session = URLSession(configuration: config)
+            config.waitsForConnectivity = false
+            let delegate = PlatformRedirectCookieDelegate()
+            self.redirectDelegate = delegate
+            self.session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         }
     }
 
     func reset() {
         cookieStore.removeAll()
+        redirectDelegate?.reset()
     }
 
     func currentCookies() -> [String: String] {
@@ -173,7 +179,7 @@ actor BiliQrLoginClient {
         guard let url = components?.url else {
             throw BiliQrLoginError.invalidURL
         }
-        let json = try await executeJSON(url: url)
+        let json = try await executeJSONOnce(url: url, timeoutInterval: 10)
         let rootCode = (json["code"] as? NSNumber)?.intValue ?? -1
         if rootCode != 0 {
             let msg = Self.readMessage(json)
@@ -205,8 +211,8 @@ actor BiliQrLoginClient {
         throw lastError ?? BiliQrLoginError.emptyResponse
     }
 
-    private func executeJSONOnce(url: URL) async throws -> [String: Any] {
-        var request = URLRequest(url: url, timeoutInterval: 15)
+    private func executeJSONOnce(url: URL, timeoutInterval: TimeInterval = 15) async throws -> [String: Any] {
+        var request = URLRequest(url: url, timeoutInterval: timeoutInterval)
         request.httpMethod = "GET"
         request.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
         request.setValue("zh-CN,zh-Hans;q=0.9", forHTTPHeaderField: "Accept-Language")
@@ -221,11 +227,19 @@ actor BiliQrLoginClient {
         }
 
         let (data, response) = try await session.data(for: request)
+        if let redirectUpdates = redirectDelegate?.drainCookieUpdates() {
+            for name in redirectUpdates.removed {
+                cookieStore.removeValue(forKey: name)
+            }
+            for (k, v) in redirectUpdates.set {
+                cookieStore[k] = v
+            }
+        }
         guard let http = response as? HTTPURLResponse else {
             throw BiliQrLoginError.emptyResponse
         }
 
-        captureSetCookies(from: http, url: url)
+        captureSetCookies(from: http, url: http.url ?? url)
 
         guard (200...299).contains(http.statusCode) else {
             let preview = String(decoding: data.prefix(200), as: UTF8.self)
@@ -248,20 +262,12 @@ actor BiliQrLoginClient {
     }
 
     private func captureSetCookies(from response: HTTPURLResponse, url: URL) {
-        var stringHeaders: [String: String] = [:]
-        for (k, v) in response.allHeaderFields {
-            if let key = k as? String, let val = v as? String {
-                stringHeaders[key] = val
-            }
+        let updates = PlatformCookieUtils.captureSetCookieUpdates(from: response, url: url)
+        for name in updates.removed {
+            cookieStore.removeValue(forKey: name)
         }
-        let parsed = HTTPCookie.cookies(withResponseHeaderFields: stringHeaders, for: url)
-        for cookie in parsed {
-            let isExpired = cookie.expiresDate.map { $0 <= Date(timeIntervalSince1970: 1) } ?? false
-            if cookie.value.isEmpty || isExpired {
-                cookieStore.removeValue(forKey: cookie.name)
-            } else {
-                cookieStore[cookie.name] = cookie.value
-            }
+        for (name, value) in updates.set {
+            cookieStore[name] = value
         }
     }
 
