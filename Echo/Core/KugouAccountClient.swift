@@ -460,7 +460,7 @@ actor KugouQrLoginClient {
             let avatar = PlatformCookieUtils.normalizeImageURL(avatarRaw.replacingOccurrences(of: "{size}", with: "400"))?.absoluteString ?? ""
             return .success(KugouAuthBundle(userId: uid, token: token, nickname: nickname, avatarUrl: avatar))
         default:
-            LogStore.shared.log(
+            await LogStore.shared.log(
                 "酷狗扫码轮询返回未知状态码 status=\(status)",
                 level: .warning,
                 category: "QrLogin"

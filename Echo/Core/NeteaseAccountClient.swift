@@ -179,7 +179,7 @@ actor NeteaseQrLoginClient {
             }
             return .success(cookieHeader: PlatformCookieUtils.formatCookieHeader(merged))
         default:
-            LogStore.shared.log(
+            await LogStore.shared.log(
                 "网易云扫码轮询返回未知状态码 code=\(code)",
                 level: .warning,
                 category: "QrLogin"

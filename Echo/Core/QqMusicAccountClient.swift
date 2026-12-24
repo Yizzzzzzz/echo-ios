@@ -312,7 +312,7 @@ actor QqMusicQrLoginClient {
             }
             return try await completeQqLogin(checkSigUrl: parsed.redirectUrl, nickname: parsed.nickname)
         default:
-            LogStore.shared.log(
+            await LogStore.shared.log(
                 "QQ 扫码轮询返回未知状态码 code=\(parsed.code)",
                 level: .warning,
                 category: "QrLogin"
@@ -481,7 +481,7 @@ actor QqMusicQrLoginClient {
             )
             return .success(bundle)
         default:
-            LogStore.shared.log(
+            await LogStore.shared.log(
                 "微信扫码轮询返回未知状态码 errCode=\(parsed.errCode)",
                 level: .warning,
                 category: "QrLogin"
