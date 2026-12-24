@@ -8,58 +8,243 @@ struct LyricCandidate: Identifiable, Equatable, Sendable {
     let accessKey: String
 }
 
+struct LyricFetchResult: Sendable {
+    let lines: [LyricLine]
+    let sourceKey: LyricOffsetSourceKey?
+    let sourceLabel: String
+}
+
 struct LyricsClient: Sendable {
     var client = SearchClient()
 
     func lyrics(_ song: Song, preferWords: Bool) async throws -> [LyricLine] {
-        let id = encoded(song.platformId)
-        switch song.platform {
+        let result = try await fetchLyrics(song, preferWords: preferWords, sourceOverride: nil)
+        return result.lines
+    }
+
+    /// 080 / 081 按优先来源尝试获取歌词，失败自动回退；B站歌曲优先尝试 CC/AI 字幕。
+    func fetchLyrics(
+        _ song: Song,
+        preferWords: Bool,
+        sourceOverride: LyricSourcePreference? = nil
+    ) async throws -> LyricFetchResult {
+        // 081 B站字幕作歌词
+        if song.platform == .bilibili,
+           (sourceOverride == nil || sourceOverride == .auto),
+           EchoPlayerStorageKeys.isBiliSubtitleAsLyricsEnabled {
+            let subLines = await fetchBilibiliSubtitles(song)
+            if !subLines.isEmpty {
+                return LyricFetchResult(lines: subLines, sourceKey: .bilibili, sourceLabel: "B站字幕")
+            }
+        }
+
+        let preferred = sourceOverride ?? LyricSourcePreference.current
+        if preferred != .auto {
+            if let explicit = await fetchFromSource(preferred, song: song, preferWords: preferWords), !explicit.lines.isEmpty {
+                return explicit
+            }
+        }
+
+        // 自动回退顺序：原生平台 -> 酷狗关键词 -> LRCLIB
+        let nativeSource: LyricSourcePreference? = {
+            switch song.platform {
+            case .netease: return .netease
+            case .qq: return .qq
+            case .kugou: return .kugou
+            default: return nil
+            }
+        }()
+
+        var fallbackOrder: [LyricSourcePreference] = []
+        if let native = nativeSource { fallbackOrder.append(native) }
+        for candidate in [LyricSourcePreference.kugou, .lrclib] where !fallbackOrder.contains(candidate) {
+            fallbackOrder.append(candidate)
+        }
+
+        for source in fallbackOrder where source != preferred {
+            if let result = await fetchFromSource(source, song: song, preferWords: preferWords), !result.lines.isEmpty {
+                return result
+            }
+        }
+
+        return LyricFetchResult(lines: [], sourceKey: nil, sourceLabel: "无歌词")
+    }
+
+    private func fetchFromSource(
+        _ source: LyricSourcePreference,
+        song: Song,
+        preferWords: Bool
+    ) async -> LyricFetchResult? {
+        switch source {
+        case .auto:
+            return nil
+        case .amll:
+            // AMLL 公开索引在无镜像配置下暂不可用，诚实跳过
+            return nil
         case .netease:
-            let base = "https://music.163.com/api/song/lyric"
-            let params = "?id=\(id)&lv=-1&tv=-1&rv=-1&yv=-1&ytv=-1&yrv=-1"
-            let headers = ["Referer": "https://music.163.com/"]
-            if preferWords, let result = try? await client.get(base + "/v1" + params, headers: headers, timeout: 5) {
-                let tlyric = result.object("tlyric").string("lyric")
-                let romalrc = result.object("romalrc").string("lyric")
-                let lines = Self.parseYRC(result.object("yrc").string("lyric"))
-                if !lines.isEmpty {
-                    return Self.mergeTracks(base: lines, translationLRC: tlyric, romanizationLRC: romalrc)
-                }
-                let fallback = result.object("lrc").string("lyric")
-                if !fallback.isEmpty {
-                    return Self.mergeTracks(base: Self.lineLyrics(fallback), translationLRC: tlyric, romanizationLRC: romalrc)
-                }
-            }
-            let root = try await client.get(base + params, headers: headers)
-            let tlyric = root.object("tlyric").string("lyric")
-            let romalrc = root.object("romalrc").string("lyric")
-            if preferWords {
-                let lines = Self.parseYRC(root.object("yrc").string("lyric"))
-                if !lines.isEmpty {
-                    return Self.mergeTracks(base: lines, translationLRC: tlyric, romanizationLRC: romalrc)
-                }
-            }
-            let text = root.object("lrc").string("lyric")
-            return Self.mergeTracks(base: Self.lineLyrics(text), translationLRC: tlyric, romanizationLRC: romalrc)
+            guard let targetSong = await resolveCrossPlatformSong(for: song, target: .netease) else { return nil }
+            let lines = (try? await fetchNeteaseLyrics(targetSong, preferWords: preferWords)) ?? []
+            return lines.isEmpty ? nil : LyricFetchResult(lines: lines, sourceKey: .netease, sourceLabel: "网易云")
         case .qq:
-            let result = try await client.qq("music.musichallSong.PlayLyricInfo", "GetPlayLyricInfo",
-                                             ["songMID": song.platformId, "trans": 1, "qrc": 0, "crypt": 0])
-            let text = Self.decode(result.string("lyric"))
-            let trans = Self.decode(result.string("trans"))
-            return Self.mergeTracks(base: Self.lineLyrics(text), translationLRC: trans, romanizationLRC: "")
+            guard let targetSong = await resolveCrossPlatformSong(for: song, target: .qq) else { return nil }
+            let lines = (try? await fetchQQLyrics(targetSong)) ?? []
+            return lines.isEmpty ? nil : LyricFetchResult(lines: lines, sourceKey: .qq, sourceLabel: "QQ音乐")
         case .kugou:
-            let args = query(["ver": "1", "man": "yes", "client": "pc", "keyword": song.artist + " - " + song.title,
-                              "duration": String(Int(exactly: ((song.duration ?? 0) * 1000).rounded()) ?? 0),
-                              "hash": song.raw["hash"] ?? ""])
-            let root = try await client.get("https://lyrics.kugou.com/search?" + args)
-            guard let match = root.rows("candidates").first else { return [] }
-            let params = query(["ver": "1", "client": "pc", "id": match.string("id"), "accesskey": match.string("accesskey"),
-                                "fmt": "lrc", "charset": "utf8"])
-            let data = try await client.get("https://lyrics.kugou.com/download?" + params)
-            let text = Self.decode(data.string("content"))
-            return Self.parseDualLRC(text)
-        default:
+            let lines = (try? await fetchKugouLyrics(song)) ?? []
+            return lines.isEmpty ? nil : LyricFetchResult(lines: lines, sourceKey: .kugou, sourceLabel: "酷狗")
+        case .lrclib:
+            let lines = (try? await fetchLRCLIBLyrics(song)) ?? []
+            return lines.isEmpty ? nil : LyricFetchResult(lines: lines, sourceKey: .lrclib, sourceLabel: "LRCLIB")
+        }
+    }
+
+    private func resolveCrossPlatformSong(for song: Song, target: Platform) async -> Song? {
+        if song.platform == target { return song }
+        let keyword = [song.title, song.artist]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !keyword.isEmpty else { return nil }
+        guard let candidates = try? await client.search(
+            platform: target,
+            keyword: keyword,
+            page: 1,
+            pageSize: 5,
+            includeCovers: false
+        ), !candidates.isEmpty else {
+            return nil
+        }
+        let normalizedTitle = song.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedArtist = song.artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let matched = candidates.first(where: { candidate in
+            let title = candidate.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let artist = candidate.artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let titleMatch = title == normalizedTitle || title.contains(normalizedTitle) || normalizedTitle.contains(title)
+            let artistMatch = normalizedArtist.isEmpty || artist.contains(normalizedArtist) || normalizedArtist.contains(artist)
+            return titleMatch && artistMatch
+        }) {
+            return matched
+        }
+        return candidates.first
+    }
+
+    private func fetchNeteaseLyrics(_ song: Song, preferWords: Bool) async throws -> [LyricLine] {
+        let id = encoded(song.platformId)
+        let base = "https://music.163.com/api/song/lyric"
+        let params = "?id=\(id)&lv=-1&tv=-1&rv=-1&yv=-1&ytv=-1&yrv=-1"
+        let headers = ["Referer": "https://music.163.com/"]
+        if preferWords, let result = try? await client.get(base + "/v1" + params, headers: headers, timeout: 5) {
+            let tlyric = result.object("tlyric").string("lyric")
+            let romalrc = result.object("romalrc").string("lyric")
+            let lines = Self.parseYRC(result.object("yrc").string("lyric"))
+            if !lines.isEmpty {
+                return Self.mergeTracks(base: lines, translationLRC: tlyric, romanizationLRC: romalrc)
+            }
+            let fallback = result.object("lrc").string("lyric")
+            if !fallback.isEmpty {
+                return Self.mergeTracks(base: Self.lineLyrics(fallback), translationLRC: tlyric, romanizationLRC: romalrc)
+            }
+        }
+        let root = try await client.get(base + params, headers: headers)
+        let tlyric = root.object("tlyric").string("lyric")
+        let romalrc = root.object("romalrc").string("lyric")
+        if preferWords {
+            let lines = Self.parseYRC(root.object("yrc").string("lyric"))
+            if !lines.isEmpty {
+                return Self.mergeTracks(base: lines, translationLRC: tlyric, romanizationLRC: romalrc)
+            }
+        }
+        let text = root.object("lrc").string("lyric")
+        return Self.mergeTracks(base: Self.lineLyrics(text), translationLRC: tlyric, romanizationLRC: romalrc)
+    }
+
+    private func fetchQQLyrics(_ song: Song) async throws -> [LyricLine] {
+        let result = try await client.qq("music.musichallSong.PlayLyricInfo", "GetPlayLyricInfo",
+                                         ["songMID": song.platformId, "trans": 1, "qrc": 0, "crypt": 0])
+        let text = Self.decode(result.string("lyric"))
+        let trans = Self.decode(result.string("trans"))
+        return Self.mergeTracks(base: Self.lineLyrics(text), translationLRC: trans, romanizationLRC: "")
+    }
+
+    private func fetchKugouLyrics(_ song: Song) async throws -> [LyricLine] {
+        let args = query(["ver": "1", "man": "yes", "client": "pc", "keyword": song.artist + " - " + song.title,
+                          "duration": String(Int(exactly: ((song.duration ?? 0) * 1000).rounded()) ?? 0),
+                          "hash": song.raw["hash"] ?? ""])
+        let root = try await client.get("https://lyrics.kugou.com/search?" + args)
+        guard let match = root.rows("candidates").first else { return [] }
+        let params = query(["ver": "1", "client": "pc", "id": match.string("id"), "accesskey": match.string("accesskey"),
+                            "fmt": "lrc", "charset": "utf8"])
+        let data = try await client.get("https://lyrics.kugou.com/download?" + params)
+        let text = Self.decode(data.string("content"))
+        return Self.parseDualLRC(text)
+    }
+
+    /// 080 LRCLIB 公开歌词接口（lrclib.net/api/get）
+    private func fetchLRCLIBLyrics(_ song: Song) async throws -> [LyricLine] {
+        var params: [String: String] = [
+            "track_name": song.title,
+            "artist_name": song.artist
+        ]
+        if let album = song.album, !album.isEmpty {
+            params["album_name"] = album
+        }
+        if let duration = song.duration, duration > 0 {
+            params["duration"] = String(Int(duration.rounded()))
+        }
+        let urlString = "https://lrclib.net/api/get?" + query(params)
+        let root = try await client.get(urlString, headers: ["User-Agent": "Echo-iOS/1.0"], timeout: 8)
+        let synced = root.string("syncedLyrics")
+        if !synced.isEmpty {
+            return Self.parseDualLRC(synced)
+        }
+        let plain = root.string("plainLyrics")
+        if !plain.isEmpty {
+            return plain.components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .enumerated()
+                .map { LyricLine(id: $0.offset, time: Double($0.offset) * 3.0, text: $0.element, words: []) }
+        }
+        return []
+    }
+
+    /// 081 B站 CC/AI 字幕转带时间轴歌词行
+    private func fetchBilibiliSubtitles(_ song: Song) async -> [LyricLine] {
+        let bvid = encoded(song.platformId)
+        guard let view = try? await client.get("https://api.bilibili.com/x/web-interface/view?bvid=" + bvid, headers: SearchClient.biliHeaders) else {
             return []
+        }
+        let cid = view.object("data").string("cid")
+        guard !cid.isEmpty else { return [] }
+
+        var subtitles: [JSONObject] = []
+        if let wbi = try? await client.bili("player/wbi/v2", params: ["bvid": song.platformId, "cid": cid]) {
+            subtitles = wbi.object("subtitle").rows("subtitles")
+        }
+        if subtitles.isEmpty,
+           let v2 = try? await client.get("https://api.bilibili.com/x/player/v2?bvid=\(bvid)&cid=\(encoded(cid))", headers: SearchClient.biliHeaders) {
+            subtitles = v2.object("data").object("subtitle").rows("subtitles")
+        }
+        guard !subtitles.isEmpty else { return [] }
+
+        // 优先选择中文（含 ai-zh / zh-CN / zh-Hans / zh-Hant）
+        let selected = subtitles.first(where: { row in
+            let lan = row.string("lan").lowercased()
+            let doc = row.string("lan_doc")
+            return (lan.contains("zh") || doc.contains("中文")) && !row.string("subtitle_url").isEmpty
+        }) ?? subtitles.first(where: { !$0.string("subtitle_url").isEmpty })
+
+        guard let rawURL = selected?.string("subtitle_url"), !rawURL.isEmpty else { return [] }
+        let normalizedURL = rawURL.hasPrefix("//") ? "https:" + rawURL : rawURL
+        guard let subRoot = try? await client.get(normalizedURL, headers: SearchClient.biliHeaders, timeout: 8) else {
+            return []
+        }
+        let body = subRoot.rows("body")
+        return body.enumerated().compactMap { idx, item in
+            let content = item.string("content").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !content.isEmpty else { return nil }
+            let from = Double(item.string("from")) ?? 0
+            return LyricLine(id: idx, time: max(0, from), text: content, words: [])
         }
     }
 

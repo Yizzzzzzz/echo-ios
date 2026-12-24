@@ -8,12 +8,28 @@ struct TrackOverride: Codable, Equatable {
 
     func applying(to song: Song) -> Song {
         Song(platform: song.platform, platformId: song.platformId, title: title,
-             artist: artist, album: album, coverURL: song.coverURL, duration: song.duration, raw: song.raw)
+             artist: artist, album: album, coverURL: song.coverURL, duration: song.duration, raw: song.raw, artistId: song.artistId)
     }
 }
 
 enum PlaylistSort: String, CaseIterable {
     case manual = "手动排序", title = "歌曲名", artist = "歌手", added = "最近添加"
+}
+
+enum PlaylistInsertPosition: String, CaseIterable, Identifiable {
+    case beginning
+    case end
+    case afterCurrentPlaying
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .beginning: return "开头（第 1 首）"
+        case .end: return "末尾"
+        case .afterCurrentPlaying: return "当前播放之后"
+        }
+    }
 }
 
 struct UserPlaylist: Identifiable, Codable, Equatable {
@@ -61,6 +77,14 @@ struct UserPlaylist: Identifiable, Codable, Equatable {
         if addedAt == nil { addedAt = [:] }
         for song in additions { addedAt?[song.id] = time }
         songs.insert(contentsOf: additions, at: 0)
+    }
+
+    mutating func insert(_ song: Song, at index: Int, time: Date) {
+        guard !songs.contains(where: { $0.id == song.id }) else { return }
+        let clamped = max(0, min(index, songs.count))
+        if addedAt == nil { addedAt = [:] }
+        addedAt?[song.id] = time
+        songs.insert(song, at: clamped)
     }
 }
 

@@ -23,6 +23,7 @@ struct PlaylistArtwork: View {
 struct PlaylistDetailView: View {
     let playlistId: UUID
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var downloads: DownloadStore
@@ -41,32 +42,26 @@ struct PlaylistDetailView: View {
 
     var body: some View {
         let songs = playlist?.visibleSongs(sort: sort, query: query, overrides: library.overrides) ?? []
-        List(selection: mode.isEditing ? $selected : nil) {
-            if let playlist {
-                Section {
-                    headerView(playlist: playlist, songs: songs)
-                        .listRowBackground(Color.clear)
-                        .listRowInsets(EdgeInsets(top: 8, leading: 0, bottom: 8, trailing: 0))
-                        .selectionDisabled(true)
+        GeometryReader { geometry in
+            let isWide = horizontalSizeClass == .regular || geometry.size.width > 700
+            if isWide, let playlist {
+                HStack(spacing: 0) {
+                    ScrollView {
+                        headerView(playlist: playlist, songs: songs)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 16)
+                    }
+                    .frame(width: min(340, max(260, geometry.size.width * 0.36)))
+                    .background(Color(.systemGroupedBackground))
+
+                    Divider()
+
+                    songsList(songs: songs, includeHeader: false)
                 }
-            }
-            Section {
-                if songs.isEmpty { Text(query.isEmpty ? "歌单内暂无歌曲" : "没有匹配的歌曲") }
-                ForEach(songs) { song in
-                    row(song, songs: songs)
-                        .tag(song.id)
-                        .moveDisabled(!canMove)
-                }
-                .onMove { offsets, target in
-                    if canMove { library.reorder(playlistId, from: offsets, to: target) }
-                }
-                .onDelete { offsets in
-                    library.removeSongs(Set(offsets.map { songs[$0].id }), from: playlistId)
-                    selected.subtract(offsets.map { songs[$0].id })
-                }
+            } else {
+                songsList(songs: songs, includeHeader: true)
             }
         }
-        .listStyle(.insetGrouped)
         .environment(\.editMode, $mode)
         .searchable(text: $query, prompt: "搜索歌曲、歌手或专辑")
         .onChange(of: query) { _, _ in selected.removeAll() }
@@ -100,6 +95,35 @@ struct PlaylistDetailView: View {
         .sheet(isPresented: $cover) {
             if let playlist { CoverPicker(list: playlist) }
         }
+    }
+
+    private func songsList(songs: [Song], includeHeader: Bool) -> some View {
+        List(selection: mode.isEditing ? $selected : nil) {
+            if includeHeader, let playlist {
+                Section {
+                    headerView(playlist: playlist, songs: songs)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 8, leading: 0, bottom: 8, trailing: 0))
+                        .selectionDisabled(true)
+                }
+            }
+            Section {
+                if songs.isEmpty { Text(query.isEmpty ? "歌单内暂无歌曲" : "没有匹配的歌曲") }
+                ForEach(songs) { song in
+                    row(song, songs: songs)
+                        .tag(song.id)
+                        .moveDisabled(!canMove)
+                }
+                .onMove { offsets, target in
+                    if canMove { library.reorder(playlistId, from: offsets, to: target) }
+                }
+                .onDelete { offsets in
+                    library.removeSongs(Set(offsets.map { songs[$0].id }), from: playlistId)
+                    selected.subtract(offsets.map { songs[$0].id })
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
     }
 
     private func headerView(playlist: UserPlaylist, songs: [Song]) -> some View {
@@ -177,7 +201,7 @@ struct PlaylistDetailView: View {
                     downloads.enqueueBatch(songs)
                 }
             }.disabled(playlist?.songs.isEmpty ?? true)
-            Button("修改历史") { history = true }
+            Button("历史记录") { history = true }
             Button("删除歌单", role: .destructive) { deleting = true }
         } label: {
             Label("歌单操作", systemImage: "ellipsis.circle")
@@ -219,21 +243,37 @@ struct PlaylistDetailView: View {
         let entries = library.history[playlistId] ?? []
         return NavigationStack {
             List {
-                if entries.isEmpty { Text("暂无修改记录") }
-                ForEach(entries) { entry in
-                    Button {
-                        library.rollback(entry)
-                        history = false
-                    } label: {
-                        VStack(alignment: .leading) {
-                            Text("恢复到“\(entry.summary)”之前")
-                            Text("\(entry.date.formatted(date: .abbreviated, time: .standard)) · \(entry.playlist.songs.count) 首")
-                                .font(.caption).foregroundStyle(.secondary)
+                if entries.isEmpty {
+                    Text("暂无历史记录")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Section {
+                        ForEach(entries) { entry in
+                            Button {
+                                library.rollback(entry)
+                                history = false
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text("回滚到「\(entry.summary)」之前")
+                                            .foregroundStyle(.primary)
+                                        Text("\(entry.date.formatted(date: .abbreviated, time: .standard)) · \(entry.playlist.songs.count) 首")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Text("回滚")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.tint)
+                                }
+                            }
                         }
+                    } footer: {
+                        Text("点击任一快照可一键回滚，回滚前会自动保存当前版本快照。")
                     }
                 }
             }
-            .navigationTitle("修改历史")
+            .navigationTitle("历史记录")
             .toolbar { Button("关闭") { history = false } }
         }
     }

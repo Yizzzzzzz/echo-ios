@@ -1,6 +1,27 @@
 import Foundation
 import CryptoKit
 
+enum CacheBehaviorSettings {
+    static let prefetchNextEnabledKey = "echo.cache.prefetchNext"
+    static let prefetchWifiOnlyKey = "echo.cache.prefetchWifiOnly"
+    static let streamCacheEnabledKey = "echo.cache.streamCache"
+
+    static var prefetchNextEnabled: Bool {
+        get { UserDefaults.standard.object(forKey: prefetchNextEnabledKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: prefetchNextEnabledKey) }
+    }
+
+    static var prefetchWifiOnly: Bool {
+        get { UserDefaults.standard.object(forKey: prefetchWifiOnlyKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: prefetchWifiOnlyKey) }
+    }
+
+    static var streamCacheEnabled: Bool {
+        get { UserDefaults.standard.object(forKey: streamCacheEnabledKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: streamCacheEnabledKey) }
+    }
+}
+
 enum CacheSizeCap: Int64, CaseIterable, Identifiable, Sendable {
     case mb500 = 524_288_000        // 500 MB
     case gb1   = 1_073_741_824      // 1 GB

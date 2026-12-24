@@ -87,6 +87,8 @@ private struct SourceImportSheet: View {
     @State private var busy = false
     @State private var message = ""
     @State private var finished = false
+    @State private var progressCompleted = 0
+    @State private var progressTotal = 0
 
     private var links: [URL] {
         let parts = input.components(separatedBy: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",，")))
@@ -118,6 +120,16 @@ private struct SourceImportSheet: View {
                     if mode != .paste { Text("已识别 \(links.count) 个去重链接") }
                 }
                 .textInputAutocapitalization(.never).autocorrectionDisabled().disabled(busy || finished)
+                if mode == .batch && busy && progressTotal > 0 {
+                    Section {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ProgressView(value: Double(progressCompleted), total: Double(max(1, progressTotal)))
+                            Text("已导入 \(progressCompleted)/\(progressTotal)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
                 if !message.isEmpty { Text(message) }
             }
             .navigationTitle(mode.rawValue).navigationBarTitleDisplayMode(.inline)
@@ -148,11 +160,13 @@ private struct SourceImportSheet: View {
                 try await store.importFromURL(url)
             } else {
                 let urls = links
-                var success = 0
-                for url in urls {
-                    if (try? await store.importFromURL(url)) != nil { success += 1 }
+                progressCompleted = 0
+                progressTotal = urls.count
+                let result = await store.importFromURLs(urls) { completed, total in
+                    progressCompleted = completed
+                    progressTotal = total
                 }
-                message = "成功 \(success) · 失败 \(urls.count - success)"
+                message = "成功 \(result.succeeded) · 失败 \(result.failed)"
                 finished = true
                 return
             }

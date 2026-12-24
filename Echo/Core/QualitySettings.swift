@@ -1,4 +1,38 @@
 import Foundation
+import Network
+import Combine
+
+@MainActor
+final class NetworkPathObserver: ObservableObject {
+    static let shared = NetworkPathObserver()
+
+    @Published private(set) var isCellularOnly: Bool = false
+    @Published private(set) var isOnWifi: Bool = false
+
+    private let monitor = NWPathMonitor()
+    private let queue = DispatchQueue(label: "echo.network.path.observer")
+
+    private init() {
+        monitor.pathUpdateHandler = { [weak self] path in
+            let cellularOnly = path.status == .satisfied && path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi)
+            let onWifi = path.status == .satisfied && path.usesInterfaceType(.wifi)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.isCellularOnly != cellularOnly {
+                    self.isCellularOnly = cellularOnly
+                }
+                if self.isOnWifi != onWifi {
+                    self.isOnWifi = onWifi
+                }
+            }
+        }
+        monitor.start(queue: queue)
+    }
+
+    deinit {
+        monitor.cancel()
+    }
+}
 
 enum AudioQuality: String, CaseIterable, Codable, Identifiable, Sendable {
     case standard = "128k"
@@ -12,6 +46,15 @@ enum AudioQuality: String, CaseIterable, Codable, Identifiable, Sendable {
         case .standard: return "标准 (128k)"
         case .high: return "高品 (320k)"
         case .lossless: return "无损 (FLAC)"
+        }
+    }
+
+    /// 059 移动网络自动降一档
+    var downgraded: AudioQuality {
+        switch self {
+        case .lossless: return .high
+        case .high: return .standard
+        case .standard: return .standard
         }
     }
 
@@ -44,6 +87,7 @@ enum AudioQuality: String, CaseIterable, Codable, Identifiable, Sendable {
 enum QualitySettings {
     static let playQualityKey = "echo.quality.play"
     static let downloadQualityKey = "echo.quality.download"
+    static let cellularDowngradeKey = "echo.quality.cellularDowngrade"
 
     static var playQuality: AudioQuality {
         get {
@@ -61,5 +105,18 @@ enum QualitySettings {
         set {
             UserDefaults.standard.set(newValue.rawValue, forKey: downloadQualityKey)
         }
+    }
+
+    static var cellularDowngradeEnabled: Bool {
+        get { UserDefaults.standard.object(forKey: cellularDowngradeKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: cellularDowngradeKey) }
+    }
+
+    static func effectivePlayQuality(isCellularOnly: Bool) -> AudioQuality {
+        let base = playQuality
+        if cellularDowngradeEnabled && isCellularOnly {
+            return base.downgraded
+        }
+        return base
     }
 }

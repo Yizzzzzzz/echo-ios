@@ -254,6 +254,28 @@ enum ThemeColorHelper {
             onContainerVariant: fallback.onContainerVariant
         )
     }
+
+    static func derivedPalette(from cover: CoverColorPalette, fallback: PlatformPalette) -> PlatformPalette {
+        let primary = cover.primary
+        let secondary = cover.secondary
+        return PlatformPalette(
+            primary: primary,
+            onPrimary: .white,
+            background: fallback.background,
+            onSurface: fallback.onSurface,
+            onSurfaceVariant: fallback.onSurfaceVariant,
+            surfaceContainerLow: fallback.surfaceContainerLow,
+            primaryContainer: primary.opacity(0.22),
+            onPrimaryContainer: fallback.onPrimaryContainer,
+            surfaceContainerHigh: fallback.surfaceContainerHigh,
+            secondaryContainer: secondary.opacity(0.18),
+            onSecondaryContainer: fallback.onSecondaryContainer,
+            container: primary.opacity(0.26),
+            containerEnd: secondary.opacity(0.10),
+            onContainer: fallback.onContainer,
+            onContainerVariant: fallback.onContainerVariant
+        )
+    }
 }
 
 @MainActor
@@ -298,7 +320,12 @@ final class ThemeManager: ObservableObject {
         }
     }
 
+    @Published var coverPalette: CoverColorPalette?
+
     var accentColor: Color {
+        if let cover = coverPalette {
+            return cover.primary
+        }
         if useCustomSeedColor, let custom = ThemeColorHelper.color(fromHex: seedColorHex) {
             return custom
         }
@@ -306,6 +333,9 @@ final class ThemeManager: ObservableObject {
     }
 
     var activePalette: PlatformPalette {
+        if let cover = coverPalette {
+            return ThemeColorHelper.derivedPalette(from: cover, fallback: current.palette)
+        }
         if useCustomSeedColor {
             return ThemeColorHelper.derivedPalette(fromHex: seedColorHex, fallback: current.palette)
         }

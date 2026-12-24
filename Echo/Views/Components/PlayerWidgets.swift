@@ -545,7 +545,7 @@ struct FloatingLyricsOverlay: View {
                 if position == .middle || position == .bottom { Spacer() }
                 Text(text)
                     .font(.system(size: fontSize, weight: .semibold))
-                    .foregroundStyle(preset.resolvedColor(accent: theme.current.accentColor))
+                    .foregroundStyle(preset.resolvedColor(accent: theme.accentColor))
                     .lineLimit(2)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 14)

@@ -63,6 +63,64 @@ struct LxScript: Codable, Identifiable, Sendable {
     }
 }
 
+enum LxScriptBatchImporter {
+    static let defaultMaxConcurrency = 5
+    static let defaultPerLinkTimeout: TimeInterval = 15
+
+    static func fetchScriptText(from url: URL, timeout: TimeInterval = defaultPerLinkTimeout) async throws -> String {
+        guard ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
+            throw URLError(.unsupportedURL)
+        }
+        var request = URLRequest(url: url, timeoutInterval: timeout)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let text = String(data: data, encoding: .utf8) else {
+            throw URLError(.badServerResponse)
+        }
+        return text
+    }
+
+    private struct IndexedOutput<Value: Sendable>: Sendable {
+        let index: Int
+        let value: Value
+    }
+
+    static func runBoundedConcurrent<Item: Sendable, Output: Sendable>(
+        items: [Item],
+        maxConcurrency: Int = defaultMaxConcurrency,
+        operation: @escaping @Sendable (Item) async -> Output,
+        onProgress: (@Sendable (Int, Int) async -> Void)? = nil
+    ) async -> [Output] {
+        guard !items.isEmpty else { return [] }
+        let limit = max(1, min(maxConcurrency, items.count))
+        var results = Array<Output?>(repeating: nil, count: items.count)
+        await withTaskGroup(of: IndexedOutput<Output>.self) { group in
+            for idx in 0..<limit {
+                let item = items[idx]
+                group.addTask { IndexedOutput(index: idx, value: await operation(item)) }
+            }
+            var nextIndex = limit
+            var completed = 0
+            for await entry in group {
+                results[entry.index] = entry.value
+                completed += 1
+                if let onProgress {
+                    await onProgress(completed, items.count)
+                }
+                if nextIndex < items.count {
+                    let currentIndex = nextIndex
+                    let item = items[currentIndex]
+                    nextIndex += 1
+                    group.addTask { IndexedOutput(index: currentIndex, value: await operation(item)) }
+                }
+            }
+        }
+        return results.compactMap { $0 }
+    }
+}
+
 @MainActor
 final class LxScriptStore: ObservableObject {
     static let shared = LxScriptStore()
@@ -79,12 +137,52 @@ final class LxScriptStore: ObservableObject {
     }
 
     @discardableResult
-    func importFromURL(_ url: URL) async throws -> LxScript {
-        guard ["http","https"].contains(url.scheme?.lowercased() ?? "") else { throw URLError(.unsupportedURL) }
-        let (data, response) = try await URLSession.shared.data(from: url)
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
-              let text = String(data: data, encoding: .utf8) else { throw URLError(.badServerResponse) }
+    func importFromURL(_ url: URL, timeout: TimeInterval = LxScriptBatchImporter.defaultPerLinkTimeout) async throws -> LxScript {
+        let text = try await LxScriptBatchImporter.fetchScriptText(from: url, timeout: timeout)
         return try importScript(text: text, name: url.lastPathComponent)
+    }
+
+    private struct FetchedScript: Sendable {
+        let name: String
+        let text: String
+    }
+
+    func importFromURLs(
+        _ urls: [URL],
+        maxConcurrency: Int = LxScriptBatchImporter.defaultMaxConcurrency,
+        perLinkTimeout: TimeInterval = LxScriptBatchImporter.defaultPerLinkTimeout,
+        onProgress: (@MainActor @Sendable (Int, Int) -> Void)? = nil
+    ) async -> (succeeded: Int, failed: Int) {
+        guard !urls.isEmpty else { return (0, 0) }
+        let fetched: [FetchedScript?] = await LxScriptBatchImporter.runBoundedConcurrent(
+            items: urls,
+            maxConcurrency: maxConcurrency,
+            operation: { (url: URL) -> FetchedScript? in
+                guard let text = try? await LxScriptBatchImporter.fetchScriptText(from: url, timeout: perLinkTimeout),
+                      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return nil
+                }
+                return FetchedScript(name: url.lastPathComponent, text: text)
+            },
+            onProgress: { (completed: Int, total: Int) in
+                if let onProgress {
+                    await MainActor.run { onProgress(completed, total) }
+                }
+            }
+        )
+        var succeeded = 0
+        for item in fetched {
+            guard let item else { continue }
+            let draft = LxScript(id: UUID(), name: item.name, text: item.text, enabled: true)
+            let title = draft.metadata("name")
+            let script = LxScript(id: draft.id, name: title.isEmpty ? item.name : title, text: item.text, enabled: true)
+            scripts.append(script)
+            succeeded += 1
+        }
+        if succeeded > 0 {
+            persist()
+        }
+        return (succeeded, urls.count - succeeded)
     }
 
     @discardableResult

@@ -107,6 +107,8 @@ final class DownloadStore: ObservableObject {
     private var activeTasks: [String: URLSessionDownloadTask] = [:]
     private var taskIdToSongId: [Int: String] = [:]
     private var resolveTasks: [String: Task<Void, Never>] = [:]
+    /// 121 记录单曲已自动换源/降质重试次数，避免无限循环
+    private var autoRetryCount: [String: Int] = [:]
 
     init(directory: URL? = nil) {
         let fm = FileManager.default
@@ -293,6 +295,7 @@ final class DownloadStore: ObservableObject {
     }
 
     func retry(songId: String) {
+        autoRetryCount.removeValue(forKey: songId)
         try? FileManager.default.removeItem(at: resumeURL(for: songId))
         resume(songId: songId)
     }
@@ -400,32 +403,50 @@ final class DownloadStore: ObservableObject {
         persist()
 
         resolveTasks[songId] = Task { [weak self, resolver] in
-            do {
-                let resolved = try await resolver.resolve(song, quality: quality)
-                guard !Task.isCancelled, let self else { return }
-                self.resolveTasks.removeValue(forKey: songId)
-                guard let i = self.items.firstIndex(where: { $0.id == songId }),
-                      self.items[i].status == .resolving else { return }
+            // 121 解析失败时自动降质重试（flac -> 320k -> 128k），复用 Resolver 竞速
+            let initialQuality = AudioQuality.from(raw: quality)
+            var candidates: [AudioQuality] = [initialQuality]
+            var q = initialQuality
+            while q.downgraded != q {
+                q = q.downgraded
+                candidates.append(q)
+            }
+            var resolvedAudio: ResolvedAudio?
+            var usedQuality = initialQuality
+            var lastError: Error?
+            for candidate in candidates {
+                if Task.isCancelled { return }
+                do {
+                    resolvedAudio = try await resolver.resolve(song, quality: candidate.rawValue)
+                    usedQuality = candidate
+                    break
+                } catch {
+                    lastError = error
+                }
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.resolveTasks.removeValue(forKey: songId)
+            guard let i = self.items.firstIndex(where: { $0.id == songId }),
+                  self.items[i].status == .resolving else { return }
+            if let resolved = resolvedAudio {
                 let task = self.activeSession.downloadTask(with: resolved.url)
                 self.items[i].status = .downloading
+                self.items[i].quality = usedQuality.rawValue
                 self.activeTasks[songId] = task
                 self.taskIdToSongId[task.taskIdentifier] = songId
                 self.persist()
                 task.resume()
-            } catch {
-                guard !Task.isCancelled, let self else { return }
-                self.resolveTasks.removeValue(forKey: songId)
-                if let i = self.items.firstIndex(where: { $0.id == songId }) {
-                    self.items[i].status = .failed
-                    self.items[i].errorMessage = error.localizedDescription
-                    self.postDownloadNotification(
-                        title: "下载失败",
-                        body: "\(self.items[i].song.title)：\(error.localizedDescription)",
-                        songId: songId
-                    )
-                    self.persist()
-                    self.pumpQueue()
-                }
+            } else {
+                let reason = lastError?.localizedDescription ?? "所有音源与音质均解析失败"
+                self.items[i].status = .failed
+                self.items[i].errorMessage = "解析失败（已尝试降质）：\(reason)"
+                self.postDownloadNotification(
+                    title: "下载失败",
+                    body: "\(self.items[i].song.title)：\(reason)",
+                    songId: songId
+                )
+                self.persist()
+                self.pumpQueue()
             }
         }
     }
@@ -452,6 +473,19 @@ final class DownloadStore: ObservableObject {
 
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             try? FileManager.default.removeItem(at: tempURL)
+            // 121 直链过期（403/404/410）时自动降质重解析重试一次
+            let retries = autoRetryCount[songId, default: 0]
+            if [403, 404, 410].contains(http.statusCode) && retries < 1 {
+                autoRetryCount[songId] = retries + 1
+                try? FileManager.default.removeItem(at: resumeURL(for: songId))
+                let downgraded = AudioQuality.from(raw: items[idx].quality).downgraded
+                items[idx].quality = downgraded.rawValue
+                items[idx].status = .queued
+                items[idx].errorMessage = nil
+                persist()
+                pumpQueue()
+                return
+            }
             items[idx].status = .failed
             let msg = "下载失败（HTTP \(http.statusCode)）"
             items[idx].errorMessage = msg
@@ -476,9 +510,19 @@ final class DownloadStore: ObservableObject {
         let dest = directory.appendingPathComponent(filename)
         let fm = FileManager.default
         do {
+            let tempSize = ((try? fm.attributesOfItem(atPath: tempURL.path))?[.size] as? NSNumber)?.int64Value ?? 0
+            guard tempSize > 0 else {
+                try? fm.removeItem(at: tempURL)
+                items[idx].status = .failed
+                items[idx].errorMessage = "下载文件为空（0 字节）"
+                persist()
+                pumpQueue()
+                return
+            }
             if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
             try fm.moveItem(at: tempURL, to: dest)
-            let size = ((try? fm.attributesOfItem(atPath: dest.path))?[.size] as? NSNumber)?.int64Value ?? 0
+            let size = ((try? fm.attributesOfItem(atPath: dest.path))?[.size] as? NSNumber)?.int64Value ?? tempSize
+            autoRetryCount.removeValue(forKey: songId)
             items[idx].status = .completed
             items[idx].progress = 1
             items[idx].fileSize = size
@@ -556,7 +600,8 @@ final class DownloadStore: ObservableObject {
         let fm = FileManager.default
         for i in decoded.indices {
             if decoded[i].status == .downloading || decoded[i].status == .resolving {
-                decoded[i].status = .paused
+                // 122 App 重启后自动恢复上次未完成的下载任务
+                decoded[i].status = .queued
             } else if decoded[i].status == .completed {
                 if let name = decoded[i].filename,
                    !fm.fileExists(atPath: directory.appendingPathComponent(name).path) {

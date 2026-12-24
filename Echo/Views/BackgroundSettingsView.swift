@@ -125,6 +125,7 @@ struct BackgroundSettingsView: View {
 @MainActor
 struct AppBackgroundLayer: View {
     @ObservedObject private var store = BackgroundSettingsStore.shared
+    @ObservedObject private var coverColor = CoverColorStore.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var animateScale = false
 
@@ -146,6 +147,16 @@ struct AppBackgroundLayer: View {
                     .onChange(of: shouldAnimate) { _, _ in
                         updateAnimation()
                     }
+            } else if coverColor.isEnabled, let palette = coverColor.palette {
+                LinearGradient(
+                    colors: [
+                        palette.backgroundTopRGB.color.opacity(0.24),
+                        palette.backgroundBottomRGB.color.opacity(0.18)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .animation(.easeInOut(duration: 0.6), value: palette)
             }
         }
         .ignoresSafeArea()

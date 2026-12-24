@@ -90,4 +90,34 @@ final class PlaybackTests: XCTestCase {
         XCTAssertNil(LyricLine.activeIndex(in: lines, at: 1, offset: 0.1))
         XCTAssertEqual(last.seekTime(offset: -3), 0)
     }
+
+    @MainActor
+    func testNoCustomSourcePlaybackPrompt() {
+        let resErr = URLError(.resourceUnavailable)
+        let noSource = AudioPlayerManager.playbackFailureMessage(
+            error: resErr,
+            isResolutionFailure: true,
+            hasCustomSources: false
+        )
+        XCTAssertTrue(noSource.shouldPromptImportSource)
+        XCTAssertEqual(noSource.errorMessage, AudioPlayerManager.noCustomSourcePrompt)
+        XCTAssertTrue(noSource.errorMessage.contains("自定义音源"))
+        XCTAssertFalse(noSource.errorMessage.contains("LX"))
+
+        let withSource = AudioPlayerManager.playbackFailureMessage(
+            error: resErr,
+            isResolutionFailure: true,
+            hasCustomSources: true
+        )
+        XCTAssertFalse(withSource.shouldPromptImportSource)
+        XCTAssertEqual(withSource.errorMessage, resErr.localizedDescription)
+
+        let nonResolution = AudioPlayerManager.playbackFailureMessage(
+            error: resErr,
+            isResolutionFailure: false,
+            hasCustomSources: false
+        )
+        XCTAssertFalse(nonResolution.shouldPromptImportSource)
+        XCTAssertEqual(nonResolution.errorMessage, resErr.localizedDescription)
+    }
 }
