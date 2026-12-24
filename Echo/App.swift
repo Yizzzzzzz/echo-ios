@@ -142,19 +142,12 @@ private struct MainTabView: View {
     @EnvironmentObject private var theme: ThemeManager
     @ObservedObject private var router = AppDeepLinkRouter.shared
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(\.colorScheme) private var colorScheme
 
     @AppStorage(EchoAppStorageKeys.onboardingCompleted) private var onboardingCompleted = false
     @AppStorage(EchoAppStorageKeys.hideHomeTab) private var hideHomeTab = false
     @State private var selectedTab: Int = EchoStartTab.resolveInitialTab()
     @State private var showFullPlayer: Bool = false
     @Namespace private var playerCoverNamespace
-    @Namespace private var tabGlassNamespace
-    @State private var dragPosition: Double?
-    @State private var previewVisibleIndex: Int?
-    @State private var isPressingTabBar: Bool = false
-    @State private var tabBarContentSize: CGSize = .zero
-    @State private var tabHapticTrigger: Int = 0
 
     private let tabs: [TabItemSpec] = [
         TabItemSpec(index: 0, title: "首页", icon: "house", activeIcon: "house.fill"),
@@ -194,6 +187,10 @@ private struct MainTabView: View {
             }
         }
         .onChange(of: selectedTab) { _, newTab in
+            if hideHomeTab && newTab == 0 {
+                selectedTab = 1
+                return
+            }
             UserDefaults.standard.set(newTab, forKey: EchoStartTab.lastTabKey)
         }
         .onChange(of: player.currentSong?.id) { _, id in
@@ -263,20 +260,79 @@ private struct MainTabView: View {
         }
     }
 
+    @ViewBuilder
     private var compactLayout: some View {
-        tabContent
+        #if compiler(>=6.2)
+        if #available(iOS 26, *) {
+            TabView(selection: $selectedTab) {
+                if !hideHomeTab {
+                    Tab("首页", systemImage: "house", value: 0) {
+                        compactTabPage { DiscoverView() }
+                    }
+                }
+                Tab("搜索", systemImage: "magnifyingglass", value: 1) {
+                    compactTabPage { SearchView(isActive: selectedTab == 1) }
+                }
+                Tab("我的", systemImage: "person.crop.circle", value: 2) {
+                    compactTabPage { MineView() }
+                }
+            }
+            .modifier(TabBarBottomAccessoryModifier(isEnabled: player.currentSong != nil) {
+                MiniPlayerBar(
+                    coverNamespace: playerCoverNamespace,
+                    isExpanded: showFullPlayer,
+                    inBottomAccessory: true
+                ) {
+                    withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                        showFullPlayer = true
+                    }
+                }
+            })
+        } else {
+            legacyCompactTabView
+        }
+        #else
+        legacyCompactTabView
+        #endif
+    }
+
+    private var legacyCompactTabView: some View {
+        TabView(selection: $selectedTab) {
+            if !hideHomeTab {
+                legacyCompactTabPage { DiscoverView() }
+                    .tabItem { Label("首页", systemImage: "house") }
+                    .tag(0)
+            }
+            legacyCompactTabPage { SearchView(isActive: selectedTab == 1) }
+                .tabItem { Label("搜索", systemImage: "magnifyingglass") }
+                .tag(1)
+            legacyCompactTabPage { MineView() }
+                .tabItem { Label("我的", systemImage: "person.crop.circle") }
+                .tag(2)
+        }
+    }
+
+    @ViewBuilder
+    private func compactTabPage<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        ZStack {
+            AppBackgroundLayer()
+            content()
+        }
+        .contentMargins(.bottom, 16, for: .scrollContent)
+    }
+
+    @ViewBuilder
+    private func legacyCompactTabPage<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        compactTabPage(content)
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                VStack(spacing: 8) {
-                    if player.currentSong != nil {
-                        MiniPlayerBar(coverNamespace: playerCoverNamespace, isExpanded: showFullPlayer) {
-                            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                                showFullPlayer = true
-                            }
+                if player.currentSong != nil {
+                    MiniPlayerBar(coverNamespace: playerCoverNamespace, isExpanded: showFullPlayer) {
+                        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                            showFullPlayer = true
                         }
                     }
-                    floatingCapsuleBar
+                    .padding(.bottom, 8)
                 }
-                .padding(.bottom, 6)
             }
     }
 
@@ -304,175 +360,12 @@ private struct MainTabView: View {
     private var tabContent: some View {
         ZStack {
             AppBackgroundLayer()
-            DiscoverView().tabVisibility(selectedTab == 0)
+            if !hideHomeTab {
+                DiscoverView().tabVisibility(selectedTab == 0)
+            }
             SearchView(isActive: selectedTab == 1).tabVisibility(selectedTab == 1)
             MineView().tabVisibility(selectedTab == 2)
         }
-    }
-
-    private var selectedVisiblePosition: Int {
-        visibleTabs.firstIndex(where: { $0.index == selectedTab }) ?? 0
-    }
-
-    private func rubberBand(_ value: Double, min minVal: Double, max maxVal: Double, limit: Double = 0.22) -> Double {
-        if value < minVal {
-            let over = minVal - value
-            return minVal - limit * (1 - exp(-over / limit))
-        } else if value > maxVal {
-            let over = value - maxVal
-            return maxVal + limit * (1 - exp(-over / limit))
-        }
-        return value
-    }
-
-    private func selectTab(_ index: Int) {
-        guard selectedTab != index else { return }
-        tabHapticTrigger += 1
-        withAnimation(.spring(response: 0.35, dampingFraction: 0.78)) {
-            selectedTab = index
-        }
-    }
-
-    private var floatingCapsuleBar: some View {
-        let selectedTint: Color = {
-            if let cover = theme.coverPalette {
-                return cover.primary.opacity(colorScheme == .dark ? 0.18 : 0.14)
-            }
-            return colorScheme == .dark ? Color.white.opacity(0.16) : Color.primary.opacity(0.10)
-        }()
-        let tabsList = visibleTabs
-        let tabCount = max(tabsList.count, 1)
-        let maxVisibleIndex = Double(max(tabCount - 1, 0))
-        let activeVisibleIndex = previewVisibleIndex ?? selectedVisiblePosition
-        let continuousPos = dragPosition ?? Double(selectedVisiblePosition)
-        let segmentWidth = tabBarContentSize.width / CGFloat(tabCount)
-        let pillHeight = tabBarContentSize.height
-        let innerPadding: CGFloat = 5
-
-        let dragGesture = DragGesture(minimumDistance: 0, coordinateSpace: .local)
-            .onChanged { value in
-                guard segmentWidth > 0, !tabsList.isEmpty else { return }
-                let innerX = value.location.x - innerPadding
-                let rawPos = Double(innerX / segmentWidth) - 0.5
-                let damped = rubberBand(rawPos, min: 0, max: maxVisibleIndex)
-                let nearest = min(max(Int(round(damped)), 0), tabCount - 1)
-
-                if !isPressingTabBar {
-                    if nearest != selectedVisiblePosition {
-                        tabHapticTrigger += 1
-                    }
-                    previewVisibleIndex = nearest
-                    withAnimation(.spring(response: 0.35, dampingFraction: 0.78)) {
-                        isPressingTabBar = true
-                        dragPosition = damped
-                    }
-                } else if abs(value.translation.width) > 4 {
-                    dragPosition = damped
-                    if nearest != previewVisibleIndex {
-                        previewVisibleIndex = nearest
-                        tabHapticTrigger += 1
-                    }
-                }
-            }
-            .onEnded { value in
-                guard segmentWidth > 0, !tabsList.isEmpty else {
-                    withAnimation(.spring(response: 0.35, dampingFraction: 0.78)) {
-                        isPressingTabBar = false
-                        dragPosition = nil
-                        previewVisibleIndex = nil
-                    }
-                    return
-                }
-                let innerX = value.location.x - innerPadding
-                let finalVisibleIndex: Int
-                if abs(value.translation.width) <= 4 {
-                    finalVisibleIndex = min(max(Int(floor(innerX / segmentWidth)), 0), tabCount - 1)
-                } else {
-                    let rawPos = Double(innerX / segmentWidth) - 0.5
-                    let damped = rubberBand(rawPos, min: 0, max: maxVisibleIndex)
-                    finalVisibleIndex = min(max(Int(round(damped)), 0), tabCount - 1)
-                }
-
-                let targetTab = tabsList[finalVisibleIndex].index
-                if finalVisibleIndex != previewVisibleIndex && targetTab != selectedTab {
-                    tabHapticTrigger += 1
-                }
-
-                withAnimation(.spring(response: 0.35, dampingFraction: 0.78)) {
-                    selectedTab = targetTab
-                    isPressingTabBar = false
-                    dragPosition = nil
-                    previewVisibleIndex = nil
-                }
-            }
-
-        return EchoGlassContainer(spacing: 8) {
-            ZStack(alignment: .leading) {
-                if segmentWidth > 0 && pillHeight > 0 {
-                    Color.clear
-                        .frame(width: segmentWidth, height: pillHeight)
-                        .echoTabHighlightGlass(
-                            tint: selectedTint,
-                            id: "tabHighlight",
-                            namespace: tabGlassNamespace
-                        )
-                        .scaleEffect(isPressingTabBar ? 1.08 : 1.0)
-                        .offset(x: CGFloat(continuousPos) * segmentWidth)
-                        .animation(.spring(response: 0.35, dampingFraction: 0.78), value: selectedVisiblePosition)
-                        .allowsHitTesting(false)
-                }
-
-                HStack(spacing: 0) {
-                    ForEach(Array(tabsList.enumerated()), id: \.element.index) { visibleIdx, item in
-                        let active = activeVisibleIndex == visibleIdx
-                        VStack(spacing: 2) {
-                            Image(systemName: active ? item.activeIcon : item.icon)
-                                .font(.system(size: 18, weight: active ? .semibold : .regular))
-                            Text(item.title)
-                                .font(.caption2.weight(active ? .semibold : .medium))
-                        }
-                        .foregroundStyle(active ? Color.primary : Color.secondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .contentShape(Rectangle())
-                        .accessibilityElement(children: .combine)
-                        .accessibilityLabel(item.title)
-                        .accessibilityAddTraits(active ? [.isButton, .isSelected] : [.isButton])
-                        .accessibilityAction {
-                            selectTab(item.index)
-                        }
-                    }
-                }
-                .background(
-                    GeometryReader { proxy in
-                        Color.clear
-                            .onAppear { tabBarContentSize = proxy.size }
-                            .onChange(of: proxy.size) { _, newSize in
-                                tabBarContentSize = newSize
-                            }
-                    }
-                )
-            }
-            .padding(innerPadding)
-            .echoInteractiveGlassCapsule()
-        }
-        .contentShape(Capsule())
-        .gesture(dragGesture)
-        .scaleEffect(isPressingTabBar ? 1.015 : 1.0)
-        .shadow(
-            color: Color.black.opacity(isPressingTabBar ? 0.18 : 0.12),
-            radius: isPressingTabBar ? 16 : 12,
-            x: 0,
-            y: isPressingTabBar ? 6 : 4
-        )
-        .animation(.spring(response: 0.35, dampingFraction: 0.78), value: isPressingTabBar)
-        .sensoryFeedback(.selection, trigger: tabHapticTrigger)
-        .onDisappear {
-            isPressingTabBar = false
-            dragPosition = nil
-            previewVisibleIndex = nil
-        }
-        .padding(.horizontal, 16)
     }
 
     private var sidebar: some View {
@@ -520,6 +413,28 @@ private struct MainTabView: View {
         .background(Color(.secondarySystemGroupedBackground).ignoresSafeArea())
     }
 }
+
+#if compiler(>=6.2)
+@available(iOS 26, *)
+private struct TabBarBottomAccessoryModifier<Accessory: View>: ViewModifier {
+    let isEnabled: Bool
+    @ViewBuilder let accessory: () -> Accessory
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26.1, *) {
+            content.tabViewBottomAccessory(isEnabled: isEnabled) {
+                accessory()
+            }
+        } else if isEnabled {
+            content.tabViewBottomAccessory {
+                accessory()
+            }
+        } else {
+            content
+        }
+    }
+}
+#endif
 
 private extension View {
     func tabVisibility(_ active: Bool) -> some View {

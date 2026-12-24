@@ -206,7 +206,7 @@ struct MineView: View {
                         categoryContentSection
                     }
                     .padding(.top, 8)
-                    .padding(.bottom, 120)
+                    .padding(.bottom, 16)
                 }
             }
             .background(theme.coverPalette != nil ? Color.clear : Color(.systemGroupedBackground))
