@@ -1,0 +1,95 @@
+name: Build unsigned IPA
+
+"on":
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compute short SHA
+        id: meta
+        run: echo "short=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Run tests on simulator
+        run: |
+          set -euo pipefail
+          UDID=$(xcrun simctl list devices available | grep -E 'iPhone' | head -n 1 | sed -E 's/.*\(([0-9A-Fa-f-]{36})\).*/\1/')
+          echo "Using simulator: $UDID"
+          xcodebuild test \
+            -project Echo.xcodeproj \
+            -scheme Echo \
+            -destination "id=$UDID" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Build Release for iPhoneOS (unsigned)
+        run: |
+          set -euo pipefail
+          xcodebuild build \
+            -project Echo.xcodeproj \
+            -scheme Echo \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_IDENTITY=""
+
+      - name: Package IPA and SHA-256
+        run: |
+          set -euo pipefail
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -n 1)
+          test -n "$APP_PATH"
+          rm -rf Payload Echo-unsigned.ipa Echo-unsigned.ipa.sha256
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r Echo-unsigned.ipa Payload
+          shasum -a 256 Echo-unsigned.ipa > Echo-unsigned.ipa.sha256
+          cat Echo-unsigned.ipa.sha256
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Echo-unsigned-${{ steps.meta.outputs.short }}
+          path: |
+            Echo-unsigned.ipa
+            Echo-unsigned.ipa.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="ipa-${{ steps.meta.outputs.short }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" Echo-unsigned.ipa Echo-unsigned.ipa.sha256 --clobber
+          else
+            gh release create "$TAG" Echo-unsigned.ipa Echo-unsigned.ipa.sha256 \
+              --target "$GITHUB_SHA" \
+              --title "Unsigned IPA ${{ steps.meta.outputs.short }}" \
+              --notes "Unsigned Release IPA built from $GITHUB_SHA. Verify with Echo-unsigned.ipa.sha256."
+          fi
+
+      - name: Create issue on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue create \
+            --title "Build unsigned IPA failed (${{ steps.meta.outputs.short }})" \
+            --body "Workflow run failed: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }} (commit $GITHUB_SHA, branch ${{ github.ref_name }})."
