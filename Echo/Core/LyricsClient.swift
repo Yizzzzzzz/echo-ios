@@ -1,4 +1,5 @@
 import Compression
+import CryptoKit
 import Foundation
 
 struct LyricCandidate: Identifiable, Equatable, Sendable {
@@ -9,7 +10,7 @@ struct LyricCandidate: Identifiable, Equatable, Sendable {
     let accessKey: String
 }
 
-struct LyricFetchResult: Sendable {
+struct LyricFetchResult: Codable, Equatable, Sendable {
     let lines: [LyricLine]
     let sourceKey: LyricOffsetSourceKey?
     let sourceLabel: String
@@ -17,6 +18,7 @@ struct LyricFetchResult: Sendable {
 
 struct LyricsClient: Sendable {
     var client = SearchClient()
+    var cache = LyricsCache.shared
 
     func lyrics(_ song: Song, preferWords: Bool) async throws -> [LyricLine] {
         let result = try await fetchLyrics(song, preferWords: preferWords, sourceOverride: nil)
@@ -24,11 +26,18 @@ struct LyricsClient: Sendable {
     }
 
     /// 080 / 081 按优先来源尝试获取歌词，失败自动回退；B站歌曲优先尝试 CC/AI 字幕。
+    /// 支持单曲历史成功来源优先、磁盘缓存持久化以及手动刷新绕过缓存。
     func fetchLyrics(
         _ song: Song,
         preferWords: Bool,
-        sourceOverride: LyricSourcePreference? = nil
+        sourceOverride: LyricSourcePreference? = nil,
+        forceRefresh: Bool = false,
+        isCurrent: (@Sendable () -> Bool)? = nil
     ) async throws -> LyricFetchResult {
+        func checkCurrent() -> Bool {
+            !Task.isCancelled && (isCurrent?() ?? true)
+        }
+
         // 081 B站字幕作歌词
         if song.platform == .bilibili,
            (sourceOverride == nil || sourceOverride == .auto),
@@ -50,38 +59,88 @@ struct LyricsClient: Sendable {
             }
         }()
 
-        // 指定网易云、QQ 或酷狗时仍允许 AMLL 升级逐字；指定 LRCLIB 时只走串行回退。
-        let primary = (preferred == .auto || preferred == .amll) ? (nativeSource ?? .kugou) : preferred
-        let parallel = preferred == .amll || (preferWords && preferred != .lrclib)
+        // 自动模式下优先复用上次成功的单曲歌词来源。
+        let remembered: LyricSourcePreference? = (sourceOverride == nil && preferred == .auto)
+            ? cache.preferredSource(for: song)
+            : nil
+        let effectivePreferred = remembered ?? preferred
+
+        func finalize(_ result: LyricFetchResult) -> LyricFetchResult {
+            if !result.lines.isEmpty, checkCurrent(), let pref = result.sourceKey?.preferenceSource {
+                cache.recordPreferredSource(pref, for: song)
+            }
+            return result
+        }
+
+        // 记住的行歌词来源不能阻止用户切换至逐字模式后重新尝试 AMLL。
+        let primary = (effectivePreferred == .auto || effectivePreferred == .amll)
+            ? (nativeSource ?? .kugou)
+            : effectivePreferred
+        let forceAMLL = effectivePreferred == .amll
+        let parallel = forceAMLL || (preferWords && preferred != .lrclib)
         var tried = Set<LyricSourcePreference>()
         var best: LyricFetchResult?
         if parallel {
             tried.insert(primary)
             tried.insert(.amll)
-            best = await fetchWordFirst(song, primary: primary, preferWords: preferWords,
-                                        forceAMLL: preferred == .amll)
-            if let best = best, best.lines.contains(where: { $0.hasWordTiming }) { return best }
+            best = await fetchWordFirst(
+                song,
+                primary: primary,
+                preferWords: preferWords,
+                forceAMLL: forceAMLL,
+                forceRefresh: forceRefresh,
+                isCurrent: isCurrent
+            )
+            if let best = best, best.lines.contains(where: { $0.hasWordTiming }) {
+                return finalize(best)
+            }
         }
 
-        if let best = best, !preferWords { return best }
+        if let best = best, !preferWords {
+            return finalize(best)
+        }
         // 逐字优先时行歌词不封顶：继续找酷狗 KRC 等逐字来源，找不到再用已有的行歌词。
         for source in [primary, nativeSource ?? .kugou, .kugou, .lrclib] {
             guard tried.insert(source).inserted else { continue }
             try Task.checkCancellation()
-            guard let result = await fetchFromSource(source, song: song, preferWords: preferWords) else { continue }
-            if !preferWords || preferred == .lrclib || result.lines.contains(where: { $0.hasWordTiming }) { return result }
+            guard checkCurrent() else { return LyricFetchResult(lines: [], sourceKey: nil, sourceLabel: "无歌词") }
+            guard let result = await fetchFromSource(
+                source,
+                song: song,
+                preferWords: preferWords,
+                forceRefresh: forceRefresh,
+                isCurrent: isCurrent
+            ) else { continue }
+            if !preferWords || preferred == .lrclib || result.lines.contains(where: { $0.hasWordTiming }) {
+                return finalize(result)
+            }
             if best == nil { best = result }
         }
 
-        return best ?? LyricFetchResult(lines: [], sourceKey: nil, sourceLabel: "无歌词")
+        if let best {
+            return finalize(best)
+        }
+        return LyricFetchResult(lines: [], sourceKey: nil, sourceLabel: "无歌词")
     }
 
-    private func fetchWordFirst(_ song: Song, primary: LyricSourcePreference,
-                                preferWords: Bool, forceAMLL: Bool) async -> LyricFetchResult? {
+    private func fetchWordFirst(
+        _ song: Song,
+        primary: LyricSourcePreference,
+        preferWords: Bool,
+        forceAMLL: Bool,
+        forceRefresh: Bool,
+        isCurrent: (@Sendable () -> Bool)?
+    ) async -> LyricFetchResult? {
         await withTaskGroup(of: (Bool, LyricFetchResult?).self) { group in
             for source in [primary, .amll] {
                 group.addTask {
-                    let result = await self.fetchFromSource(source, song: song, preferWords: preferWords)
+                    let result = await self.fetchFromSource(
+                        source,
+                        song: song,
+                        preferWords: preferWords,
+                        forceRefresh: forceRefresh,
+                        isCurrent: isCurrent
+                    )
                     return (source == .amll, result)
                 }
             }
@@ -143,12 +202,20 @@ struct LyricsClient: Sendable {
         return amll?.lines.isEmpty == false ? amll : nil
     }
 
-    private func fetchFromSource(_ source: LyricSourcePreference, song: Song, preferWords: Bool) async -> LyricFetchResult? {
-        guard !Task.isCancelled else { return nil }
+    private func fetchFromSource(
+        _ source: LyricSourcePreference,
+        song: Song,
+        preferWords: Bool,
+        forceRefresh: Bool,
+        isCurrent: (@Sendable () -> Bool)?
+    ) async -> LyricFetchResult? {
+        guard !Task.isCancelled, isCurrent?() ?? true else { return nil }
         let key = LyricsCache.Key(song: song, source: source, preferWords: preferWords)
-        if let cached = LyricsCache.shared.lookup(key) { return cached.result }
+        if !forceRefresh, let cached = cache.lookup(key) { return cached.result }
         let result = await loadSource(source, song: song, preferWords: preferWords)
-        if !Task.isCancelled { LyricsCache.shared.store(result, for: key) }
+        if !Task.isCancelled, isCurrent?() ?? true {
+            cache.store(result, for: key)
+        }
         return result
     }
 
@@ -603,9 +670,26 @@ struct LyricLine: Identifiable, Equatable, Codable, Sendable {
 }
 
 final class LyricsCache: @unchecked Sendable {
-    static let shared = LyricsCache()
+    static let currentSchemaVersion = 1
+    static let negativeCacheTTL: TimeInterval = 120
+    static let lineOnlyInWordModeTTL: TimeInterval = 300
+    static let defaultInMemorySatisfiedTTL: TimeInterval = 6 * 60 * 60
+    static let defaultDiskSatisfiedTTL: TimeInterval = 7 * 24 * 60 * 60
 
-    struct Key: Hashable {
+    static var defaultDirectory: URL {
+        let fm = FileManager.default
+        return (fm.urls(for: .cachesDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory)
+            .appendingPathComponent("EchoLyricsCache", isDirectory: true)
+    }
+
+    static let shared = LyricsCache(
+        directory: LyricsCache.defaultDirectory,
+        maxEntries: 200,
+        satisfiedTTL: LyricsCache.defaultDiskSatisfiedTTL,
+        maxPreferredSources: 1000
+    )
+
+    struct Key: Hashable, Sendable {
         let parserVersion = "v3-wordpipeline"
         let platform: Platform
         let platformID: String
@@ -626,47 +710,305 @@ final class LyricsCache: @unchecked Sendable {
             self.source = source
             self.preferWords = preferWords
         }
+
+        var storageKey: String {
+            let dur = duration.map(String.init) ?? ""
+            return "\(parserVersion)|\(platform.rawValue)|\(platformID)|\(title)|\(artist)|\(dur)|\(kugouHash)|\(source.rawValue)|\(preferWords ? "1" : "0")"
+        }
     }
 
-    struct Entry {
+    struct Entry: Sendable {
         let result: LyricFetchResult?
         let date: Date
     }
 
-    private let lock = NSLock()
-    private var entries: [Key: Entry] = [:]
-    private var order: [Key] = []
+    private struct DiskEntryMeta: Codable, Equatable {
+        let storageKey: String
+        let filename: String?
+        let storedAt: Date
+        var lastAccessedAt: Date
+        let isMiss: Bool
+        let hasWordTiming: Bool
+        let preferWords: Bool
+    }
 
-    /// 会话内缓存有效期：未命中 2 分钟；逐字模式只拿到行歌词时 5 分钟后重试逐字来源；
-    /// 已满足模式的结果（逐字，或行模式的行歌词）保留 6 小时。
-    private func ttl(for key: Key, result: LyricFetchResult?) -> TimeInterval {
-        guard let result = result else { return 120 }
-        if key.preferWords && !result.lines.contains(where: { $0.hasWordTiming }) { return 300 }
-        return 6 * 60 * 60
+    private struct DiskPayload: Codable {
+        let schemaVersion: Int
+        let result: LyricFetchResult
+    }
+
+    private struct PreferredSourceRecord: Codable, Equatable {
+        let source: LyricSourcePreference
+        var duration: TimeInterval?
+        var updatedAt: Date
+    }
+
+    private struct DiskIndex: Codable {
+        let schemaVersion: Int
+        var entries: [String: DiskEntryMeta]
+        var preferredSources: [String: PreferredSourceRecord]
+    }
+
+    private let lock = NSLock()
+    private let directory: URL?
+    private let indexURL: URL?
+    private let maxEntries: Int
+    private let satisfiedTTL: TimeInterval
+    private let maxPreferredSources: Int
+
+    private var entries: [String: Entry] = [:]
+    private var diskMeta: [String: DiskEntryMeta] = [:]
+    private var order: [String] = []
+    private var preferredSources: [String: PreferredSourceRecord] = [:]
+
+    init(
+        directory: URL? = nil,
+        maxEntries: Int = 64,
+        satisfiedTTL: TimeInterval = LyricsCache.defaultInMemorySatisfiedTTL,
+        maxPreferredSources: Int = 1000
+    ) {
+        self.directory = directory
+        self.indexURL = directory?.appendingPathComponent("index.json")
+        self.maxEntries = max(1, maxEntries)
+        self.satisfiedTTL = max(1, satisfiedTTL)
+        self.maxPreferredSources = max(1, maxPreferredSources)
+        if let directory {
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            loadIndexFromDisk()
+        }
+    }
+
+    /// 缓存有效期：未命中 2 分钟（短负缓存）；逐字模式只拿到行歌词时 5 分钟后重试逐字来源；
+    /// 已满足模式的结果（逐字，或行模式的行歌词）保留 `satisfiedTTL`。
+    private func ttl(preferWords: Bool, isMiss: Bool, hasWordTiming: Bool) -> TimeInterval {
+        if isMiss { return Self.negativeCacheTTL }
+        if preferWords && !hasWordTiming { return Self.lineOnlyInWordModeTTL }
+        return satisfiedTTL
     }
 
     func lookup(_ key: Key, now: Date = Date()) -> Entry? {
+        let storageKey = key.storageKey
         lock.lock()
         defer { lock.unlock() }
-        guard let entry = entries[key] else { return nil }
-        guard now.timeIntervalSince(entry.date) < ttl(for: key, result: entry.result) else {
-            entries.removeValue(forKey: key)
-            order.removeAll { $0 == key }
+
+        if let entry = entries[storageKey] {
+            let isMiss = entry.result == nil
+            let hasWords = entry.result?.lines.contains(where: { $0.hasWordTiming }) == true
+            guard now.timeIntervalSince(entry.date) < ttl(preferWords: key.preferWords, isMiss: isMiss, hasWordTiming: hasWords) else {
+                removeEntryLocked(storageKey)
+                persistIndexLocked()
+                return nil
+            }
+            touchOrderLocked(storageKey, now: now)
+            return entry
+        }
+
+        // Fallback to disk metadata when not yet loaded into memory.
+        guard let meta = diskMeta[storageKey] else { return nil }
+        guard now.timeIntervalSince(meta.storedAt) < ttl(preferWords: meta.preferWords, isMiss: meta.isMiss, hasWordTiming: meta.hasWordTiming) else {
+            removeEntryLocked(storageKey)
+            persistIndexLocked()
             return nil
         }
+
+        let entry: Entry
+        if meta.isMiss {
+            entry = Entry(result: nil, date: meta.storedAt)
+        } else {
+            guard let filename = meta.filename,
+                  let dir = directory,
+                  let data = try? Data(contentsOf: dir.appendingPathComponent(filename)),
+                  let payload = try? JSONDecoder().decode(DiskPayload.self, from: data),
+                  payload.schemaVersion == Self.currentSchemaVersion else {
+                removeEntryLocked(storageKey)
+                persistIndexLocked()
+                return nil
+            }
+            entry = Entry(result: payload.result, date: meta.storedAt)
+        }
+
+        entries[storageKey] = entry
+        touchOrderLocked(storageKey, now: now)
+        persistIndexLocked()
         return entry
     }
 
     func store(_ result: LyricFetchResult?, for key: Key, now: Date = Date()) {
+        let storageKey = key.storageKey
         lock.lock()
         defer { lock.unlock() }
-        // 覆盖并刷新时间：新结果（哪怕是过期后重试的未命中）取代旧条目。
-        if entries[key] == nil && order.count >= 64 {
-            entries.removeValue(forKey: order.removeFirst())
+
+        let isMiss = (result == nil)
+        let hasWords = result?.lines.contains(where: { $0.hasWordTiming }) == true
+        var filename: String? = nil
+
+        if let dir = directory {
+            if let oldFilename = diskMeta[storageKey]?.filename, isMiss {
+                try? FileManager.default.removeItem(at: dir.appendingPathComponent(oldFilename))
+            }
+            if let result {
+                let name = Self.payloadFilename(for: storageKey)
+                let payload = DiskPayload(schemaVersion: Self.currentSchemaVersion, result: result)
+                if let encoded = try? JSONEncoder().encode(payload) {
+                    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    try? encoded.write(to: dir.appendingPathComponent(name), options: .atomic)
+                    filename = name
+                }
+            }
         }
-        order.removeAll { $0 == key }
-        order.append(key)
-        entries[key] = Entry(result: result, date: now)
+
+        entries[storageKey] = Entry(result: result, date: now)
+        diskMeta[storageKey] = DiskEntryMeta(
+            storageKey: storageKey,
+            filename: filename,
+            storedAt: now,
+            lastAccessedAt: now,
+            isMiss: isMiss,
+            hasWordTiming: hasWords,
+            preferWords: key.preferWords
+        )
+        order.removeAll { $0 == storageKey }
+        order.append(storageKey)
+
+        evictIfNeededLocked()
+        persistIndexLocked()
+    }
+
+    func recordPreferredSource(_ source: LyricSourcePreference, for song: Song, now: Date = Date()) {
+        guard source != .auto else { return }
+        lock.lock()
+        defer { lock.unlock() }
+
+        let record = PreferredSourceRecord(
+            source: source,
+            duration: song.duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil },
+            updatedAt: now
+        )
+        preferredSources[song.id] = record
+        if let canonical = song.canonicalBaseKey(), canonical != song.id {
+            preferredSources[canonical] = record
+        }
+        if preferredSources.count > maxPreferredSources {
+            let overflow = preferredSources.count - maxPreferredSources
+            let victims = preferredSources.sorted { $0.value.updatedAt < $1.value.updatedAt }.prefix(overflow)
+            for (k, _) in victims {
+                preferredSources.removeValue(forKey: k)
+            }
+        }
+        persistIndexLocked()
+    }
+
+    func preferredSource(for song: Song, now: Date = Date()) -> LyricSourcePreference? {
+        lock.lock()
+        defer { lock.unlock() }
+
+        if var rec = preferredSources[song.id] {
+            rec.updatedAt = now
+            preferredSources[song.id] = rec
+            return rec.source
+        }
+        if let canonical = song.canonicalBaseKey(),
+           var rec = preferredSources[canonical],
+           CanonicalSongIdentity.isDurationCompatible(rec.duration, song.duration) {
+            rec.updatedAt = now
+            preferredSources[canonical] = rec
+            return rec.source
+        }
+        return nil
+    }
+
+    func clearAll() {
+        lock.lock()
+        defer { lock.unlock() }
+
+        entries.removeAll()
+        diskMeta.removeAll()
+        order.removeAll()
+        preferredSources.removeAll()
+
+        if let dir = directory {
+            let fm = FileManager.default
+            if let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                for url in files {
+                    try? fm.removeItem(at: url)
+                }
+            }
+        }
+    }
+
+    func entryCount() -> Int {
+        lock.withLock { diskMeta.count }
+    }
+
+    // MARK: - Internal Helpers
+
+    private func touchOrderLocked(_ storageKey: String, now: Date) {
+        order.removeAll { $0 == storageKey }
+        order.append(storageKey)
+        if var meta = diskMeta[storageKey] {
+            meta.lastAccessedAt = now
+            diskMeta[storageKey] = meta
+        }
+    }
+
+    private func removeEntryLocked(_ storageKey: String) {
+        entries.removeValue(forKey: storageKey)
+        if let meta = diskMeta.removeValue(forKey: storageKey),
+           let filename = meta.filename,
+           let dir = directory {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent(filename))
+        }
+        order.removeAll { $0 == storageKey }
+    }
+
+    private func evictIfNeededLocked() {
+        while order.count > maxEntries {
+            let oldest = order.removeFirst()
+            entries.removeValue(forKey: oldest)
+            if let meta = diskMeta.removeValue(forKey: oldest),
+               let filename = meta.filename,
+               let dir = directory {
+                try? FileManager.default.removeItem(at: dir.appendingPathComponent(filename))
+            }
+        }
+    }
+
+    private func loadIndexFromDisk() {
+        guard let indexURL, let dir = directory else { return }
+        let fm = FileManager.default
+        guard let data = try? Data(contentsOf: indexURL) else { return }
+        guard let decoded = try? JSONDecoder().decode(DiskIndex.self, from: data),
+              decoded.schemaVersion == Self.currentSchemaVersion else {
+            // Schema mismatch or corrupt index: wipe stale cache files cleanly.
+            if let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                for url in files { try? fm.removeItem(at: url) }
+            }
+            return
+        }
+        diskMeta = decoded.entries
+        preferredSources = decoded.preferredSources
+        order = decoded.entries.values
+            .sorted { $0.lastAccessedAt < $1.lastAccessedAt }
+            .map(\.storageKey)
+        evictIfNeededLocked()
+    }
+
+    private func persistIndexLocked() {
+        guard let indexURL, let dir = directory else { return }
+        let snapshot = DiskIndex(
+            schemaVersion: Self.currentSchemaVersion,
+            entries: diskMeta,
+            preferredSources: preferredSources
+        )
+        if let data = try? JSONEncoder().encode(snapshot) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? data.write(to: indexURL, options: .atomic)
+        }
+    }
+
+    private static func payloadFilename(for storageKey: String) -> String {
+        let digest = SHA256.hash(data: Data(storageKey.utf8)).map { String(format: "%02x", $0) }.joined()
+        return "\(digest).json"
     }
 }
 

@@ -223,22 +223,39 @@ final class BatchAgy1225Tests: XCTestCase {
     // MARK: - Item 6: Navigation Bar Background Style
 
     func testNavigationBarStyleResolvesForLightDarkAndCustomBackground() {
-        XCTAssertEqual(
-            EchoNavigationBarStyle.resolve(hasCustomBackground: false, colorScheme: .light),
-            .level0Visible
+        let lightDefault = EchoNavigationBarStyle.resolve(hasCustomBackground: false, colorScheme: .light)
+        XCTAssertEqual(lightDefault, .lightTranslucentGlass)
+        XCTAssertTrue(lightDefault.preservesTranslucency)
+        XCTAssertEqual(lightDefault.toolbarVisibility, .automatic)
+        XCTAssertTrue(lightDefault.usesSoftScrollEdge)
+
+        let lightReduced = EchoNavigationBarStyle.resolve(
+            hasCustomBackground: false,
+            colorScheme: .light,
+            reduceTransparency: true
         )
-        XCTAssertEqual(
-            EchoNavigationBarStyle.resolve(hasCustomBackground: false, colorScheme: .dark),
-            .systemDefault
-        )
-        XCTAssertEqual(
-            EchoNavigationBarStyle.resolve(hasCustomBackground: true, colorScheme: .light),
-            .translucentMaterial
-        )
-        XCTAssertEqual(
-            EchoNavigationBarStyle.resolve(hasCustomBackground: true, colorScheme: .dark),
-            .translucentMaterial
-        )
+        XCTAssertEqual(lightReduced, .lightOpaqueFallback)
+        XCTAssertFalse(lightReduced.preservesTranslucency)
+        XCTAssertEqual(lightReduced.toolbarVisibility, .automatic)
+        XCTAssertFalse(lightReduced.usesSoftScrollEdge)
+
+        let darkDefault = EchoNavigationBarStyle.resolve(hasCustomBackground: false, colorScheme: .dark)
+        XCTAssertEqual(darkDefault, .systemDefault)
+        XCTAssertTrue(darkDefault.preservesTranslucency)
+        XCTAssertEqual(darkDefault.toolbarVisibility, .automatic)
+        XCTAssertFalse(darkDefault.usesSoftScrollEdge)
+
+        let customLight = EchoNavigationBarStyle.resolve(hasCustomBackground: true, colorScheme: .light)
+        XCTAssertEqual(customLight, .translucentMaterial)
+        XCTAssertTrue(customLight.preservesTranslucency)
+        XCTAssertEqual(customLight.toolbarVisibility, .automatic)
+        XCTAssertTrue(customLight.usesSoftScrollEdge)
+
+        let customDark = EchoNavigationBarStyle.resolve(hasCustomBackground: true, colorScheme: .dark)
+        XCTAssertEqual(customDark, .translucentMaterial)
+        XCTAssertTrue(customDark.preservesTranslucency)
+        XCTAssertEqual(customDark.toolbarVisibility, .automatic)
+        XCTAssertTrue(customDark.usesSoftScrollEdge)
     }
 
     // MARK: - Item 8: ChorusSwell, SwellTrack, MoodPalette & ProgressInk

@@ -177,7 +177,7 @@ private struct EchoRowBackground: ViewModifier {
 
 extension View {
     @MainActor
-    func echoPageBackground(ignoresSafeArea: Bool = false) -> some View {
+    func echoPageBackground(ignoresSafeArea: Bool = true) -> some View {
         modifier(EchoPageBackgroundModifier(ignoresSafeArea: ignoresSafeArea))
     }
 

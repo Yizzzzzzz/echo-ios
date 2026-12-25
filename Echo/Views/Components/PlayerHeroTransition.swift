@@ -66,20 +66,53 @@ struct HeroCoverOverlay: View {
     let from: HeroCoverFrame
     let to: HeroCoverFrame
     let progress: Double
+    var opacity: Double = 1
 
     var body: some View {
         GeometryReader { proxy in
             let origin = proxy.frame(in: .global).origin
             let frame = from.lerp(to: to, progress: progress)
+            let alpha = min(1, max(0, opacity.isFinite ? opacity : 0))
             SongArtworkView(url: url, cornerRadius: frame.cornerRadius)
                 .frame(width: frame.rect.width, height: frame.rect.height)
-                .shadow(color: .black.opacity(frame.shadowOpacity), radius: frame.shadowRadius, y: frame.shadowY)
+                .shadow(
+                    color: .black.opacity(frame.shadowOpacity * alpha),
+                    radius: frame.shadowRadius,
+                    y: frame.shadowY
+                )
+                .opacity(alpha)
                 .position(x: frame.rect.midX - origin.x, y: frame.rect.midY - origin.y)
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
         .transition(.identity)
         .transaction { $0.animation = nil }
+    }
+}
+
+enum PlayerTransitionCurves {
+    static func expand(reduceMotion: Bool) -> Animation {
+        reduceMotion
+            ? .easeInOut(duration: 0.22)
+            : .spring(response: 0.48, dampingFraction: 0.90)
+    }
+
+    static func collapse(reduceMotion: Bool) -> Animation {
+        reduceMotion
+            ? .easeInOut(duration: 0.22)
+            : .spring(response: 0.46, dampingFraction: 0.92)
+    }
+
+    static func restore(reduceMotion: Bool) -> Animation {
+        reduceMotion
+            ? .easeInOut(duration: 0.20)
+            : .spring(response: 0.38, dampingFraction: 0.92)
+    }
+
+    static func lyrics(reduceMotion: Bool) -> Animation {
+        reduceMotion
+            ? .easeInOut(duration: 0.20)
+            : .spring(response: 0.44, dampingFraction: 0.90)
     }
 }
 
@@ -135,15 +168,15 @@ struct PlayerPresentation: Equatable {
         self.progress = p
         self.isTransitioning = isTransitioning
         self.isInteractiveDismiss = isInteractiveDismiss
-        // 背景先到位，控件后半程才淡入上移；收起时顺序自动反转。
-        backgroundOpacity = reduceMotion ? p : min(1, p / 0.55)
-        chromeOpacity = reduceMotion ? p : max(0, (p - 0.48) / 0.52)
-        chromeOffsetY = reduceMotion ? 0 : 14 * CGFloat(1 - chromeOpacity)
+        // 背景与控件同步连续淡出，避免控件提前消失而深色背景仍高不透明导致中段暗遮罩闪现。
+        backgroundOpacity = reduceMotion ? p : pow(p, 1.5)
+        chromeOpacity = reduceMotion ? p : max(0, (p - 0.25) / 0.75)
+        chromeOffsetY = reduceMotion ? 0 : 16 * CGFloat(1 - chromeOpacity)
         coverOpacity = heroCover ? 0 : (reduceMotion ? p : backgroundOpacity)
-        // 向下缩小收进迷你播放器：封面作为焦点向底部收拢，整体表面圆角缩小下移，不随手指右移。
-        surfaceScale = disableTransform ? 1 : 1 - 0.14 * CGFloat(dismiss)
-        surfaceOffsetY = disableTransform ? 0 : 56 * CGFloat(dismiss)
-        surfaceCornerRadius = disableTransform ? 0 : CGFloat(min(1, dismiss * 3.0)) * 34
+        // 向下连续缩小收进迷你播放器：比例、下移与圆角在 0...1 全程平滑插值，无硬拐点。
+        surfaceScale = disableTransform ? 1 : 1 - 0.24 * CGFloat(dismiss)
+        surfaceOffsetY = disableTransform ? 0 : 92 * CGFloat(dismiss)
+        surfaceCornerRadius = disableTransform ? 0 : 40 * CGFloat(1 - pow(p, 1.8))
     }
 
     /// 将左往右滑手势的原始进度 (0...1) 映射为向下缩小收进的跟手进度。
@@ -152,6 +185,79 @@ struct PlayerPresentation: Equatable {
         guard rawProgress.isFinite, rawProgress > 0 else { return 0 }
         let clamped = min(1, max(0, rawProgress))
         return 0.68 * (1 - pow(1 - clamped, 1.35))
+    }
+}
+
+struct LyricsTransitionPresentation: Equatable {
+    let progress: Double
+    /// 是否启用封面焦点 Hero 浮层（封面缩小上升至歌词页顶栏，无横向页面滑动）。
+    let useHeroCover: Bool
+    /// 封面页原始大封面透明度（Hero 启用时为 0，由 HeroCoverOverlay 接管）。
+    let coverOpacity: Double
+    /// 封面页控件（顶栏、歌名、歌词预览、进度条、播控、底栏）透明度。
+    let coverChromeOpacity: Double
+    /// Hero 浮层封面透明度：前段保持视觉焦点清晰，后段平滑融入无常驻小封面的新版歌词页顶栏。
+    let heroCoverOpacity: Double
+    /// 歌词页顶栏与底栏透明度。
+    let lyricsChromeOpacity: Double
+    /// 歌词主体内容透明度。
+    let lyricsContentOpacity: Double
+    /// 歌词主体垂直上升位移（无横向滑动）。
+    let lyricsContentOffsetY: CGFloat
+    /// 无 Hero 锚点且未开启减弱动效时的原地封面缩小/上移回退参数。
+    let fallbackCoverScale: CGFloat
+    let fallbackCoverOffsetY: CGFloat
+
+    init(
+        progress: Double,
+        isTransitioning: Bool,
+        reduceMotion: Bool,
+        hasHeroAnchors: Bool
+    ) {
+        let p = min(1, max(0, progress.isFinite ? progress : 0))
+        self.progress = p
+
+        if reduceMotion {
+            self.useHeroCover = false
+            self.coverOpacity = 1 - p
+            self.coverChromeOpacity = 1 - p
+            self.heroCoverOpacity = 0
+            self.lyricsChromeOpacity = p
+            self.lyricsContentOpacity = p
+            self.lyricsContentOffsetY = 0
+            self.fallbackCoverScale = 1
+            self.fallbackCoverOffsetY = 0
+            return
+        }
+
+        let hero = isTransitioning && hasHeroAnchors
+        let useFallbackMotion = isTransitioning && !hasHeroAnchors
+        self.useHeroCover = hero
+        let fadeT = min(1, max(0, (p - 0.42) / 0.54))
+        let smoothFade = fadeT * fadeT * (3 - 2 * fadeT)
+        self.heroCoverOpacity = hero ? (1 - smoothFade) : 0
+        self.coverOpacity = hero ? 0 : (1 - p)
+        self.coverChromeOpacity = max(0, 1 - p / 0.58)
+        self.lyricsChromeOpacity = max(0, (p - 0.35) / 0.65)
+        self.lyricsContentOpacity = max(0, (p - 0.24) / 0.76)
+        self.lyricsContentOffsetY = 24 * CGFloat(1 - p)
+        self.fallbackCoverScale = useFallbackMotion ? (1 - 0.22 * CGFloat(p)) : 1
+        self.fallbackCoverOffsetY = useFallbackMotion ? (-42 * CGFloat(p)) : 0
+    }
+
+    /// 歌词顶栏锚点尚未完成首帧测量时的确定性回退目标，保证封面焦点缩小上升不失效。
+    static func fallbackLyricsTarget(from large: HeroCoverFrame, isCompact: Bool) -> HeroCoverFrame {
+        let side: CGFloat = isCompact ? 42 : 48
+        let horizontalPad: CGFloat = isCompact ? 20 : 24
+        let targetX = min(large.rect.minX, horizontalPad)
+        let targetY = max(64, large.rect.minY - (isCompact ? 48 : 64))
+        return HeroCoverFrame(
+            rect: CGRect(x: targetX, y: targetY, width: side, height: side),
+            cornerRadius: 10,
+            shadowOpacity: 0.28,
+            shadowRadius: 8,
+            shadowY: 4
+        )
     }
 }
 

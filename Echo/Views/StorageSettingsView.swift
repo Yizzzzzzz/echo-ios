@@ -116,10 +116,7 @@ struct StorageSettingsView: View {
     }
 
     private func clearLyricsCache() {
-        let fm = FileManager.default
-        if let files = try? fm.contentsOfDirectory(at: lyricsCacheDir, includingPropertiesForKeys: nil) {
-            for url in files { try? fm.removeItem(at: url) }
-        }
+        LyricsCache.shared.clearAll()
     }
 
     private func directorySize(_ dir: URL) -> Int64 {

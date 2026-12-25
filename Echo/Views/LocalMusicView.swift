@@ -49,6 +49,7 @@ struct LocalMusicView: View {
     @EnvironmentObject private var player: AudioPlayerManager
     @State private var importingFiles = false
     @State private var importingFolder = false
+    @State private var isImporting = false
     @State private var statusMessage = ""
     @State private var viewMode: ViewMode = .songs
 
@@ -66,6 +67,15 @@ struct LocalMusicView: View {
 
     var body: some View {
         List {
+            Section {
+                PlayAllButton(
+                    songs: localMusic.songs,
+                    style: .bar,
+                    isLoading: isImporting,
+                    accessibilityLabelText: "播放全部本地歌曲"
+                )
+            }
+
             Section {
                 Button {
                     importingFiles = true
@@ -188,6 +198,8 @@ struct LocalMusicView: View {
             switch result {
             case .success(let urls):
                 Task {
+                    isImporting = true
+                    defer { isImporting = false }
                     let report = await localMusic.importFiles(urls)
                     statusMessage = "已导入 \(report.imported) 首，跳过重复 \(report.duplicates) 首" + (report.failed > 0 ? "，失败 \(report.failed) 首" : "")
                 }
@@ -213,6 +225,8 @@ struct LocalMusicView: View {
     }
 
     private func importFolder(_ folderURL: URL) async {
+        isImporting = true
+        defer { isImporting = false }
         let scoped = folderURL.startAccessingSecurityScopedResource()
         defer { if scoped { folderURL.stopAccessingSecurityScopedResource() } }
 

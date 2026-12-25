@@ -48,12 +48,22 @@ final class CachingResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
     private var isCompleted = false
     private var isCancelled = false
     private var startedDownload = false
+    private var cacheConfirmed: Bool
+    private var cacheDiscarded = false
+    private var cacheCommitted = false
 
-    init(originalURL: URL, cacheKey: String, headers: [String: String], partFileURL: URL) {
+    init(
+        originalURL: URL,
+        cacheKey: String,
+        headers: [String: String],
+        partFileURL: URL,
+        requireCacheConfirmation: Bool = false
+    ) {
         self.originalURL = originalURL
         self.cacheKey = cacheKey
         self.headers = headers
         self.partFileURL = partFileURL
+        self.cacheConfirmed = !requireCacheConfirmation
         super.init()
     }
 
@@ -62,23 +72,48 @@ final class CachingResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
         try? readHandle?.close()
     }
 
-    func cancel() {
+    /// Marks the stream eligible to commit into `CacheStore` (called once player-ready preview check passes).
+    func confirmCacheEligible() {
         queue.async { [weak self] in
-            guard let self, !self.isCancelled else { return }
-            self.isCancelled = true
-            self.dataTask?.cancel()
-            self.dataTask = nil
-            self.session?.invalidateAndCancel()
-            self.session = nil
-            try? self.writeHandle?.close()
-            self.writeHandle = nil
-            try? self.readHandle?.close()
-            self.readHandle = nil
-            for req in self.pendingRequests where !req.isFinished {
-                req.finishLoading(with: URLError(.cancelled))
-            }
-            self.pendingRequests.removeAll()
+            guard let self, !self.isCancelled, !self.cacheDiscarded else { return }
+            self.cacheConfirmed = true
+            self.commitToCacheIfEligible()
         }
+    }
+
+    /// Rejects caching (e.g. preview/trial clip detected), deletes partial bytes, and cancels loading.
+    func discardCacheAndCancel() {
+        queue.async {
+            self.cacheDiscarded = true
+            self.cacheConfirmed = false
+            self.cancelOnQueue()
+            try? FileManager.default.removeItem(at: self.partFileURL)
+        }
+    }
+
+    func cancel() {
+        queue.async { self.cancelOnQueue() }
+    }
+
+    private func cancelOnQueue() {
+        guard !isCancelled else { return }
+        isCancelled = true
+        dataTask?.cancel()
+        dataTask = nil
+        session?.invalidateAndCancel()
+        session = nil
+        try? writeHandle?.close()
+        writeHandle = nil
+        try? readHandle?.close()
+        readHandle = nil
+        // A complete but unvalidated file cannot be resumed at EOF (HTTP 416).
+        if isCompleted && !cacheCommitted {
+            try? FileManager.default.removeItem(at: partFileURL)
+        }
+        for req in pendingRequests where !req.isFinished {
+            req.finishLoading(with: URLError(.cancelled))
+        }
+        pendingRequests.removeAll()
     }
 
     // MARK: - AVAssetResourceLoaderDelegate
@@ -165,6 +200,7 @@ final class CachingResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
         }
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             let status = http.statusCode
+            if status == 416 { try? FileManager.default.removeItem(at: partFileURL) }
             let host = originalURL.host ?? "unknown"
             Task { @MainActor in
                 LogStore.shared.log(
@@ -259,23 +295,28 @@ final class CachingResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
             expectedLength = downloadedBytes
         }
         processPendingRequests()
+        commitToCacheIfEligible()
+    }
 
-        if downloadedBytes > 0 {
-            let ext = CacheStore.fileExtension(for: originalURL, mimeType: responseMIMEType)
-            let key = cacheKey
-            let source = partFileURL
-            Task.detached(priority: .utility) {
-                do {
-                    let filename = CacheStore.safeFilename(songId: key, ext: ext)
-                    try await CacheStore.shared.storeFile(from: source, songId: key, filename: filename)
-                } catch {
-                    await MainActor.run {
-                        LogStore.shared.log(
-                            "边播边存落盘失败: \(error.localizedDescription)",
-                            level: .warning,
-                            category: "Cache"
-                        )
-                    }
+    private func commitToCacheIfEligible() {
+        guard terminalError == nil, isCompleted, cacheConfirmed, !cacheDiscarded, !cacheCommitted, !isCancelled, downloadedBytes > 0 else {
+            return
+        }
+        cacheCommitted = true
+        let ext = CacheStore.fileExtension(for: originalURL, mimeType: responseMIMEType)
+        let key = cacheKey
+        let source = partFileURL
+        Task.detached(priority: .utility) {
+            do {
+                let filename = CacheStore.safeFilename(songId: key, ext: ext)
+                try await CacheStore.shared.storeFile(from: source, songId: key, filename: filename)
+            } catch {
+                await MainActor.run {
+                    LogStore.shared.log(
+                        "边播边存落盘失败: \(error.localizedDescription)",
+                        level: .warning,
+                        category: "Cache"
+                    )
                 }
             }
         }
@@ -316,9 +357,12 @@ final class CachingResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
             return isCompleted
         }
 
-        let requestedEnd = dataRequest.requestsAllDataToEndOfResource
-            ? expectedLength
-            : min(expectedLength, dataRequest.requestedOffset + Int64(dataRequest.requestedLength))
+        guard dataRequest.requestedOffset >= 0, dataRequest.requestedLength >= 0 else {
+            throw URLError(.badServerResponse)
+        }
+        let (end, overflow) = dataRequest.requestedOffset.addingReportingOverflow(Int64(dataRequest.requestedLength))
+        let requestedEnd = dataRequest.requestsAllDataToEndOfResource || overflow
+            ? expectedLength : min(expectedLength, end)
         let bytesToRead = Int(min(available, requestedEnd - startOffset))
         guard bytesToRead > 0 else { return true }
         guard let readHandle else { throw URLError(.cannotOpenFile) }

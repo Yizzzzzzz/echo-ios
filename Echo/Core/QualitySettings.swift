@@ -8,16 +8,21 @@ final class NetworkPathObserver: ObservableObject {
 
     @Published private(set) var isCellularOnly: Bool = false
     @Published private(set) var isOnWifi: Bool = false
+    @Published private(set) var isConnected: Bool = true
 
     private let monitor = NWPathMonitor()
     private let queue = DispatchQueue(label: "echo.network.path.observer")
 
     private init() {
         monitor.pathUpdateHandler = { [weak self] path in
-            let cellularOnly = path.status == .satisfied && path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi)
-            let onWifi = path.status == .satisfied && path.usesInterfaceType(.wifi)
+            let connected = path.status == .satisfied
+            let cellularOnly = connected && path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi)
+            let onWifi = connected && path.usesInterfaceType(.wifi)
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                if self.isConnected != connected {
+                    self.isConnected = connected
+                }
                 if self.isCellularOnly != cellularOnly {
                     self.isCellularOnly = cellularOnly
                 }

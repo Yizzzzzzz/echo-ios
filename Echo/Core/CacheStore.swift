@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import CryptoKit
 
@@ -179,15 +180,16 @@ actor CacheStore {
         remoteURL: URL,
         headers: [String: String] = [:],
         biliCookie: String? = nil,
-        capBytes: Int64? = nil
+        capBytes: Int64? = nil,
+        expectedDuration: TimeInterval? = nil
     ) async {
-        guard !remoteURL.isFileURL else { return }
+        guard !remoteURL.isFileURL, !remoteURL.isAudioPlaylist else { return }
         if cachedFileURL(for: songId) != nil { return }
         guard inFlight.insert(songId).inserted else { return }
         defer { inFlight.remove(songId) }
 
         let fm = FileManager.default
-        let partURL = partFileURL(for: songId)
+        let partURL = partFileURL(for: "prefetch|" + songId + "|" + remoteURL.absoluteString)
         let existingSize = ((try? fm.attributesOfItem(atPath: partURL.path))?[.size] as? NSNumber)?.int64Value ?? 0
 
         do {
@@ -246,9 +248,22 @@ actor CacheStore {
                 try fm.moveItem(at: tempURL, to: partURL)
             }
 
+            // AVFoundation needs the media extension for local files. Keep
+            // completed bytes out of the resumable path while awaiting validation.
             let ext = Self.fileExtension(for: remoteURL, mimeType: response.mimeType)
+            let staged = partURL.appendingPathExtension(ext)
+            try? fm.removeItem(at: staged)
+            try fm.moveItem(at: partURL, to: staged)
+            defer { try? fm.removeItem(at: staged) }
+            if let expected = expectedDuration, expected.isFinite, expected >= 60 {
+                let asset = AVURLAsset(url: staged, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
+                guard let duration = try? await asset.load(.duration),
+                      duration.isNumeric, duration.seconds.isFinite, duration.seconds > 0,
+                      !isPreviewDuration(expected: expected, actual: duration.seconds) else { return }
+            }
+            guard !Task.isCancelled, index[songId] == nil else { return }
             let filename = Self.safeFilename(songId: songId, ext: ext)
-            try storeFile(from: partURL, songId: songId, filename: filename, capBytes: capBytes ?? CacheSizeCap.current.rawValue)
+            try storeFile(from: staged, songId: songId, filename: filename, capBytes: capBytes ?? CacheSizeCap.current.rawValue)
         } catch {
             let host = remoteURL.host ?? "unknown"
             await MainActor.run {

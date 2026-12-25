@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 
 func playableURL(_ raw: String) -> URL? {
@@ -95,9 +96,236 @@ enum BiliStreamPolicy {
     }
 }
 
+// MARK: - Preview / Trial Detection & AVURLAsset Duration Probe
+
+enum ResolverError: Error, Equatable, Sendable {
+    case previewOnly
+    case staleRequest
+}
+
 func isShortPlaybackPrompt(expected: TimeInterval?, actual: TimeInterval) -> Bool {
     (expected ?? 0) >= 60 && actual > 0 && actual <= 15
 }
+
+/// Preview/trial clip heuristic: when expected song duration >= 60s and actual probed/observed
+/// duration is finite, positive, and below 60% of expected, treat as a trial/preview clip.
+func isPreviewDuration(expected: TimeInterval?, actual: TimeInterval?) -> Bool {
+    guard let expected, expected.isFinite, expected >= 60,
+          let actual, actual.isFinite, actual > 0 else {
+        return false
+    }
+    return actual < expected * 0.60
+}
+
+enum ReadyDurationVerdict: Equatable, Sendable {
+    case acceptable
+    case shortPrompt
+    case previewClip
+}
+
+func evaluateReadyDuration(expected: TimeInterval?, actual: TimeInterval) -> ReadyDurationVerdict {
+    if isShortPlaybackPrompt(expected: expected, actual: actual) { return .shortPrompt }
+    if isPreviewDuration(expected: expected, actual: actual) { return .previewClip }
+    return .acceptable
+}
+
+enum AudioProbeOutcome: Equatable, Sendable {
+    case duration(TimeInterval)
+    case indefinite
+    case timedOut
+    case failed
+}
+
+typealias AudioDurationProber = @Sendable (URL, [String: String]) async -> AudioProbeOutcome
+
+enum AudioDurationProbe {
+    static let defaultTimeout: Duration = .seconds(2)
+
+    // Streaming will check the actual AVPlayerItem. Avoid spending signed URLs
+    // on an extra GET or loading a playlist twice.
+    static func probeForPlayback(url: URL, headers: [String: String]) async -> AudioProbeOutcome {
+        guard url.query == nil, !url.isAudioPlaylist else { return .indefinite }
+        return await probe(url: url, headers: headers, timeout: .milliseconds(250))
+    }
+
+    /// Only wait for the first result. A task group would also await a stalled AVFoundation load on exit.
+    static func probe(
+        url: URL,
+        headers: [String: String] = [:],
+        timeout: Duration = defaultTimeout
+    ) async -> AudioProbeOutcome {
+        guard !url.isFileURL else { return .indefinite }
+        let resolvedHeaders = BiliStreamPolicy.resolvedHeaders(for: url, baseHeaders: headers, biliCookie: nil)
+        var options: [String: Any] = [AVURLAssetPreferPreciseDurationAndTimingKey: false]
+        if !resolvedHeaders.isEmpty {
+            options["AVURLAssetHTTPHeaderFieldsKey"] = resolvedHeaders
+        }
+        let asset = AVURLAsset(url: url, options: options)
+        let (outcomes, continuation) = AsyncStream<AudioProbeOutcome>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        let load = Task {
+            do {
+                let duration = try await asset.load(.duration)
+                let seconds = duration.seconds
+                continuation.yield(duration.isNumeric && seconds.isFinite && seconds > 0
+                    ? .duration(seconds) : .indefinite)
+            } catch {
+                continuation.yield(.failed)
+            }
+        }
+        let timer = Task {
+            try await Task.sleep(for: timeout)
+            continuation.yield(.timedOut)
+        }
+        defer {
+            continuation.finish()
+            timer.cancel()
+            load.cancel()
+            asset.cancelLoading()
+        }
+        var iterator = outcomes.makeAsyncIterator()
+        return await iterator.next() ?? .failed
+    }
+
+    /// Only definite preview durations eliminate a candidate; timeout/indefinite/failure allow playback.
+    static func shouldEliminate(expected: TimeInterval?, outcome: AudioProbeOutcome) -> Bool {
+        switch outcome {
+        case .duration(let actual):
+            return isPreviewDuration(expected: expected, actual: actual)
+        case .indefinite, .timedOut, .failed:
+            return false
+        }
+    }
+}
+
+// MARK: - Playback Activity Gate (startup probe yields to active playback resolution)
+
+actor PlaybackActivityGate {
+    static let shared = PlaybackActivityGate()
+
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, Never>
+    }
+
+    private var activeCount = 0
+    private var waiters: [Waiter] = []
+
+    var isPlaybackResolving: Bool { activeCount > 0 }
+
+    func beginPlaybackResolve() {
+        activeCount += 1
+    }
+
+    func endPlaybackResolve() {
+        activeCount = max(0, activeCount - 1)
+        if activeCount == 0 {
+            let pending = waiters
+            waiters.removeAll()
+            for waiter in pending {
+                waiter.continuation.resume()
+            }
+        }
+    }
+
+    func waitUntilIdle() async {
+        guard activeCount > 0, !Task.isCancelled else { return }
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if activeCount == 0 || Task.isCancelled {
+                    continuation.resume()
+                } else {
+                    waiters.append(Waiter(id: id, continuation: continuation))
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id) }
+        }
+    }
+
+    private func cancelWaiter(_ id: UUID) {
+        if let idx = waiters.firstIndex(where: { $0.id == id }) {
+            waiters.remove(at: idx).continuation.resume()
+        }
+    }
+}
+
+// MARK: - Cross-Platform Negative Cache (aligns Android PreviewFullVersionResolver.kt)
+
+enum CrossPlatformNegativeCacheReason: Equatable, Sendable {
+    /// All searched platforms succeeded with 0 matched candidates.
+    case noCandidates
+    /// One or more searches failed, or all matched candidates failed resolution.
+    case allFailed
+    /// Overall resolve timeout — never cached.
+    case overallTimeout
+
+    var ttl: TimeInterval {
+        switch self {
+        case .noCandidates: return 5 * 60
+        case .allFailed: return 60
+        case .overallTimeout: return 0
+        }
+    }
+}
+
+final class CrossPlatformNegativeCache: @unchecked Sendable {
+    static let shared = CrossPlatformNegativeCache()
+
+    private let lock = NSLock()
+    private var entries: [String: (expiresAt: Date, scope: String)] = [:]
+    private let capacity: Int
+
+    init(capacity: Int = 500) {
+        self.capacity = max(1, capacity)
+    }
+
+    static func key(for song: Song) -> String {
+        let title = song.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let artist = song.artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return "\(song.platform.rawValue):\(song.platformId):\(title):\(artist)"
+    }
+
+    func isNegativeCached(for song: Song, scope: String = "", now: Date = Date()) -> Bool {
+        let cacheKey = Self.key(for: song)
+        return lock.withLock {
+            guard let entry = entries[cacheKey], entry.scope == scope else { return false }
+            if now < entry.expiresAt {
+                return true
+            }
+            entries.removeValue(forKey: cacheKey)
+            return false
+        }
+    }
+
+    func record(for song: Song, reason: CrossPlatformNegativeCacheReason, scope: String = "", now: Date = Date()) {
+        let ttl = reason.ttl
+        guard ttl > 0 else { return }
+        let cacheKey = Self.key(for: song)
+        lock.withLock {
+            entries = entries.filter { $0.value.expiresAt > now }
+            if entries.count >= capacity, entries[cacheKey] == nil {
+                if let earliest = entries.min(by: { $0.value.expiresAt < $1.value.expiresAt })?.key {
+                    entries.removeValue(forKey: earliest)
+                }
+            }
+            entries[cacheKey] = (now.addingTimeInterval(ttl), scope)
+        }
+    }
+
+    func invalidate(for song: Song) {
+        let cacheKey = Self.key(for: song)
+        lock.withLock {
+            _ = entries.removeValue(forKey: cacheKey)
+        }
+    }
+
+    func clearAll() {
+        lock.withLock { entries.removeAll() }
+    }
+}
+
+// MARK: - Attempts, Priorities & Race Arbitration
 
 struct PlaybackAttempts: Sendable {
     // Freeze the maximum number of winners per play even if search IDs change.
@@ -124,12 +352,66 @@ struct PlaybackAttempts: Sendable {
     }
 }
 
+final class PlaybackAttemptLedger: @unchecked Sendable {
+    private let lock = NSLock()
+    private var attempts: PlaybackAttempts
+    private var rejectedPreviewFlag = false
+
+    let mode: ResolveMode
+
+    init(_ attempts: PlaybackAttempts, mode: ResolveMode = .normal) {
+        self.mode = mode
+        self.attempts = attempts
+    }
+
+    var snapshot: PlaybackAttempts {
+        lock.withLock { attempts }
+    }
+
+    var rejectedPreview: Bool {
+        lock.withLock { rejectedPreviewFlag }
+    }
+
+    var exhausted: Bool {
+        lock.withLock { attempts.exhausted }
+    }
+
+    var excludedCount: Int {
+        lock.withLock { attempts.candidates.count + attempts.urls.count }
+    }
+
+    func containsCandidate(_ id: String) -> Bool {
+        lock.withLock { attempts.candidates.contains(id) }
+    }
+
+    func accept(_ audio: ResolvedAudio?, id: String) -> ResolvedAudio? {
+        lock.withLock { attempts.accept(audio, id: id) }
+    }
+
+    func recordExclusion(_ audio: ResolvedAudio, isPreview: Bool = false) {
+        lock.withLock {
+            attempts.record(audio)
+            if isPreview { rejectedPreviewFlag = true }
+        }
+    }
+
+    func markPreviewRejected() {
+        lock.withLock { rejectedPreviewFlag = true }
+    }
+}
+
 enum PlaybackPriority: Int, Sendable {
     case direct, exact, alternate
 
-    func shouldWait(directPending: Bool, exactPending: Bool, elapsedMS: Int) -> Bool {
-        if self != .direct && directPending && elapsedMS < 650 { return true }
-        return self == .alternate && exactPending && elapsedMS < 400
+    func shouldWait(
+        directPending: Bool,
+        exactPending: Bool,
+        elapsedMS: Int,
+        directGraceMS: Int = 650,
+        exactGraceMS: Int = 400
+    ) -> Bool {
+        if self != .direct && directPending && elapsedMS < directGraceMS { return true }
+        return self == .alternate && exactPending && elapsedMS < exactGraceMS
     }
 }
 
@@ -152,6 +434,162 @@ enum ScriptLane {
         return nil
     }
 }
+
+enum ResolveMode: Sendable, Equatable {
+    case normal
+    case prefetch
+    case download
+}
+
+struct PlaybackRaceLane: Sendable {
+    let name: String
+    let maxPriority: PlaybackPriority
+    let resolve: @Sendable () async -> (PlaybackPriority, ResolvedAudio)?
+}
+
+struct PlaybackRaceConfig: Sendable {
+    var exactGraceMS: Int = 400
+    var directGraceMS: Int = 650
+    var gdDelayMS: Int = 3_000
+}
+
+enum PlaybackRaceEngine {
+    private enum RaceEvent: Sendable {
+        case gdDelayElapsed
+        case grace(Int)
+        case laneFinished(index: Int, priority: PlaybackPriority, audio: ResolvedAudio?)
+        case gdFinished(ResolvedAudio?)
+    }
+
+    /// Runs all primary lanes simultaneously under direct > exact > alternate priority with
+    /// 650ms / 400ms grace windows, immediate grace short-circuit when higher lines fail,
+    /// GD fallback after 3s (or immediately when all primary lanes fail), and epoch gating.
+    static func run(
+        lanes: [PlaybackRaceLane],
+        config: PlaybackRaceConfig = .init(),
+        gdFallback: (@Sendable () async -> ResolvedAudio?)? = nil,
+        isEpochCurrent: @escaping @Sendable () -> Bool = { true }
+    ) async -> ResolvedAudio? {
+        guard !Task.isCancelled, isEpochCurrent(), !lanes.isEmpty || gdFallback != nil else { return nil }
+        return await withTaskGroup(of: RaceEvent.self) { group in
+            defer { group.cancelAll() }
+
+            var pendingPriorities: [Int: PlaybackPriority] = [:]
+            for (idx, lane) in lanes.enumerated() {
+                pendingPriorities[idx] = lane.maxPriority
+                group.addTask {
+                    let outcome = await lane.resolve()
+                    return .laneFinished(
+                        index: idx,
+                        priority: outcome?.0 ?? lane.maxPriority,
+                        audio: outcome?.1
+                    )
+                }
+            }
+
+            var gdStarted = (gdFallback == nil)
+            var gdPending = false
+            var gdDelayElapsed = false
+
+            if !gdStarted {
+                let delayMS = config.gdDelayMS
+                group.addTask {
+                    if delayMS > 0 {
+                        try? await Task.sleep(for: .milliseconds(delayMS))
+                    }
+                    return .gdDelayElapsed
+                }
+            }
+
+            var best: (PlaybackPriority, ResolvedAudio)?
+            var graceStarted = false
+            var elapsedMS = 0
+
+            func startGDIfNeeded(in taskGroup: inout TaskGroup<RaceEvent>) -> Bool {
+                guard !gdStarted, let fallback = gdFallback, isEpochCurrent() else { return false }
+                gdStarted = true
+                gdPending = true
+                taskGroup.addTask {
+                    .gdFinished(await fallback())
+                }
+                return true
+            }
+
+            if lanes.isEmpty {
+                _ = startGDIfNeeded(in: &group)
+            }
+
+            while !Task.isCancelled, isEpochCurrent(), let event = await group.next() {
+                guard !Task.isCancelled, isEpochCurrent() else { return nil }
+                switch event {
+                case .gdDelayElapsed:
+                    gdDelayElapsed = true
+                case .grace(let ms):
+                    elapsedMS = max(elapsedMS, ms)
+                case .gdFinished(let audio):
+                    gdPending = false
+                    if best == nil, let audio, isEpochCurrent() {
+                        return audio
+                    }
+                case .laneFinished(let idx, let priority, let audio):
+                    pendingPriorities.removeValue(forKey: idx)
+                    if let audio {
+                        if !graceStarted {
+                            graceStarted = true
+                            let exactMS = config.exactGraceMS
+                            let directMS = config.directGraceMS
+                            if exactMS > 0 {
+                                group.addTask {
+                                    try? await Task.sleep(for: .milliseconds(exactMS))
+                                    return .grace(exactMS)
+                                }
+                            }
+                            if directMS > 0 {
+                                group.addTask {
+                                    try? await Task.sleep(for: .milliseconds(directMS))
+                                    return .grace(directMS)
+                                }
+                            }
+                        }
+                        if priority.rawValue < (best?.0.rawValue ?? Int.max) {
+                            best = (priority, audio)
+                        }
+                    }
+                }
+
+                if let currentBest = best {
+                    let directPending = pendingPriorities.values.contains(.direct)
+                    let exactPending = pendingPriorities.values.contains(.exact)
+                    if !currentBest.0.shouldWait(
+                        directPending: directPending,
+                        exactPending: exactPending,
+                        elapsedMS: elapsedMS,
+                        directGraceMS: config.directGraceMS,
+                        exactGraceMS: config.exactGraceMS
+                    ) {
+                        return isEpochCurrent() ? currentBest.1 : nil
+                    }
+                    continue
+                }
+
+                let remaining = pendingPriorities.count + (gdPending ? 1 : 0)
+                switch RaceDecision.next(remaining: remaining, elapsed: gdDelayElapsed, gdStarted: gdStarted) {
+                case .exhausted:
+                    return nil
+                case .startGD:
+                    if !startGDIfNeeded(in: &group) && remaining == 0 {
+                        return nil
+                    }
+                case .waitForResult:
+                    break
+                }
+            }
+            return nil
+        }
+    }
+}
+
+// MARK: - Fixed Audio Source (bridged to PlaybackSourceStore)
 
 enum FixedAudioSource: String, CaseIterable, Identifiable, Sendable {
     case auto
@@ -191,8 +629,6 @@ enum FixedAudioSource: String, CaseIterable, Identifiable, Sendable {
 }
 
 enum FixedAudioSourceStore {
-    private static let keyPrefix = "echo.resolver.fixedSource."
-
     static func identityKey(for song: Song) -> String {
         let title = song.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let artist = song.artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -200,20 +636,11 @@ enum FixedAudioSourceStore {
     }
 
     static func source(for song: Song) -> FixedAudioSource {
-        guard let raw = UserDefaults.standard.string(forKey: keyPrefix + identityKey(for: song)),
-              let parsed = FixedAudioSource(rawValue: raw) else {
-            return .auto
-        }
-        return parsed
+        PlaybackSourceStore.shared.manualFixedSource(for: song)
     }
 
     static func set(_ source: FixedAudioSource, for song: Song) {
-        let key = keyPrefix + identityKey(for: song)
-        if source == .auto {
-            UserDefaults.standard.removeObject(forKey: key)
-        } else {
-            UserDefaults.standard.set(source.rawValue, forKey: key)
-        }
+        PlaybackSourceStore.shared.setManualFixed(source, for: song)
     }
 }
 
@@ -222,18 +649,13 @@ private struct Match: Sendable {
     let exact: Bool
 }
 
-private enum Event: Sendable {
-    case timer, grace(Int), gd(ResolvedAudio?)
-    case finished(PlaybackPriority, PlaybackPriority, ResolvedAudio?)
-}
-
 private func firstSuccess<T: Sendable, R: Sendable>(
     _ inputs: [T], limit: Int = 4, resolve: @escaping @Sendable (T) async -> R?
 ) async -> R? {
     await withTaskGroup(of: R?.self) { group in
         defer { group.cancelAll() }
         var iterator = inputs.makeIterator()
-        for _ in 0..<limit {
+        for _ in 0..<max(1, limit) {
             guard !Task.isCancelled, let value = iterator.next() else { break }
             group.addTask { await resolve(value) }
         }
@@ -247,14 +669,71 @@ private func firstSuccess<T: Sendable, R: Sendable>(
     }
 }
 
+// MARK: - Resolver
+
 struct Resolver: Sendable {
     var search = SearchClient()
     var engine = LxScriptEngine.shared
     var gd = GdMusic.shared
+    var sourceStore = PlaybackSourceStore.shared
+    var negativeCache = CrossPlatformNegativeCache.shared
+    var prober: AudioDurationProber?
 
-    func resolve(_ song: Song, quality: String = "320k", excluding attempts: PlaybackAttempts = .init()) async throws -> ResolvedAudio {
-        Task { @MainActor in
-            LogStore.shared.log("开始解析音源: \(song.title) (\(song.platform.displayName))", level: .info, category: "Resolver")
+    static let pinTimeout: Duration = .milliseconds(3500)
+    static let maxPreviewRetryRounds = 2
+
+    func resolve(
+        _ song: Song,
+        quality: String = "320k",
+        excluding attempts: PlaybackAttempts = .init(),
+        mode: ResolveMode = .normal,
+        bypassNegativeCache: Bool = false,
+        isListenTogetherActive: Bool = false,
+        isEpochCurrent: @escaping @Sendable () -> Bool = { true }
+    ) async throws -> ResolvedAudio {
+        if mode == .normal {
+            await PlaybackActivityGate.shared.beginPlaybackResolve()
+        }
+        do {
+            let resolved = try await resolveInner(
+                song,
+                quality: quality,
+                excluding: attempts,
+                mode: mode,
+                bypassNegativeCache: bypassNegativeCache,
+                isListenTogetherActive: isListenTogetherActive,
+                isEpochCurrent: isEpochCurrent
+            )
+            if mode == .normal {
+                await PlaybackActivityGate.shared.endPlaybackResolve()
+            }
+            return resolved
+        } catch {
+            if mode == .normal {
+                await PlaybackActivityGate.shared.endPlaybackResolve()
+            }
+            throw error
+        }
+    }
+
+    private func resolveInner(
+        _ song: Song,
+        quality: String,
+        excluding attempts: PlaybackAttempts,
+        mode: ResolveMode,
+        bypassNegativeCache: Bool,
+        isListenTogetherActive: Bool,
+        isEpochCurrent: @escaping @Sendable () -> Bool
+    ) async throws -> ResolvedAudio {
+        if mode == .normal {
+            Task { @MainActor in
+                LogStore.shared.log("开始解析音源: \(song.title) (\(song.platform.displayName))", level: .info, category: "Resolver")
+            }
+        }
+        try Task.checkCancellation()
+        guard isEpochCurrent() else { throw ResolverError.staleRequest }
+        if bypassNegativeCache {
+            negativeCache.invalidate(for: song)
         }
         do {
             let resolved = try await withThrowingTaskGroup(of: ResolvedAudio.self) { group in
@@ -263,36 +742,31 @@ struct Resolver: Sendable {
                     throw URLError(.timedOut)
                 }
                 group.addTask {
-                    let fixed = FixedAudioSourceStore.source(for: song)
-                    if fixed == .direct || song.platform == .bilibili {
-                        guard let audio = await native(song, quality, attempts) else {
-                            throw URLError(.resourceUnavailable)
-                        }
-                        return audio
-                    }
-                    if attempts.candidates.isEmpty, let platform = fixed.targetPlatform {
-                        if let audio = await resolveFixedPlatformWithTimeout(song, platform: platform, quality: quality),
-                           !attempts.urls.contains(audio.url) { return audio }
-                        try Task.checkCancellation()
-                    }
-                    guard let audio = await race(song, quality, attempts) else {
-                        try Task.checkCancellation()
-                        throw URLError(.resourceUnavailable)
-                    }
-                    return audio
+                    try await resolvePipeline(
+                        song,
+                        quality: quality,
+                        excluding: attempts,
+                        mode: mode,
+                        bypassNegativeCache: bypassNegativeCache,
+                        isListenTogetherActive: isListenTogetherActive,
+                        isEpochCurrent: isEpochCurrent
+                    )
                 }
                 defer { group.cancelAll() }
                 guard let first = try await group.next() else { throw CancellationError() }
                 try Task.checkCancellation()
+                guard isEpochCurrent() else { throw ResolverError.staleRequest }
                 return first
             }
-            let host = resolved.url.host ?? "unknown"
-            Task { @MainActor in
-                LogStore.shared.log("音源解析成功: \(resolved.sourceName) [host=\(host)]", level: .info, category: "Resolver")
+            if mode == .normal {
+                let host = resolved.url.host ?? "unknown"
+                Task { @MainActor in
+                    LogStore.shared.log("音源解析成功: \(resolved.sourceName) [host=\(host)]", level: .info, category: "Resolver")
+                }
             }
             return resolved
         } catch {
-            if !(error is CancellationError) {
+            if !(error is CancellationError) && (error as? ResolverError) != .staleRequest && mode == .normal {
                 let desc = error.localizedDescription
                 Task { @MainActor in
                     LogStore.shared.log("音源解析失败: \(song.title) (\(song.platform.displayName)) - \(desc)", level: .warning, category: "Resolver")
@@ -302,173 +776,472 @@ struct Resolver: Sendable {
         }
     }
 
-    private func resolveFixedPlatformWithTimeout(_ song: Song, platform: Platform, quality: String) async -> ResolvedAudio? {
-        await withTaskGroup(of: ResolvedAudio?.self) { group in
-            group.addTask {
-                await resolveFixedPlatform(song, platform: platform, quality: quality)
+    private func resolvePipeline(
+        _ song: Song,
+        quality: String,
+        excluding attempts: PlaybackAttempts,
+        mode: ResolveMode,
+        bypassNegativeCache: Bool,
+        isListenTogetherActive: Bool,
+        isEpochCurrent: @escaping @Sendable () -> Bool
+    ) async throws -> ResolvedAudio {
+        let ledger = PlaybackAttemptLedger(attempts, mode: mode)
+
+        if song.platform == .bilibili {
+            guard let audio = await native(song, quality, ledger, expectedDuration: song.duration,
+                                           skipProbe: true, isEpochCurrent: isEpochCurrent) else {
+                try Task.checkCancellation()
+                throw URLError(.resourceUnavailable)
             }
-            group.addTask {
-                try? await Task.sleep(for: .seconds(8))
-                return nil
+            return audio
+        }
+
+        // Pin / fixed source lookup (skipped during listen-together or retry attempts).
+        if !isListenTogetherActive, attempts.candidates.isEmpty, let pinEntry = sourceStore.readEntry(for: song) {
+            if pinEntry.manual && pinEntry.source.kind == .direct {
+                if let audio = await native(song, quality, ledger, expectedDuration: song.duration,
+                                            skipProbe: false, isEpochCurrent: isEpochCurrent) {
+                    return audio
+                }
+                try Task.checkCancellation()
+                guard isEpochCurrent() else { throw ResolverError.staleRequest }
+                if ledger.rejectedPreview { throw ResolverError.previewOnly }
+                throw URLError(.resourceUnavailable)
             }
-            defer { group.cancelAll() }
-            if let first = await group.next() {
-                return first
+
+            // A direct/import pin inherited via canonical identity belongs to
+            // another platform. Look up that platform instead of failing the pin.
+            var target = pinEntry.source
+            if target.kind != .cross, let platform = target.targetPlatform, platform != song.platform {
+                target = PlaybackSource(kind: .cross, platform: platform.sourceCode)
+            }
+            if var pinnedAudio = await resolvePinnedWithTimeout(
+                song,
+                source: target,
+                quality: quality,
+                ledger: ledger,
+                mode: mode,
+                isEpochCurrent: isEpochCurrent
+            ) {
+                if mode == .normal && !pinEntry.manual {
+                    pinnedAudio.attemptedPin = pinEntry.source
+                }
+                return pinnedAudio
+            }
+            try Task.checkCancellation()
+            guard isEpochCurrent() else { throw ResolverError.staleRequest }
+            if mode == .normal && !pinEntry.manual {
+                // Epoch advancement and failure accounting share the player actor.
+                await MainActor.run {
+                    guard !Task.isCancelled, isEpochCurrent() else { return }
+                    sourceStore.recordPinFailure(for: song, failedSource: pinEntry.source)
+                }
+            }
+        }
+
+        // Full race with up to maxPreviewRetryRounds additional rounds if previews were eliminated.
+        for round in 0...Self.maxPreviewRetryRounds {
+            try Task.checkCancellation()
+            guard isEpochCurrent() else { throw ResolverError.staleRequest }
+            let exclusionsBefore = ledger.excludedCount
+            if let audio = await race(
+                song,
+                quality: quality,
+                ledger: ledger,
+                mode: mode,
+                bypassNegativeCache: bypassNegativeCache || round > 0 || !attempts.urls.isEmpty,
+                isEpochCurrent: isEpochCurrent
+            ) {
+                return audio
+            }
+            try Task.checkCancellation()
+            guard isEpochCurrent() else { throw ResolverError.staleRequest }
+            let addedExclusions = ledger.excludedCount > exclusionsBefore
+            guard round < Self.maxPreviewRetryRounds,
+                  !ledger.exhausted,
+                  ledger.rejectedPreview,
+                  addedExclusions else {
+                break
+            }
+        }
+
+        try Task.checkCancellation()
+        guard isEpochCurrent() else { throw ResolverError.staleRequest }
+        if ledger.rejectedPreview { throw ResolverError.previewOnly }
+        throw URLError(.resourceUnavailable)
+    }
+
+    // MARK: - Candidate Duration Validation
+
+    private func validateCandidate(
+        _ candidate: ResolvedAudio?,
+        expectedDuration: TimeInterval?,
+        ledger: PlaybackAttemptLedger,
+        skipProbe: Bool,
+        isEpochCurrent: @escaping @Sendable () -> Bool
+    ) async -> ResolvedAudio? {
+        guard let audio = candidate, !Task.isCancelled, isEpochCurrent() else { return nil }
+        guard !skipProbe, !audio.url.isFileURL,
+              let expected = expectedDuration, expected.isFinite, expected >= 60 else {
+            return audio
+        }
+        let outcome: AudioProbeOutcome
+        if let prober {
+            outcome = await prober(audio.url, audio.headers)
+        } else if ledger.mode == .normal {
+            outcome = await AudioDurationProbe.probeForPlayback(url: audio.url, headers: audio.headers)
+        } else {
+            outcome = await AudioDurationProbe.probe(url: audio.url, headers: audio.headers)
+        }
+        guard !Task.isCancelled, isEpochCurrent() else { return nil }
+        if AudioDurationProbe.shouldEliminate(expected: expected, outcome: outcome) {
+            ledger.recordExclusion(audio, isPreview: true)
+            if case .duration(let actual) = outcome {
+                Task { @MainActor in
+                    LogStore.shared.log(
+                        "淘汰试听候选: \(audio.sourceName) [actual=\(actual)s / expected=\(expected)s]",
+                        level: .info,
+                        category: "Resolver"
+                    )
+                }
             }
             return nil
         }
+        if case .duration(let actual) = outcome {
+            return audio.withProbedDuration(actual)
+        }
+        return audio
     }
 
-    private func resolveFixedPlatform(_ song: Song, platform: Platform, quality: String) async -> ResolvedAudio? {
-        if song.platform == platform, let audio = await native(song, quality, .init()) {
-            return audio
-        }
-        let keyword = song.title + " " + song.artist
-        let results = (try? await search.search(platform: platform, keyword: keyword, includeCovers: false)) ?? []
-        let ranked = Array(Self.rank(song, results).prefix(2))
-        for candidate in ranked {
-            if Task.isCancelled { return nil }
-            if let audio = await native(candidate, quality, .init()) {
-                return audio
+    // MARK: - Pinned Source Resolution (3.5s)
+
+    private func resolvePinnedWithTimeout(
+        _ song: Song,
+        source: PlaybackSource,
+        quality: String,
+        ledger: PlaybackAttemptLedger,
+        mode: ResolveMode,
+        isEpochCurrent: @escaping @Sendable () -> Bool
+    ) async -> ResolvedAudio? {
+        await withTaskGroup(of: ResolvedAudio?.self) { group in
+            group.addTask {
+                await resolvePinnedSource(
+                    song,
+                    source: source,
+                    quality: quality,
+                    ledger: ledger,
+                    mode: mode,
+                    isEpochCurrent: isEpochCurrent
+                )
             }
+            group.addTask {
+                try? await Task.sleep(for: Self.pinTimeout)
+                return nil
+            }
+            defer { group.cancelAll() }
+            return await group.next() ?? nil
         }
-        let scripts = Array(await engine.scripts.filter(\.enabled).prefix(3))
-        if !scripts.isEmpty {
+    }
+
+    private func resolvePinnedSource(
+        _ song: Song,
+        source: PlaybackSource,
+        quality: String,
+        ledger: PlaybackAttemptLedger,
+        mode: ResolveMode,
+        isEpochCurrent: @escaping @Sendable () -> Bool
+    ) async -> ResolvedAudio? {
+        let scripts = await engine.scripts.filter(\.enabled)
+        let scriptLimit = mode == .prefetch ? 1 : 3
+
+        switch source.kind {
+        case .direct:
+            guard source.platform.isEmpty || source.platform == song.platform.sourceCode else { return nil }
+            return await native(song, quality, ledger, expectedDuration: song.duration,
+                                skipProbe: false, isEpochCurrent: isEpochCurrent)
+
+        case .imported:
+            guard source.platform.isEmpty || source.platform == song.platform.sourceCode else { return nil }
+            return await firstSuccess(scripts, limit: scriptLimit) { script in
+                await scriptAudio(script, song, quality, ledger, cross: false,
+                                  expectedDuration: song.duration, isEpochCurrent: isEpochCurrent)
+            }
+
+        case .cross:
+            guard let platform = source.targetPlatform else { return nil }
+            if song.platform == platform && source.trackId.isEmpty {
+                if let audio = await native(song, quality, ledger, expectedDuration: song.duration,
+                                            skipProbe: false, isEpochCurrent: isEpochCurrent) {
+                    return audio
+                }
+                return await firstSuccess(scripts, limit: scriptLimit) { script in
+                    await scriptAudio(script, song, quality, ledger, cross: false,
+                                      expectedDuration: song.duration, isEpochCurrent: isEpochCurrent)
+                }
+            }
+            let keyword = song.title + " " + song.artist
+            let results = (try? await search.search(platform: platform, keyword: keyword, includeCovers: false)) ?? []
+            var ranked = Self.rank(song, results)
+            if !source.trackId.isEmpty {
+                let exactTrack = ranked.filter { $0.preferredTrackKey == source.trackId }
+                if !exactTrack.isEmpty {
+                    ranked = exactTrack
+                } else {
+                    ranked = Array(ranked.prefix(1))
+                }
+            } else {
+                ranked = Array(ranked.prefix(2))
+            }
             for candidate in ranked {
-                for script in scripts {
-                    if Task.isCancelled { return nil }
-                    if let audio = await scriptAudio(script, candidate, quality, .init(), cross: true) {
+                if Task.isCancelled || !isEpochCurrent() { return nil }
+                let crossTag = PlaybackSource(kind: .cross, platform: candidate.platform.sourceCode, trackId: candidate.preferredTrackKey)
+                if candidate.platform == .kugou || candidate.platform == .netease {
+                    if let audio = await native(candidate, quality, ledger, expectedDuration: song.duration,
+                                                skipProbe: false, sourceOverride: crossTag, isEpochCurrent: isEpochCurrent) {
+                        return audio
+                    }
+                }
+                if !scripts.isEmpty {
+                    if let audio = await firstSuccess(Array(scripts.prefix(3)), limit: scriptLimit, resolve: { script in
+                        await scriptAudio(script, candidate, quality, ledger, cross: true,
+                                          expectedDuration: song.duration, isEpochCurrent: isEpochCurrent)
+                    }) {
                         return audio
                     }
                 }
             }
+            return nil
+
+        case .gd:
+            return nil
         }
-        return nil
     }
 
-    private func native(_ song: Song, _ quality: String, _ attempts: PlaybackAttempts) async -> ResolvedAudio? {
+    // MARK: - Lanes & Full Race
+
+    private func native(
+        _ song: Song,
+        _ quality: String,
+        _ ledger: PlaybackAttemptLedger,
+        expectedDuration: TimeInterval?,
+        skipProbe: Bool,
+        sourceOverride: PlaybackSource? = nil,
+        isEpochCurrent: @escaping @Sendable () -> Bool
+    ) async -> ResolvedAudio? {
         let id = "direct:" + song.id
-        guard !Task.isCancelled, !attempts.candidates.contains(id) else { return nil }
-        return attempts.accept(try? await direct(song, quality: quality), id: id)
+        guard !Task.isCancelled, isEpochCurrent(), !ledger.containsCandidate(id) else { return nil }
+        let rawAudio = try? await direct(song, quality: quality, expectedDuration: expectedDuration) {
+            ledger.markPreviewRejected()
+        }
+        guard let accepted = ledger.accept(rawAudio, id: id) else { return nil }
+        let tagged = sourceOverride != nil ? accepted.withSource(sourceOverride) : accepted
+        return await validateCandidate(
+            tagged,
+            expectedDuration: expectedDuration,
+            ledger: ledger,
+            skipProbe: skipProbe,
+            isEpochCurrent: isEpochCurrent
+        )
     }
 
-    private func scriptAudio(_ script: LxScript, _ song: Song, _ quality: String,
-                             _ attempts: PlaybackAttempts, cross: Bool) async -> ResolvedAudio? {
+    private func scriptAudio(
+        _ script: LxScript,
+        _ song: Song,
+        _ quality: String,
+        _ ledger: PlaybackAttemptLedger,
+        cross: Bool,
+        expectedDuration: TimeInterval?,
+        isEpochCurrent: @escaping @Sendable () -> Bool
+    ) async -> ResolvedAudio? {
         let id = script.id.uuidString + ":" + song.id
-        guard !Task.isCancelled, !attempts.candidates.contains(id) else { return nil }
+        guard !Task.isCancelled, isEpochCurrent(), !ledger.containsCandidate(id) else { return nil }
         let audio = await ScriptSlots.shared.run(script, song, quality, cross: cross)
-        return attempts.accept(audio, id: id)
+        guard let accepted = ledger.accept(audio, id: id) else { return nil }
+        let source = cross
+            ? PlaybackSource(kind: .cross, platform: song.platform.sourceCode, trackId: song.preferredTrackKey)
+            : PlaybackSource(kind: .imported, platform: song.platform.sourceCode)
+        return await validateCandidate(
+            accepted.withSource(source),
+            expectedDuration: expectedDuration,
+            ledger: ledger,
+            skipProbe: false,
+            isEpochCurrent: isEpochCurrent
+        )
     }
 
-    private func crossPlatform(_ song: Song, _ quality: String, _ scripts: [LxScript],
-                               _ attempts: PlaybackAttempts) async -> (PlaybackPriority, ResolvedAudio)? {
+    private func crossPlatform(
+        _ song: Song,
+        _ quality: String,
+        _ scripts: [LxScript],
+        _ ledger: PlaybackAttemptLedger,
+        mode: ResolveMode,
+        bypassNegativeCache: Bool,
+        isEpochCurrent: @escaping @Sendable () -> Bool
+    ) async -> (PlaybackPriority, ResolvedAudio)? {
+        let useNegativeCache = mode == .normal && !bypassNegativeCache && ledger.snapshot.urls.isEmpty
+        let scope = quality + "|" + scripts.map { $0.id.uuidString }.sorted().joined(separator: ",")
+        if useNegativeCache && negativeCache.isNegativeCached(for: song, scope: scope) {
+            return nil
+        }
+
         let order: [Platform] = [.kugou, .kuwo, .netease, .migu]
-        let matches = await withTaskGroup(of: (Platform, [Match]).self) { group in
-            for platform in order where platform != song.platform && (platform == .kugou || !scripts.isEmpty) {
+        let activePlatforms = order.filter { $0 != song.platform && ($0 == .kugou || !scripts.isEmpty) }
+        guard !activePlatforms.isEmpty else { return nil }
+
+        let (matches, anySearchFailed) = await withTaskGroup(of: (Platform, [Match], Bool).self) { group in
+            for platform in activePlatforms {
                 group.addTask {
-                    let results = try? await search.search(platform: platform, keyword: song.title + " " + song.artist, includeCovers: false)
-                    return (platform, Self.ranked(song, results ?? []))
+                    do {
+                        let results = try await search.search(
+                            platform: platform,
+                            keyword: song.title + " " + song.artist,
+                            includeCovers: false
+                        )
+                        return (platform, Self.ranked(song, results), false)
+                    } catch {
+                        return (platform, [], !(error is CancellationError))
+                    }
                 }
             }
             var found = [Platform: [Match]]()
-            for await (platform, list) in group { found[platform] = list }
-            return (0..<3).flatMap { index in
+            var failedAny = false
+            for await (platform, list, failed) in group {
+                found[platform] = list
+                if failed { failedAny = true }
+            }
+            let interleaved = (0..<3).flatMap { index in
                 order.compactMap { platform -> Match? in
                     guard let list = found[platform], index < list.count else { return nil }
                     return list[index]
                 }
             }
+            return (interleaved, failedAny)
         }
-        return await firstSuccess(matches) { match -> (PlaybackPriority, ResolvedAudio)? in
+
+        guard !Task.isCancelled, isEpochCurrent() else { return nil }
+
+        if matches.isEmpty {
+            if useNegativeCache {
+                negativeCache.record(for: song, reason: anySearchFailed ? .allFailed : .noCandidates, scope: scope)
+            }
+            return nil
+        }
+
+        let matchLimit = mode == .prefetch ? 1 : 4
+        let scriptLimit = mode == .prefetch ? 1 : 4
+        let expected = song.duration
+
+        let winner = await firstSuccess(matches, limit: matchLimit) { match -> (PlaybackPriority, ResolvedAudio)? in
             let candidate = match.song
             let priority: PlaybackPriority = match.exact ? .exact : .alternate
+            let crossTag = PlaybackSource(kind: .cross, platform: candidate.platform.sourceCode, trackId: candidate.preferredTrackKey)
             if candidate.platform == .kugou {
-                let direct = await withTaskGroup(of: ResolvedAudio?.self) { group in
+                let directAudio = await withTaskGroup(of: ResolvedAudio?.self) { group in
                     defer { group.cancelAll() }
-                    group.addTask { await native(candidate, quality, attempts) }
+                    group.addTask {
+                        await native(candidate, quality, ledger, expectedDuration: expected,
+                                     skipProbe: false, sourceOverride: crossTag, isEpochCurrent: isEpochCurrent)
+                    }
                     group.addTask {
                         try? await Task.sleep(for: .seconds(10))
                         return nil
                     }
                     return await group.next() ?? nil
                 }
-                if let direct { return (priority, direct) }
+                if let directAudio { return (priority, directAudio) }
             }
-            guard let audio = await firstSuccess(scripts, resolve: {
-                await scriptAudio($0, candidate, quality, attempts, cross: true)
+            guard !scripts.isEmpty else { return nil }
+            guard let audio = await firstSuccess(scripts, limit: scriptLimit, resolve: {
+                await scriptAudio($0, candidate, quality, ledger, cross: true,
+                                  expectedDuration: expected, isEpochCurrent: isEpochCurrent)
             }) else { return nil }
             return (priority, audio)
         }
+
+        if let winner {
+            return winner
+        }
+
+        // Only write negative cache when resolution truly finished without cancellation/timeout.
+        if useNegativeCache && !ledger.rejectedPreview && !Task.isCancelled && isEpochCurrent() {
+            negativeCache.record(for: song, reason: .allFailed, scope: scope)
+        }
+        return nil
     }
 
-    private func race(_ song: Song, _ quality: String, _ attempts: PlaybackAttempts) async -> ResolvedAudio? {
+    private func race(
+        _ song: Song,
+        quality: String,
+        ledger: PlaybackAttemptLedger,
+        mode: ResolveMode,
+        bypassNegativeCache: Bool,
+        isEpochCurrent: @escaping @Sendable () -> Bool
+    ) async -> ResolvedAudio? {
         let scripts = await engine.scripts.filter(\.enabled)
-        return await withTaskGroup(of: Event.self) { group in
-            defer { group.cancelAll() }
-            var directPending = song.platform == .netease || song.platform == .kugou
-            if directPending {
-                group.addTask { .finished(.direct, .direct, await native(song, quality, attempts)) }
-            }
-            let imported: PlaybackPriority = song.platform == .netease ? .alternate : .exact
-            group.addTask {
-                let audio = await firstSuccess(scripts, limit: 3) {
-                    await scriptAudio($0, song, quality, attempts, cross: false)
+        let expected = song.duration
+        let importLimit = mode == .prefetch ? 1 : 3
+
+        var lanes: [PlaybackRaceLane] = []
+
+        if song.platform == .netease || song.platform == .kugou {
+            lanes.append(PlaybackRaceLane(name: "direct", maxPriority: .direct) {
+                guard let audio = await native(song, quality, ledger, expectedDuration: expected,
+                                               skipProbe: false, isEpochCurrent: isEpochCurrent) else {
+                    return nil
                 }
-                return .finished(imported, imported, audio)
-            }
-            group.addTask {
-                let result = await crossPlatform(song, quality, scripts, attempts)
-                return .finished(.exact, result?.0 ?? .alternate, result?.1)
-            }
-            group.addTask {
-                try? await Task.sleep(for: .seconds(3))
-                return .timer
-            }
-            var pending = directPending ? 3 : 2
-            var exactPending = imported == .exact ? 2 : 1
-            var best: (PlaybackPriority, ResolvedAudio)?
-            var elapsedMS = 0
-            var gdStarted = !GdMusic.isEnabled
-            var elapsed = false
-            while !Task.isCancelled, let event = await group.next() {
-                switch event {
-                case .timer: elapsed = true
-                case .grace(let ms): elapsedMS = max(elapsedMS, ms)
-                case .gd(let audio):
-                    pending -= 1
-                    if best == nil, let audio { return audio }
-                case .finished(let lane, let priority, let audio):
-                    pending -= 1
-                    if lane == .direct { directPending = false }
-                    if lane == .exact { exactPending -= 1 }
-                    if let audio {
-                        if best == nil {
-                            for ms in [400, 650] {
-                                group.addTask {
-                                    try? await Task.sleep(for: .milliseconds(ms))
-                                    return .grace(ms)
-                                }
-                            }
-                        }
-                        if priority.rawValue < (best?.0.rawValue ?? Int.max) { best = (priority, audio) }
-                    }
-                }
-                if let best {
-                    if !best.0.shouldWait(directPending: directPending, exactPending: exactPending > 0,
-                                          elapsedMS: elapsedMS) { return best.1 }
-                    continue
-                }
-                switch RaceDecision.next(remaining: pending, elapsed: elapsed, gdStarted: gdStarted) {
-                case .exhausted: return nil
-                case .startGD:
-                    gdStarted = true
-                    pending += 1
-                    group.addTask { .gd(await gd.resolve(song, excluding: attempts)) }
-                case .waitForResult: break
-                }
-            }
-            return nil
+                return (.direct, audio)
+            })
         }
+
+        let importedPriority: PlaybackPriority = song.platform == .netease ? .alternate : .exact
+        if !scripts.isEmpty {
+            lanes.append(PlaybackRaceLane(name: "import", maxPriority: importedPriority) {
+                guard let audio = await firstSuccess(scripts, limit: importLimit, resolve: {
+                    await scriptAudio($0, song, quality, ledger, cross: false,
+                                      expectedDuration: expected, isEpochCurrent: isEpochCurrent)
+                }) else {
+                    return nil
+                }
+                return (importedPriority, audio)
+            })
+        }
+
+        lanes.append(PlaybackRaceLane(name: "cross", maxPriority: .exact) {
+            await crossPlatform(
+                song,
+                quality,
+                scripts,
+                ledger,
+                mode: mode,
+                bypassNegativeCache: bypassNegativeCache,
+                isEpochCurrent: isEpochCurrent
+            )
+        })
+
+        // Prefetch skips GD fallback to preserve rate limits and avoid noisy background calls.
+        let gdFallback: (@Sendable () async -> ResolvedAudio?)?
+        if mode != .prefetch && GdMusic.isEnabled {
+            gdFallback = {
+                await gd.resolve(song, excluding: ledger.snapshot) { candidate in
+                    await validateCandidate(
+                        candidate,
+                        expectedDuration: expected,
+                        ledger: ledger,
+                        skipProbe: false,
+                        isEpochCurrent: isEpochCurrent
+                    )
+                }
+            }
+        } else {
+            gdFallback = nil
+        }
+
+        return await PlaybackRaceEngine.run(
+            lanes: lanes,
+            config: .init(),
+            gdFallback: gdFallback,
+            isEpochCurrent: isEpochCurrent
+        )
     }
 
     static func rank(_ song: Song, _ candidates: [Song]) -> [Song] {
@@ -504,15 +1277,30 @@ struct Resolver: Sendable {
         return ranked.sorted { $0.1 == $1.1 ? $0.2 < $1.2 : $0.1 > $1.1 }.prefix(3).map { Match(song: $0.0, exact: $0.1 == 3) }
     }
 
-    private func direct(_ song: Song, quality: String = "320k") async throws -> ResolvedAudio? {
+    private func direct(
+        _ song: Song,
+        quality: String = "320k",
+        expectedDuration: TimeInterval? = nil,
+        onPreviewRejected: () -> Void = {}
+    ) async throws -> ResolvedAudio? {
         let id = encoded(song.platformId)
         let targetQuality = AudioQuality.from(raw: quality)
+        let expected = expectedDuration ?? song.duration
+        let directSource: PlaybackSource? = song.platform == .bilibili
+            ? nil
+            : PlaybackSource(kind: .direct, platform: song.platform.sourceCode)
+
         func result(_ value: String, seconds: Double = 0) -> ResolvedAudio? {
-            if let expected = song.duration, expected >= 60, seconds > 0, seconds < expected * 0.6 {
+            if isPreviewDuration(expected: expected, actual: seconds > 0 ? seconds : nil) {
+                onPreviewRejected()
                 return nil
             }
             guard let url = playableURL(value) else { return nil }
-            return ResolvedAudio(url: url, sourceName: song.platform.displayName)
+            return ResolvedAudio(
+                url: url,
+                sourceName: song.platform.displayName,
+                playbackSource: directSource
+            )
         }
         switch song.platform {
         case .netease:
@@ -520,9 +1308,13 @@ struct Resolver: Sendable {
             let br = targetQuality.neteaseBitrate
             let root = try await search.get("https://music.163.com/api/song/enhance/player/url?ids=%5B\(id)%5D&br=\(br)",
                                             headers: ["Referer":"https://music.163.com/"], timeout: 5)
-            guard let item = root.rows("data").first, item.string("code") == "200",
-                  item["freeTrialInfo"] == nil || item["freeTrialInfo"] is NSNull,
-                  !["1", "true"].contains(item.string("isTrial").lowercased()) else { return nil }
+            guard let item = root.rows("data").first, item.string("code") == "200" else { return nil }
+            let hasTrialInfo = item["freeTrialInfo"] != nil && !(item["freeTrialInfo"] is NSNull)
+            let isTrialFlag = ["1", "true"].contains(item.string("isTrial").lowercased())
+            if hasTrialInfo || isTrialFlag {
+                onPreviewRejected()
+                return nil
+            }
             return result(item.string("url"), seconds: (Double(item.string("time")) ?? 0)/1000)
         case .bilibili:
             let view = try await search.get("https://api.bilibili.com/x/web-interface/view?bvid=" + id, headers: SearchClient.biliHeaders)
@@ -557,7 +1349,11 @@ struct Resolver: Sendable {
                 guard let hash = song.raw[field], !hash.isEmpty else { continue }
                 try Task.checkCancellation()
                 guard let root = try? await kugou(song, hash, type), root.string("status") == "1",
-                      ["","0"].contains(root.string("error_code")), root.string("is_free_part") != "1" else { continue }
+                      ["","0"].contains(root.string("error_code")) else { continue }
+                if root.string("is_free_part") == "1" {
+                    onPreviewRejected()
+                    continue
+                }
                 let time = Double(root.string("timeLength")) ?? Double(root.string("timelength")) ?? 0
                 var playable = [URL]()
                 for key in ["url","backup_url"] {
@@ -569,7 +1365,8 @@ struct Resolver: Sendable {
                 }
                 if let first = playable.first {
                     return ResolvedAudio(url: first, sourceName: song.platform.displayName,
-                                         backupURLs: Array(playable.dropFirst()))
+                                         backupURLs: Array(playable.dropFirst()),
+                                         playbackSource: directSource)
                 }
             }
             return nil

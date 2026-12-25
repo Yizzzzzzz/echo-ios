@@ -55,12 +55,73 @@ struct LxScript: Codable, Identifiable, Sendable {
     let text: String
     var enabled: Bool
     var sourceURL: String? = nil
+    var pinned: Bool = false
     var isEnabled: Bool { enabled }
     var version: String? { metadata("version") }
+
+    init(
+        id: UUID,
+        name: String,
+        text: String,
+        enabled: Bool,
+        sourceURL: String? = nil,
+        pinned: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.text = text
+        self.enabled = enabled
+        self.sourceURL = sourceURL
+        self.pinned = pinned
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, text, enabled, sourceURL, pinned
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        text = try container.decode(String.self, forKey: .text)
+        enabled = try container.decode(Bool.self, forKey: .enabled)
+        sourceURL = try container.decodeIfPresent(String.self, forKey: .sourceURL)
+        pinned = try container.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
+    }
 
     func metadata(_ field: String) -> String {
         guard let range = text.range(of: "@" + field + #"[ \t]+[^\r\n*]+"#, options: .regularExpression) else { return "" }
         return text[range].dropFirst(field.count + 1).trimmingCharacters(in: .whitespaces)
+    }
+}
+
+enum LxProbeSort {
+    /// Orders scripts by probe results:
+    /// - Returns `nil` when all probed sources failed (anti-miskill: preserve order & skip persist).
+    /// - Preserves manual pinned scripts at the front in their manual relative order.
+    /// - Sorts unpinned available scripts stably by ascending latency; failed/timeout/unprobed sink to bottom.
+    /// - Never auto-disables any script.
+    static func sortedScripts(
+        _ scripts: [LxScript],
+        results: [UUID: LxProbeResult]
+    ) -> [LxScript]? {
+        guard !scripts.isEmpty, !results.isEmpty else { return nil }
+        guard scripts.contains(where: { results[$0.id]?.latency != nil }) else { return nil }
+
+        let pinned = scripts.filter(\.pinned)
+        let unpinned = scripts.filter { !$0.pinned }
+        let availableUnpinned = unpinned
+            .enumerated()
+            .filter { results[$0.element.id]?.latency != nil }
+            .sorted { lhs, rhs in
+                let lms = results[lhs.element.id]?.latency ?? Int.max
+                let rms = results[rhs.element.id]?.latency ?? Int.max
+                if lms != rms { return lms < rms }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.element)
+        let failedOrUnprobedUnpinned = unpinned.filter { results[$0.id]?.latency == nil }
+        return pinned + availableUnpinned + failedOrUnprobedUnpinned
     }
 }
 
@@ -128,21 +189,26 @@ final class LxScriptStore: ObservableObject {
     private static let key = "echo.lx.scripts.v1"
     private static let handledDefaultsKey = "echo.lx.defaults.handled.v1"
     @Published private(set) var scripts: [LxScript]
+    private(set) var orderVersion: UInt64 = 0
+    private(set) var persistCount: Int = 0
+    private let userDefaults: UserDefaults
     private var handledDefaultURLs: Set<String>
     private var isSeedingDefaults = false
 
-    init() {
-        let data = UserDefaults.standard.data(forKey: Self.key) ?? Data()
+    init(userDefaults: UserDefaults = .standard) {
+        self.userDefaults = userDefaults
+        let data = userDefaults.data(forKey: Self.key) ?? Data()
         scripts = (try? JSONDecoder().decode([LxScript].self, from: data)) ?? []
-        handledDefaultURLs = Set(UserDefaults.standard.stringArray(forKey: Self.handledDefaultsKey) ?? [])
+        handledDefaultURLs = Set(userDefaults.stringArray(forKey: Self.handledDefaultsKey) ?? [])
     }
 
     private func persist() {
-        if let data = try? JSONEncoder().encode(scripts) { UserDefaults.standard.set(data, forKey: Self.key) }
+        persistCount += 1
+        if let data = try? JSONEncoder().encode(scripts) { userDefaults.set(data, forKey: Self.key) }
     }
 
     private func persistHandledDefaults() {
-        UserDefaults.standard.set(Array(handledDefaultURLs).sorted(), forKey: Self.handledDefaultsKey)
+        userDefaults.set(Array(handledDefaultURLs).sorted(), forKey: Self.handledDefaultsKey)
     }
 
     @discardableResult
@@ -199,6 +265,7 @@ final class LxScriptStore: ObservableObject {
             succeeded += 1
         }
         if succeeded > 0 {
+            orderVersion &+= 1
             persist()
             persistHandledDefaults()
         }
@@ -219,6 +286,7 @@ final class LxScriptStore: ObservableObject {
             sourceURL: normalizedURL
         )
         scripts.append(script)
+        orderVersion &+= 1
         if let normalizedURL, LxDefaultSources.isDefaultURL(normalizedURL) {
             handledDefaultURLs.insert(normalizedURL)
             persistHandledDefaults()
@@ -310,6 +378,7 @@ final class LxScriptStore: ObservableObject {
         }
 
         if importedCount > 0 {
+            orderVersion &+= 1
             persist()
         }
         if handledChanged {
@@ -325,18 +394,44 @@ final class LxScriptStore: ObservableObject {
     func setEnabled(id: UUID, enabled: Bool) {
         guard let i = scripts.firstIndex(where: { $0.id == id }) else { return }
         scripts[i].enabled = enabled
+        orderVersion &+= 1
         persist()
     }
 
-    func sortByProbe(_ results: [UUID: LxProbeResult]) {
-        // Swift 稳定排序：同耗时、失败或本轮新增的源保持原相对顺序。
-        let ordered = scripts.sorted { left, right in
-            let lhs = results[left.id]?.latency ?? Int.max
-            let rhs = results[right.id]?.latency ?? Int.max
-            return lhs < rhs
+    @discardableResult
+    func sortByProbe(_ results: [UUID: LxProbeResult], expectedOrderVersion: UInt64? = nil) -> Bool {
+        if let expected = expectedOrderVersion, orderVersion != expected {
+            return false
         }
-        guard ordered.map(\.id) != scripts.map(\.id) else { return }
+        guard let ordered = LxProbeSort.sortedScripts(scripts, results: results) else {
+            return false
+        }
+        guard ordered.map(\.id) != scripts.map(\.id) else {
+            return false
+        }
         scripts = ordered
+        orderVersion &+= 1
+        persist()
+        return true
+    }
+
+    func pinToTop(id: UUID) {
+        guard let index = scripts.firstIndex(where: { $0.id == id }) else { return }
+        var source = scripts.remove(at: index)
+        source.pinned = true
+        scripts.insert(source, at: 0)
+        orderVersion &+= 1
+        persist()
+    }
+
+    func setPinned(id: UUID, pinned: Bool) {
+        guard let index = scripts.firstIndex(where: { $0.id == id }) else { return }
+        guard scripts[index].pinned != pinned else { return }
+        var source = scripts.remove(at: index)
+        source.pinned = pinned
+        let insertIndex = scripts.prefix(while: \.pinned).count
+        scripts.insert(source, at: insertIndex)
+        orderVersion &+= 1
         persist()
     }
 
@@ -345,6 +440,7 @@ final class LxScriptStore: ObservableObject {
               scripts.indices.contains(destination), destination != index else { return }
         let source = scripts.remove(at: index)
         scripts.insert(source, at: destination)
+        orderVersion &+= 1
         persist()
     }
 
@@ -355,7 +451,11 @@ final class LxScriptStore: ObservableObject {
             handledDefaultURLs.insert(url)
             persistHandledDefaults()
         }
+        let before = scripts.count
         scripts.removeAll { $0.id == id }
+        if scripts.count != before {
+            orderVersion &+= 1
+        }
         persist()
     }
 }
@@ -372,14 +472,152 @@ enum LxProbeResult: Sendable, Equatable {
     }
 }
 
+private final class LockedProbeResults: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [UUID: LxProbeResult] = [:]
+
+    func set(_ id: UUID, _ result: LxProbeResult) {
+        lock.withLock { values[id] = result }
+    }
+
+    func snapshot() -> [UUID: LxProbeResult] {
+        lock.withLock { values }
+    }
+}
+
+/// Coordinates startup auto health-check and manual probe with a shared mutex.
+@MainActor
+final class LxProbeCoordinator: ObservableObject {
+    static let shared = LxProbeCoordinator()
+
+    typealias ProbeRunner = @Sendable (
+        [LxScript],
+        Int,
+        (@Sendable () async -> Void)?,
+        @escaping @MainActor @Sendable (UUID, LxProbeResult) -> Void
+    ) async -> Void
+
+    @Published private(set) var isProbing = false
+    @Published private(set) var results: [UUID: LxProbeResult] = [:]
+    @Published private(set) var summary = ""
+
+    private let store: LxScriptStore
+    private let isOnline: @MainActor () -> Bool
+    private let yieldToPlayback: @Sendable () async -> Void
+    private let runner: ProbeRunner
+
+    private var activeTask: Task<[UUID: LxProbeResult], Never>?
+    private var hasRunStartupProbe = false
+
+    init(
+        store: LxScriptStore? = nil,
+        isOnline: @escaping @MainActor () -> Bool = { NetworkPathObserver.shared.isConnected },
+        yieldToPlayback: @escaping @Sendable () async -> Void = { await PlaybackActivityGate.shared.waitUntilIdle() },
+        runner: @escaping ProbeRunner = { scripts, concurrency, beforeEach, onResult in
+            await LxScriptEngine.probeAll(
+                scripts,
+                maxConcurrency: concurrency,
+                beforeEach: beforeEach,
+                onResult: onResult
+            )
+        }
+    ) {
+        self.store = store ?? .shared
+        self.isOnline = isOnline
+        self.yieldToPlayback = yieldToPlayback
+        self.runner = runner
+    }
+
+    @discardableResult
+    func probeOnStartupIfNeeded() async -> [UUID: LxProbeResult] {
+        guard !hasRunStartupProbe else { return results }
+        hasRunStartupProbe = true
+        guard isOnline() else {
+            LogStore.shared.log("当前离线，跳过启动自动音源探活", level: .info, category: "LX")
+            return [:]
+        }
+        guard !store.scripts.isEmpty else { return [:] }
+        return await startOrJoin(concurrency: 2, yieldForPlayback: true, isStartup: true)
+    }
+
+    @discardableResult
+    func probeManually() async -> [UUID: LxProbeResult] {
+        guard !store.scripts.isEmpty else { return [:] }
+        return await startOrJoin(concurrency: 4, yieldForPlayback: false, isStartup: false)
+    }
+
+    private func startOrJoin(
+        concurrency: Int,
+        yieldForPlayback: Bool,
+        isStartup: Bool
+    ) async -> [UUID: LxProbeResult] {
+        if let existing = activeTask {
+            return await existing.value
+        }
+
+        // Disabled scripts must not execute arbitrary JS or HTTP on app launch.
+        let snapshot = isStartup ? store.scripts.filter(\.enabled) : store.scripts
+        guard !snapshot.isEmpty else { return [:] }
+        let startOrderVersion = store.orderVersion
+        isProbing = true
+        results = [:]
+        summary = isStartup ? "正在后台探活音源…" : ""
+
+        let beforeEach: (@Sendable () async -> Void)? = yieldForPlayback ? yieldToPlayback : nil
+        let runner = self.runner
+        let priority: TaskPriority = isStartup ? .utility : .userInitiated
+        let collected = LockedProbeResults()
+
+        let task = Task<[UUID: LxProbeResult], Never>(priority: priority) { [weak self] in
+            await runner(snapshot, concurrency, beforeEach) { [weak self] id, result in
+                collected.set(id, result)
+                self?.results[id] = result
+            }
+            let finalResults = collected.snapshot()
+            if let self {
+                let available = finalResults.values.filter { $0.latency != nil }.count
+                if available > 0 {
+                    let reordered = self.store.sortByProbe(
+                        finalResults,
+                        expectedOrderVersion: startOrderVersion
+                    )
+                    self.summary = reordered
+                        ? "探活完成：可用 \(available) / \(finalResults.count)，已按延迟排序"
+                        : "探活完成：可用 \(available) / \(finalResults.count)"
+                } else {
+                    self.summary = "探活完成：可用 0 / \(finalResults.count)（保留原有顺序）"
+                }
+                if isStartup {
+                    LogStore.shared.log(
+                        "启动自动音源探活完成：可用 \(available) / \(finalResults.count)",
+                        level: .info,
+                        category: "LX"
+                    )
+                }
+                self.isProbing = false
+                self.activeTask = nil
+            }
+            return finalResults
+        }
+        activeTask = task
+        return await task.value
+    }
+}
+
 struct LxScriptEngine: Sendable {
     static func probeAll(
         _ scripts: [LxScript],
+        maxConcurrency: Int = 4,
+        beforeEach: (@Sendable () async -> Void)? = nil,
         onResult: @escaping @MainActor @Sendable (UUID, LxProbeResult) -> Void
     ) async {
         let _: [Void] = await LxScriptBatchImporter.runBoundedConcurrent(
-            items: scripts, maxConcurrency: 4,
+            items: scripts, maxConcurrency: max(1, maxConcurrency),
             operation: { script in
+                guard !Task.isCancelled else { return }
+                if let beforeEach {
+                    await beforeEach()
+                }
                 guard !Task.isCancelled else { return }
                 await onResult(script.id, .checking)
                 let result = await probe(script)
@@ -543,7 +781,8 @@ private final class ScriptRuntime: @unchecked Sendable {
     private var stopped = false
     private var evaluating = false
     private var scriptID: UUID?
-    private let session = URLSession(configuration: .ephemeral)
+    // Owned exclusively by this one-shot runtime. Only access under lock.
+    private var session: URLSession?
 
     private let probing: Bool
     private let executionGuard: ScriptExecutionGuard
@@ -575,8 +814,10 @@ private final class ScriptRuntime: @unchecked Sendable {
         if timedOut && wasEvaluating, let id {
             executionGuard.markStuck(id)
         }
+        let retiringSession = session
+        session = nil
         lock.unlock()
-        session.invalidateAndCancel()
+        retiringSession?.invalidateAndCancel()
         queue.async { [self] in context = nil }
         reply?.resume(returning: probing && timedOut ? "timeout" : value)
     }
@@ -587,14 +828,10 @@ private final class ScriptRuntime: @unchecked Sendable {
             finish("")
             return
         }
-        let newContext: JSContext? = JSContext()
-        guard !lock.withLock({ stopped }), let js = newContext else { finish(""); return }
+        guard beginEvaluation() else { return }
+        defer { endEvaluation() }
+        guard let js = JSContext() else { finish(""); return }
         context = js
-        lock.withLock { evaluating = true }
-        defer {
-            lock.withLock { evaluating = false }
-            executionGuard.clearStuck(script.id)
-        }
         let scriptName = script.name
         js.exceptionHandler = { [weak self] _, exception in
             let message = exception?.toString() ?? "Unknown JS exception"
@@ -661,15 +898,24 @@ private final class ScriptRuntime: @unchecked Sendable {
         if js.exception != nil { finish("") }
     }
 
-    private func deliver(_ id: Int32, _ body: String, _ ok: Bool) {
-        guard !lock.withLock({ stopped }), let js = context else { return }
-        if probing { lock.withLock { evaluating = true } }
-        defer {
-            if probing {
-                lock.withLock { evaluating = false }
-                if let id = scriptID { executionGuard.clearStuck(id) }
-            }
+    private func beginEvaluation() -> Bool {
+        lock.withLock {
+            guard !stopped else { return false }
+            evaluating = true
+            return true
         }
+    }
+
+    private func endEvaluation() {
+        lock.withLock {
+            evaluating = false
+            if let id = scriptID { executionGuard.clearStuck(id) }
+        }
+    }
+
+    private func deliver(_ id: Int32, _ body: String, _ ok: Bool) {
+        guard let js = context, beginEvaluation() else { return }
+        defer { endEvaluation() }
         js.objectForKeyedSubscript("__deliver")?.call(withArguments: [id, body, ok])
         if js.exception != nil { finish("") }
         else if let probeValue { finish(probeValue) }
@@ -701,7 +947,7 @@ private final class ScriptRuntime: @unchecked Sendable {
                 else { request.httpBody = try? JSONSerialization.data(withJSONObject: body, options: .fragmentsAllowed) }
             }
         }
-        session.dataTask(with: request) { [weak self] data, response, error in
+        let completion: @Sendable (Data?, URLResponse?, Error?) -> Void = { [weak self] data, response, error in
             guard let self, !self.lock.withLock({ self.stopped }) else { return }
             var message = error?.localizedDescription ?? "HTTP failure"
             var ok = false
@@ -720,7 +966,15 @@ private final class ScriptRuntime: @unchecked Sendable {
                 }
             }
             self.queue.async { [weak self, message, ok] in self?.deliver(id, message, ok) }
-        }.resume()
+        }
+        // finish() can run during JSON parsing or header construction. Check again
+        // and submit atomically with respect to detaching the session in finish().
+        lock.withLock {
+            guard !stopped else { return }
+            let active = session ?? URLSession(configuration: .ephemeral)
+            session = active
+            active.dataTask(with: request, completionHandler: completion).resume()
+        }
     }
 
     // Adapted from Echo Android LxShim.kt (GPL-3.0).

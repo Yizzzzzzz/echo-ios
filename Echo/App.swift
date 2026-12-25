@@ -15,6 +15,7 @@ struct EchoApp: App {
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
     @State private var didRunAutoUpdateCheck = false
+    @State private var didRunStartupSourceBootstrap = false
     @State private var availableUpdate: UpdateReleaseInfo?
 
     private var currentCoverURL: URL? {
@@ -48,7 +49,13 @@ struct EchoApp: App {
                 if !safeModeManager.shouldEnterSafeMode {
                     safeModeManager.markLaunchHealthy()
                     LogStore.shared.log("Echo 启动完成", level: .info, category: "App")
-                    Task { await LxScriptStore.shared.ensureDefaultSources() }
+                    if !didRunStartupSourceBootstrap {
+                        didRunStartupSourceBootstrap = true
+                        Task(priority: .utility) {
+                            await LxScriptStore.shared.ensureDefaultSources()
+                            await LxProbeCoordinator.shared.probeOnStartupIfNeeded()
+                        }
+                    }
                     runAutoUpdateCheckIfNeeded()
                     CloudSyncAutoSync.shared.syncIfConfigured(library: libraryStore)
                 }
@@ -159,10 +166,10 @@ private struct MainTabView: View {
     @State private var token = 0
     @State private var miniAnchor: HeroCoverFrame?
     @State private var playerAnchors: [HeroAnchorID: HeroCoverFrame] = [:]
-    @State private var collapseAnchor: HeroAnchorID = .large
+    @State private var collapseAnchor: HeroAnchorID? = .large
     @State private var heroFrom: HeroCoverFrame?
     @State private var heroTo: HeroCoverFrame?
-    @State private var fadeOnly = false
+    @State private var useHeroCover = false
 
     private var transitioning: Bool { phase == .expanding || phase == .collapsing || phase == .restoring }
     private var heroActive: Bool { phase != .collapsed && phase != .expanded }
@@ -223,8 +230,10 @@ private struct MainTabView: View {
                 progress = 0
                 miniAnchor = nil
                 playerAnchors = [:]
+                collapseAnchor = .large
                 heroFrom = nil
                 heroTo = nil
+                useHeroCover = false
             }
         }
         .fullScreenCover(isPresented: Binding(
@@ -281,12 +290,12 @@ private struct MainTabView: View {
 
     private var playerLayer: some View {
         AnimatableProgressReader(progress: progress) { p in
-            let awaitingExpandAnchor = phase == .expanding && heroTo == nil && !fadeOnly
+            let awaitingExpandAnchor = phase == .expanding && heroTo == nil && useHeroCover
             let currentPresentation: PlayerPresentation = heroActive
                 ? PlayerPresentation(
                     progress: p,
                     reduceMotion: reduceMotion,
-                    useHeroCover: !fadeOnly,
+                    useHeroCover: useHeroCover,
                     isTransitioning: transitioning,
                     isInteractiveDismiss: phase == .draggingCollapse,
                     suppressSurfaceTransform: awaitingExpandAnchor
@@ -306,7 +315,7 @@ private struct MainTabView: View {
                 if transitioning {
                     Color.clear.ignoresSafeArea().contentShape(Rectangle()).onTapGesture {}
                 }
-                if heroActive, !fadeOnly, let heroFrom, let heroTo, let song = player.currentSong {
+                if heroActive, useHeroCover, let heroFrom, let heroTo, let song = player.currentSong {
                     HeroCoverOverlay(url: library.displaySong(song).coverURL, from: heroFrom, to: heroTo, progress: p)
                 }
             }
@@ -315,12 +324,12 @@ private struct MainTabView: View {
             if phase == .expanded || (phase == .expanding && heroTo == nil) {
                 playerAnchors = anchors
             }
-            if phase == .expanding, heroTo == nil, let large = anchors[.large] {
+            if phase == .expanding, heroTo == nil, useHeroCover, let large = anchors[.large] {
                 startExpansion(destination: large)
             }
         }
         .onAppear {
-            if fadeOnly { startExpansion(destination: nil) }
+            if !useHeroCover { startExpansion(destination: nil) }
         }
     }
 
@@ -331,7 +340,7 @@ private struct MainTabView: View {
         heroFrom = miniAnchor
         heroTo = nil
         collapseAnchor = .large
-        fadeOnly = reduceMotion || heroFrom == nil
+        useHeroCover = !reduceMotion && heroFrom != nil
         phase = .expanding
 
         Task { @MainActor in
@@ -345,7 +354,7 @@ private struct MainTabView: View {
         // 目标进度一经写入，后续布局回报和超时任务都不能重复启动。
         guard phase == .expanding, progress == 0 else { return }
         heroTo = destination
-        fadeOnly = fadeOnly || destination == nil
+        useHeroCover = useHeroCover && destination != nil
         animatePlayer(expanding: true)
     }
 
@@ -353,8 +362,8 @@ private struct MainTabView: View {
         guard phase == .expanded else { return }
         token += 1
         heroFrom = miniAnchor
-        heroTo = playerAnchors[collapseAnchor]
-        fadeOnly = reduceMotion || heroFrom == nil || heroTo == nil
+        heroTo = collapseAnchor.flatMap { playerAnchors[$0] }
+        useHeroCover = !reduceMotion && heroFrom != nil && heroTo != nil
         phase = .collapsing
         animatePlayer(expanding: false)
     }
@@ -365,8 +374,8 @@ private struct MainTabView: View {
             guard player.currentSong != nil else { return }
             token += 1
             heroFrom = miniAnchor
-            heroTo = playerAnchors[collapseAnchor]
-            fadeOnly = reduceMotion || heroFrom == nil || heroTo == nil
+            heroTo = collapseAnchor.flatMap { playerAnchors[$0] }
+            useHeroCover = !reduceMotion && heroFrom != nil && heroTo != nil
             phase = .draggingCollapse
         }
         guard phase == .draggingCollapse else { return }
@@ -391,15 +400,14 @@ private struct MainTabView: View {
             phase = commit ? .collapsed : .expanded
             heroFrom = nil
             heroTo = nil
+            useHeroCover = false
             if commit { playerAnchors = [:] }
             return
         }
         phase = commit ? .collapsing : .restoring
-        let animation: Animation = fadeOnly
-            ? .easeInOut(duration: 0.22)
-            : (commit
-                ? .spring(response: 0.36, dampingFraction: 0.86)
-                : .spring(response: 0.32, dampingFraction: 0.90))
+        let animation = commit
+            ? PlayerTransitionCurves.collapse(reduceMotion: reduceMotion)
+            : PlayerTransitionCurves.restore(reduceMotion: reduceMotion)
         withAnimation(animation, completionCriteria: .logicallyComplete) {
             progress = target
         } completion: {
@@ -407,15 +415,16 @@ private struct MainTabView: View {
             phase = commit ? .collapsed : .expanded
             heroFrom = nil
             heroTo = nil
+            useHeroCover = false
             if commit { playerAnchors = [:] }
         }
     }
 
     private func animatePlayer(expanding: Bool) {
         let request = token
-        let animation: Animation = fadeOnly
-            ? .easeInOut(duration: 0.22)
-            : .spring(response: expanding ? 0.42 : 0.36, dampingFraction: 0.86)
+        let animation = expanding
+            ? PlayerTransitionCurves.expand(reduceMotion: reduceMotion)
+            : PlayerTransitionCurves.collapse(reduceMotion: reduceMotion)
         withAnimation(animation, completionCriteria: .logicallyComplete) {
             progress = expanding ? 1 : 0
         } completion: {
@@ -423,6 +432,7 @@ private struct MainTabView: View {
             phase = expanding ? .expanded : .collapsed
             heroFrom = nil
             heroTo = nil
+            useHeroCover = false
             if !expanding { playerAnchors = [:] }
         }
     }
@@ -431,9 +441,9 @@ private struct MainTabView: View {
     private func miniPlayer(tab: Int? = nil, accessory: Bool = false) -> some View {
         let active = tab == nil || tab == selectedTab
         return AnimatableProgressReader(progress: progress) { p in
-            let visible = phase == .collapsed || (phase == .expanding && heroTo == nil && !fadeOnly)
+            let visible = phase == .collapsed || (phase == .expanding && heroTo == nil && useHeroCover)
             MiniPlayerBar(
-                coverOpacity: visible ? 1 : (fadeOnly ? 1 - p : 0),
+                coverOpacity: visible ? 1 : (useHeroCover ? 0 : 1 - p),
                 isAnchorActive: active,
                 inBottomAccessory: accessory,
                 onExpand: expand

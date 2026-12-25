@@ -44,6 +44,15 @@ struct DownloadsView: View {
     var body: some View {
         List {
             Section {
+                PlayAllButton(
+                    songs: filteredDownloaded.map(\.song),
+                    style: .bar,
+                    isDisabled: isSelecting,
+                    accessibilityLabelText: "播放全部已下载歌曲"
+                )
+            }
+
+            Section {
                 LabeledContent("已下载歌曲", value: "\(downloads.downloadedItems.count) 首")
                 LabeledContent("占用空间", value: ByteCountFormatter.string(fromByteCount: downloads.totalDownloadedSize, countStyle: .file))
                 NavigationLink("下载音质") { QualitySettingsView() }

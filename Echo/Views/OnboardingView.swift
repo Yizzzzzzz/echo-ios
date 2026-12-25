@@ -4,6 +4,7 @@ import SwiftUI
 struct OnboardingView: View {
     var onFinish: () -> Void
     @EnvironmentObject private var theme: ThemeManager
+    @ObservedObject private var coverColor = CoverColorStore.shared
     @State private var page = 0
 
     var body: some View {
@@ -129,10 +130,13 @@ struct OnboardingView: View {
 
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 12)], spacing: 12) {
                 ForEach(EchoTheme.allCases) { item in
-                    let selected = theme.current == item
+                    let selected = ThemePresetSelection.isPlatformThemeSelected(
+                        item, current: theme.current, useCustomSeedColor: theme.useCustomSeedColor,
+                        coverColorEnabled: coverColor.isEnabled
+                    )
                     Button {
                         withAnimation(.easeInOut(duration: 0.2)) {
-                            theme.current = item
+                            ThemePresetSelection.selectPlatformTheme(item, theme: theme, coverColor: coverColor)
                         }
                     } label: {
                         VStack(spacing: 8) {

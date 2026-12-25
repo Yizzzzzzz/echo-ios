@@ -3,14 +3,12 @@ import SwiftUI
 @MainActor
 struct AudioSourcesView: View {
     @ObservedObject private var store = LxScriptStore.shared
+    @ObservedObject private var probeCoordinator = LxProbeCoordinator.shared
     @EnvironmentObject private var theme: ThemeManager
     @State private var gd = GdMusic.isEnabled
     @State private var mode: SourceImport?
     @State private var deleting: LxScript?
     @State private var inspecting: LxScript?
-    @State private var probing = false
-    @State private var results: [UUID: LxProbeResult] = [:]
-    @State private var summary = ""
 
     var body: some View {
         List {
@@ -21,10 +19,12 @@ struct AudioSourcesView: View {
                     Button("粘贴脚本") { mode = .paste }
                     Button("链接导入") { mode = .url }
                     Button("批量导入链接") { mode = .batch }
-                    Button(probing ? "探活中…" : "一键探活") { probing = true }
-                        .disabled(probing || store.scripts.isEmpty)
+                    Button(probeCoordinator.isProbing ? "探活中…" : "一键探活") {
+                        Task { await probeCoordinator.probeManually() }
+                    }
+                    .disabled(probeCoordinator.isProbing || store.scripts.isEmpty)
                 }.buttonStyle(.echoBorderlessCapsule)
-                Text(summary.isEmpty ? "仅检查脚本初始化，探活完成后按可用性和延迟排序并保存。" : summary)
+                Text(probeCoordinator.summary.isEmpty ? "仅检查脚本初始化，探活完成后按可用性和延迟排序并保存（置顶顺序保留）。" : probeCoordinator.summary)
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section {
@@ -46,11 +46,18 @@ struct AudioSourcesView: View {
                         Text("#\(index + 1)").font(.caption)
                         Toggle(isOn: Binding(get: { script.enabled }, set: { store.setEnabled(id: script.id, enabled: $0) })) {
                             VStack(alignment: .leading) {
-                                Text(script.name).lineLimit(1)
+                                HStack(spacing: 4) {
+                                    if script.pinned {
+                                        Image(systemName: "pin.fill")
+                                            .font(.caption2)
+                                            .foregroundStyle(theme.accentColor)
+                                    }
+                                    Text(script.name).lineLimit(1)
+                                }
                                 if let version = script.version, !version.isEmpty {
                                     Text(version).font(.caption).foregroundStyle(.secondary)
                                 }
-                                if let result = results[script.id] {
+                                if let result = probeCoordinator.results[script.id] {
                                     ProbeLine(result: result)
                                 }
                             }
@@ -58,7 +65,11 @@ struct AudioSourcesView: View {
                         Menu {
                             Button("查看详情") { inspecting = script }
                             Divider()
-                            Button("置顶音源") { store.move(id: script.id, to: 0) }.disabled(index == 0)
+                            if script.pinned {
+                                Button("取消置顶") { store.setPinned(id: script.id, pinned: false) }
+                            } else {
+                                Button("置顶音源") { store.pinToTop(id: script.id) }
+                            }
                             Button("前移") { store.move(id: script.id, to: index - 1) }.disabled(index == 0)
                             Button("后移") { store.move(id: script.id, to: index + 1) }.disabled(index + 1 >= store.scripts.count)
                             Button("删除音源", role: .destructive) { deleting = script }
@@ -69,9 +80,6 @@ struct AudioSourcesView: View {
         }
         .listStyle(.insetGrouped)
         .navigationTitle("自定义音源").navigationBarTitleDisplayMode(.inline)
-        .task(id: probing) {
-            if probing { await probeAll() }
-        }
         .sheet(item: $mode) { SourceImportSheet(mode: $0) }
         .sheet(item: $inspecting) { ScriptDetailSheet(script: $0) }
         .alert("删除自定义音源", isPresented: Binding(
@@ -81,29 +89,6 @@ struct AudioSourcesView: View {
             Button("删除", role: .destructive) { store.delete(id: source.id) }
         } message: { source in
             Text("确定要删除「\(source.name)」吗？删除后将无法恢复，需要重新导入。")
-        }
-    }
-
-    private func recordResult(_ id: UUID, _ result: LxProbeResult) {
-        results[id] = result
-    }
-
-    private func probeAll() async {
-        defer { probing = false }
-        results = [:]
-        summary = ""
-        await LxScriptEngine.probeAll(store.scripts) { id, result in
-            self.recordResult(id, result)
-        }
-        guard !Task.isCancelled else {
-            results = [:]
-            return
-        }
-        let available = results.values.filter { $0.latency != nil }.count
-        summary = "探活完成：可用 \(available) / \(results.count)"
-        if available > 0 {
-            store.sortByProbe(results)
-            summary += "，已按延迟排序"
         }
     }
 }

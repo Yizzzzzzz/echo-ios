@@ -205,7 +205,7 @@ enum FloatingLyricsColorPreset: String, CaseIterable, Identifiable {
 
 // MARK: - 080 / 082 Lyric Source & Default Offset
 
-enum LyricSourcePreference: String, CaseIterable, Identifiable, Sendable {
+enum LyricSourcePreference: String, CaseIterable, Codable, Identifiable, Sendable {
     case auto
     case netease
     case kugou
@@ -240,7 +240,7 @@ enum LyricSourcePreference: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-enum LyricOffsetSourceKey: String, CaseIterable, Identifiable, Sendable {
+enum LyricOffsetSourceKey: String, CaseIterable, Codable, Identifiable, Sendable {
     case netease
     case kugou
     case qq
@@ -258,6 +258,17 @@ enum LyricOffsetSourceKey: String, CaseIterable, Identifiable, Sendable {
         case .lrclib: return "LRCLIB"
         case .amll: return "AMLL"
         case .bilibili: return "B站字幕"
+        }
+    }
+
+    var preferenceSource: LyricSourcePreference? {
+        switch self {
+        case .netease: return .netease
+        case .kugou: return .kugou
+        case .qq: return .qq
+        case .lrclib: return .lrclib
+        case .amll: return .amll
+        case .bilibili: return nil
         }
     }
 }

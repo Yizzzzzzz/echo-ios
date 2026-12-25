@@ -15,6 +15,30 @@ enum Platform: String, CaseIterable, Codable, Identifiable {
     }
     /// Android search order: 酷狗/酷我/网易云/哔哩哔哩/咪咕, others after.
     static let searchOrder: [Platform] = [.kugou, .kuwo, .netease, .bilibili, .migu, .qq]
+
+    /// Platform source code matching LX scripts & Android PlaybackSources.kt.
+    var sourceCode: String {
+        switch self {
+        case .kugou: return "kg"
+        case .kuwo: return "kw"
+        case .netease: return "wy"
+        case .bilibili: return "bilibili"
+        case .migu: return "mg"
+        case .qq: return "tx"
+        }
+    }
+
+    static func from(sourceCode: String) -> Platform? {
+        switch sourceCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "kg", "kugou": return .kugou
+        case "kw", "kuwo": return .kuwo
+        case "wy", "netease": return .netease
+        case "bilibili", "bili": return .bilibili
+        case "mg", "migu": return .migu
+        case "tx", "qq": return .qq
+        default: return nil
+        }
+    }
 }
 
 struct Song: Identifiable, Codable, Equatable, Hashable {
@@ -85,22 +109,113 @@ struct Song: Identifiable, Codable, Equatable, Hashable {
     }
 }
 
+enum PlaybackSourceKind: String, Codable, Hashable, Sendable {
+    case direct
+    case imported = "import"
+    case cross
+    case gd
+}
+
+struct PlaybackSource: Codable, Hashable, Sendable {
+    let kind: PlaybackSourceKind
+    let platform: String
+    let trackId: String
+
+    init(kind: PlaybackSourceKind, platform: String = "", trackId: String = "") {
+        self.kind = kind
+        self.platform = platform
+        self.trackId = trackId
+    }
+
+    var isPinnable: Bool {
+        kind != .gd
+    }
+
+    var targetPlatform: Platform? {
+        Platform.from(sourceCode: platform)
+    }
+
+    func encodeString() -> String {
+        "1:\(kind.rawValue):\(platform):\(trackId)"
+    }
+
+    static func decodeString(_ raw: String?) -> PlaybackSource? {
+        guard let raw else { return nil }
+        let parts = raw.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+        guard parts.count == 4, parts[0] == "1" else { return nil }
+        let kindRaw = parts[1]
+        let platform = parts[2]
+        let track = parts[3]
+        guard let kind = PlaybackSourceKind(rawValue: kindRaw), kind != .gd else { return nil }
+        guard ["tx", "kg", "kw", "wy", "mg"].contains(platform) else { return nil }
+        switch kind {
+        case .cross:
+            if !track.isEmpty {
+                guard track.range(of: #"^[A-Za-z0-9_.\-]{1,256}$"#, options: .regularExpression) != nil else {
+                    return nil
+                }
+            }
+        case .direct:
+            guard track.isEmpty else { return nil }
+        case .imported:
+            guard track.isEmpty else { return nil }
+        case .gd:
+            return nil
+        }
+        return PlaybackSource(kind: kind, platform: platform, trackId: track)
+    }
+}
+
+extension URL {
+    var isAudioPlaylist: Bool {
+        ["m3u8", "m3u"].contains(pathExtension.lowercased())
+    }
+}
+
 struct ResolvedAudio: Sendable {
     var candidateID: String?
+    // Only set on the winner of the isolated automatic pin attempt.
+    var attemptedPin: PlaybackSource?
     let url: URL
     let sourceName: String
     let headers: [String: String]
     let backupURLs: [URL]
+    private(set) var playbackSource: PlaybackSource?
+    private(set) var probedDuration: TimeInterval?
 
     init(
         url: URL,
         sourceName: String,
         headers: [String: String] = [:],
-        backupURLs: [URL] = []
+        backupURLs: [URL] = [],
+        playbackSource: PlaybackSource? = nil,
+        probedDuration: TimeInterval? = nil
     ) {
         self.url = url
         self.sourceName = sourceName
         self.headers = headers
         self.backupURLs = backupURLs
+        self.playbackSource = playbackSource
+        self.probedDuration = probedDuration
+    }
+
+    func withSource(_ source: PlaybackSource?) -> ResolvedAudio {
+        var copy = self
+        copy.playbackSource = source
+        return copy
+    }
+
+    func withProbedDuration(_ duration: TimeInterval?) -> ResolvedAudio {
+        var copy = self
+        copy.probedDuration = duration
+        return copy
+    }
+
+    func replacingURL(_ url: URL, backups: [URL]) -> ResolvedAudio {
+        var copy = ResolvedAudio(url: url, sourceName: sourceName, headers: headers,
+                                 backupURLs: backups, playbackSource: playbackSource)
+        copy.candidateID = candidateID
+        copy.attemptedPin = attemptedPin
+        return copy
     }
 }

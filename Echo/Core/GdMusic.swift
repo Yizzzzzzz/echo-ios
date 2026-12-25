@@ -87,10 +87,18 @@ actor GdMusic {
         let data = try await request(["types":"url", "source":source, "id":selected, "br":"320"])
         guard let result = try JSONSerialization.jsonObject(with: data) as? JSONObject,
               let url = playableURL(result.string("url")) else { return nil }
-        return ResolvedAudio(url: url, sourceName: "GD音乐台")
+        return ResolvedAudio(
+            url: url,
+            sourceName: "GD音乐台",
+            playbackSource: PlaybackSource(kind: .gd, platform: source, trackId: selected)
+        )
     }
 
-    func resolve(_ song: Song, excluding attempts: PlaybackAttempts = .init()) async -> ResolvedAudio? {
+    func resolve(
+        _ song: Song,
+        excluding attempts: PlaybackAttempts = .init(),
+        validator: (@Sendable (ResolvedAudio) async -> ResolvedAudio?)? = nil
+    ) async -> ResolvedAudio? {
         guard enabled, !song.title.isEmpty, !song.artist.isEmpty else { return nil }
         return await withTaskGroup(of: ResolvedAudio?.self) { group in
             defer { group.cancelAll() }
@@ -99,7 +107,15 @@ actor GdMusic {
                 let id = "gd:" + source
                 guard !attempts.candidates.contains(id) else { continue }
                 remaining += 1
-                group.addTask { attempts.accept(try? await self.lookup(song, source), id: id) }
+                group.addTask {
+                    guard let accepted = attempts.accept(try? await self.lookup(song, source), id: id) else {
+                        return nil
+                    }
+                    if let validator {
+                        return await validator(accepted)
+                    }
+                    return accepted
+                }
             }
             guard remaining > 0 else { return nil }
             let deadline = ContinuousClock.now.advanced(by: .seconds(8))

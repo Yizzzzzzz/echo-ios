@@ -1,6 +1,12 @@
 import SwiftUI
 
-private struct SettingsEntrySpec: Identifiable {
+struct SettingsEntrySpec: Identifiable {
+    static let autoSkipKeywords = ["自动跳过", "播放时自动跳过不喜欢", "播放失败时自动跳过"]
+    static let playerPage = SettingsEntrySpec(
+        "播放页", icon: "play.square",
+        keywords: ["常亮", "工具栏", "按钮大小"] + autoSkipKeywords
+    )
+
     let id: String
     let title: String
     let icon: String
@@ -51,7 +57,7 @@ struct SettingsView: View {
             SettingsSectionSpec(id: "playback", title: "播放", items: [
                 SettingsEntrySpec("音质设置", icon: "hifispeaker", keywords: ["无损", "FLAC", "320k", "128k", "试听", "下载音质"]),
                 SettingsEntrySpec("倍速设置", icon: "gauge.with.dots.needle.67percent", keywords: ["倍速", "播放速度"]),
-                SettingsEntrySpec("播放页", icon: "play.square", keywords: ["常亮", "工具栏", "按钮大小"]),
+                .playerPage,
                 SettingsEntrySpec("歌词", icon: "text.quote", keywords: ["逐字", "翻译", "字号", "歌词"])
             ]),
             SettingsSectionSpec(id: "appearance", items: [
@@ -129,7 +135,14 @@ struct SettingsView: View {
         case "主题设置":
             NavigationLink { ThemeSettings() } label: { label }
         case "播放页":
-            NavigationLink { PlayerPageSettingsView() } label: { label }
+            NavigationLink { PlayerPageSettingsView() } label: {
+                let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !term.isEmpty && SettingsEntrySpec.autoSkipKeywords.contains(where: { $0.localizedCaseInsensitiveContains(term) }) {
+                    Label("播放页 · 自动跳过", systemImage: item.icon)
+                } else {
+                    label
+                }
+            }
         case "背景":
             NavigationLink { BackgroundSettingsView() } label: { label }
         case "首页与启动":

@@ -90,12 +90,16 @@ final class AudioPlayerManager: ObservableObject {
 
     static let noCustomSourcePrompt = "这首歌暂时无法播放。你还没有导入自定义音源，导入后可播放更多歌曲（设置/音源页导入）。"
     static let genericPlaybackFailureMessage = "这首歌暂时无法播放，请稍后再试或换一首。"
+    static let previewOnlyFailureMessage = "这首歌目前仅获取到试听片段，暂无完整版可播放。"
 
     static func playbackFailureMessage(
         error: Error?,
         isResolutionFailure: Bool,
         hasCustomSources: Bool
     ) -> (errorMessage: String, shouldPromptImportSource: Bool) {
+        if let resolverError = error as? ResolverError, resolverError == .previewOnly {
+            return (previewOnlyFailureMessage, false)
+        }
         if isResolutionFailure && !hasCustomSources {
             return (noCustomSourcePrompt, true)
         }
@@ -131,33 +135,40 @@ final class AudioPlayerManager: ObservableObject {
     private var localOnly = false
     private var initiatedByUser = true
     private var activeResourceLoader: CachingResourceLoaderDelegate?
+    private let requestEpoch = PlaybackRequestEpoch()
+    private var sawPreviewRejection = false
+    private var itemPlaybackConfirmed = false
+    private var itemReadyPreviewChecked = false
+    private var itemPlaybackEpoch: UInt64 = 0
+    private var itemInitialObservedTime: TimeInterval?
 
     private var wantsReactiveBackground = false
     private var audioTap: EchoAudioTap?
     private var tapDisabledForSong = false
     private var itemUsedTap = false
-    private var lastTapSampleCount: UInt64 = 0
-    private var tapStallStartedAt: TimeInterval?
+    private var tapMonitor: Task<Void, Never>?
+    @Published private(set) var backgroundMotionReady = false
 
     func setReactiveBackgroundActive(_ active: Bool) {
         wantsReactiveBackground = active
         syncAudioTap()
     }
 
+    private var canMonitorMix: Bool {
+        wantsPlayback && !interrupted && !isCastDisplayActive && !DlnaCastManager.shared.isCasting
+    }
+
     private func removeAudioTap(preserveRate: Bool = false) {
-        let hadTap = audioTap != nil
-        audioTap?.detach()
+        tapMonitor?.cancel()
+        tapMonitor = nil
+        guard let tap = audioTap else { return }
         audioTap = nil
-        lastTapSampleCount = 0
-        tapStallStartedAt = nil
-        if hadTap && preserveRate {
-            restorePlaybackRateAfterAudioMixChange()
-        }
+        tap.detach()
+        if preserveRate { restorePlaybackRateAfterAudioMixChange() }
     }
 
     private func restorePlaybackRateAfterAudioMixChange() {
-        guard wantsPlayback, !interrupted, !isCastDisplayActive,
-              player.timeControlStatus == .playing,
+        guard canMonitorMix, player.timeControlStatus == .playing,
               player.rate > 0,
               abs(player.rate - playbackRate) > 0.01 else { return }
         player.rate = playbackRate
@@ -165,55 +176,49 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     private func syncAudioTap() {
-        guard wantsReactiveBackground, wantsPlayback, !interrupted, !tapDisabledForSong,
-              !isCastDisplayActive, !DlnaCastManager.shared.isCasting,
-              player.timeControlStatus != .paused, let item = player.currentItem else {
-            removeAudioTap(preserveRate: wantsPlayback && !interrupted && !isCastDisplayActive)
+        guard wantsReactiveBackground, canMonitorMix, !tapDisabledForSong,
+              let item = player.currentItem else {
+            removeAudioTap(preserveRate: true)
             return
         }
-        if let existing = audioTap, !existing.isAttached(to: item) {
-            removeAudioTap(preserveRate: true)
-        }
-        // Never delay startup or rebuild the mix on transient buffering.
-        guard audioTap == nil, player.timeControlStatus == .playing, item.status == .readyToPlay,
-              let url = playingAudio?.url, !["m3u8", "m3u"].contains(url.pathExtension.lowercased()) else { return }
-        audioTap = EchoAudioTap(item: item)
-        lastTapSampleCount = 0
-        tapStallStartedAt = nil
-        if audioTap == nil {
+        // A mix change can itself put AVPlayer in .waiting or .paused. Keep the
+        // watchdog alive through those transitions until playback actually moves.
+        guard audioTap == nil, backgroundMotionReady, itemReadyPreviewChecked,
+              pendingPosition == nil, player.timeControlStatus == .playing,
+              item.status == .readyToPlay, item.duration.seconds.isFinite,
+              let url = playingAudio?.url, !url.isAudioPlaylist,
+              url.isFileURL || item.isPlaybackLikelyToKeepUp else { return }
+        guard let tap = EchoAudioTap(item: item) else {
             tapDisabledForSong = true
-        } else {
-            itemUsedTap = true
-            restorePlaybackRateAfterAudioMixChange()
+            return
+        }
+        audioTap = tap
+        itemUsedTap = true
+        restorePlaybackRateAfterAudioMixChange()
+        tapMonitor = Task { [weak self, weak item, weak tap] in
+            var monitor = AudioTapWatchdog(position: item?.currentTime().seconds ?? 0,
+                                           now: ProcessInfo.processInfo.systemUptime)
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+                guard !Task.isCancelled, let self, let item, let tap,
+                      self.player.currentItem === item, self.audioTap === tap,
+                      self.canMonitorMix else { return }
+                switch monitor.check(position: item.currentTime().seconds, samples: tap.sampleCount,
+                                     failed: tap.failed, now: ProcessInfo.processInfo.systemUptime) {
+                case .keep: continue
+                case .detach:
+                    self.tapDisabledForSong = true
+                    self.removeAudioTap(preserveRate: true)
+                case .retryWithoutTap:
+                    self.handleItemPlaybackFailure(URLError(.timedOut))
+                }
+                return
+            }
         }
     }
 
     func backgroundAudioSample() -> (level: Float, beat: Float) {
-        guard let tap = audioTap else { return (0, 0) }
-        if tap.failed {
-            tapDisabledForSong = true
-            removeAudioTap(preserveRate: true)
-            return (0, 0)
-        }
-        guard isPlaying else {
-            // 缓冲或暂停期间不计入无帧超时，恢复播放后重新计时。
-            tapStallStartedAt = nil
-            return (0, 0)
-        }
-        let count = tap.sampleCount
-        let now = ProcessInfo.processInfo.systemUptime
-        if count != lastTapSampleCount {
-            lastTapSampleCount = count
-            tapStallStartedAt = now
-        } else if let started = tapStallStartedAt {
-            if now - started > 3.0 {
-                tapDisabledForSong = true
-                removeAudioTap(preserveRate: true)
-                return (0, 0)
-            }
-        } else {
-            tapStallStartedAt = now
-        }
+        guard isPlaying, let tap = audioTap, !tap.failed else { return (0, 0) }
         return (tap.level * player.volume, tap.beat * player.volume)
     }
 
@@ -346,6 +351,7 @@ final class AudioPlayerManager: ObservableObject {
     deinit {
         skipNoticeTask?.cancel()
         moodTask?.cancel()
+        tapMonitor?.cancel()
         audioTap?.detach()
         if let timeObserver {
             player.removeTimeObserver(timeObserver)
@@ -825,6 +831,7 @@ final class AudioPlayerManager: ObservableObject {
     /// Starts mirroring renderer state in the player UI.
     func beginCastDisplay(position: TimeInterval, duration: TimeInterval, playing: Bool) {
         removeAudioTap()
+        backgroundMotionReady = false
         isCastDisplayActive = true
         isLoading = false
         if duration > 0, duration.isFinite { self.duration = duration }
@@ -915,6 +922,7 @@ final class AudioPlayerManager: ObservableObject {
 
     func seekLocal(to time: TimeInterval) {
         guard canSeek, time.isFinite else { return }
+        itemInitialObservedTime = nil
         let clamped = max(0, min(time, max(duration, 0)))
         let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
         player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak item = player.currentItem] finished in
@@ -971,6 +979,13 @@ final class AudioPlayerManager: ObservableObject {
         playSessionSongId = nil
         pendingPosition = nil
         generation = UUID()
+        let nextEpoch = requestEpoch.advance()
+        sawPreviewRejection = false
+        itemPlaybackConfirmed = false
+        itemReadyPreviewChecked = false
+        itemPlaybackEpoch = nextEpoch
+        itemInitialObservedTime = nil
+        backgroundMotionReady = false
         endBackgroundTime()
         loadTask?.cancel()
         loadTask = nil
@@ -1060,15 +1075,23 @@ final class AudioPlayerManager: ObservableObject {
         let localURL = localMusicStore?.localFileURL(for: song)
         localOnly = localURL != nil
         let download = bypassCache ? nil : downloadStore?.localFileURL(for: song.id)
-        loadAudio(song, download: download, local: localURL, useCache: !bypassCache)
+        loadAudio(song, download: download, local: localURL, useCache: !bypassCache, bypassNegativeCache: bypassCache)
     }
 
     private func loadAudio(_ song: Song, download: URL? = nil, local: URL? = nil,
-                           useCache: Bool = false, backup: ResolvedAudio? = nil) {
+                           useCache: Bool = false, backup: ResolvedAudio? = nil,
+                           bypassNegativeCache: Bool = false, bypassLoader: Bool = false) {
         let quality = QualitySettings.effectivePlayQuality(isCellularOnly: NetworkPathObserver.shared.isCellularOnly).rawValue
         let token = generation
+        let epoch = requestEpoch.current
+        let isListenTogether = ListenTogetherManager.shared.isInRoom
+        itemPlaybackConfirmed = false
+        itemReadyPreviewChecked = false
+        itemPlaybackEpoch = epoch
+        itemInitialObservedTime = nil
+        backgroundMotionReady = false
         loadTask?.cancel()
-        loadTask = Task { [weak self, resolver, attempts] in
+        loadTask = Task { [weak self, resolver, attempts, epochTracker = requestEpoch] in
             do {
                 let audio: ResolvedAudio
                 if let backup {
@@ -1080,13 +1103,27 @@ final class AudioPlayerManager: ObservableObject {
                 } else if useCache, let cached = await CacheStore.shared.cachedFileURL(for: song) {
                     audio = ResolvedAudio(url: cached, sourceName: "本地缓存")
                 } else {
-                    audio = try await resolver.resolve(song, quality: quality, excluding: attempts)
+                    audio = try await resolver.resolve(
+                        song,
+                        quality: quality,
+                        excluding: attempts,
+                        mode: .normal,
+                        bypassNegativeCache: bypassNegativeCache,
+                        isListenTogetherActive: isListenTogether,
+                        isEpochCurrent: { epochTracker.isCurrent(epoch) }
+                    )
                 }
-                guard !Task.isCancelled, let self, self.generation == token else { return }
-                let key = CacheBehaviorSettings.streamCacheEnabled && !audio.url.isFileURL
+                guard !Task.isCancelled, let self, self.generation == token,
+                      self.requestEpoch.isCurrent(epoch) else { return }
+                let key = !bypassLoader && CacheBehaviorSettings.streamCacheEnabled && !audio.url.isFileURL && !audio.url.isAudioPlaylist
                     ? AudioCacheKey.identityKey(for: song) : nil
-                guard let item = await self.makePlayerItem(for: audio.url, headers: audio.headers, cacheKey: key),
-                      !Task.isCancelled, self.generation == token else { return }
+                let requireConfirmation = !audio.url.isFileURL && song.platform != .bilibili
+                guard let item = await self.makePlayerItem(
+                    for: audio.url,
+                    headers: audio.headers,
+                    cacheKey: key,
+                    requireCacheConfirmation: requireConfirmation
+                ), !Task.isCancelled, self.generation == token, self.requestEpoch.isCurrent(epoch) else { return }
                 self.loadTask = nil
                 self.playingAudio = audio
                 self.resolvedSourceName = audio.sourceName
@@ -1094,7 +1131,12 @@ final class AudioPlayerManager: ObservableObject {
                 self.observeItem(item)
                 if self.wantsPlayback && self.pendingPosition == nil { self.resumeLocal() }
             } catch {
-                guard !Task.isCancelled, let self, self.generation == token else { return }
+                guard !Task.isCancelled, let self, self.generation == token,
+                      self.requestEpoch.isCurrent(epoch) else { return }
+                if let resolverError = error as? ResolverError {
+                    if resolverError == .staleRequest { return }
+                    if resolverError == .previewOnly { self.sawPreviewRejection = true }
+                }
                 self.fail(error, stage: .resolution)
             }
         }
@@ -1116,18 +1158,25 @@ final class AudioPlayerManager: ObservableObject {
         if localMusicStore?.localFileURL(for: nextSong) != nil { return }
         let quality = QualitySettings.effectivePlayQuality(isCellularOnly: NetworkPathObserver.shared.isCellularOnly).rawValue
         let biliCookie = PlatformCredentialStore.shared.loadCredentialIfEnabled(for: .bilibili)
+        let isListenTogether = ListenTogetherManager.shared.isInRoom
         prefetchTask = Task.detached(priority: .utility) { [resolver] in
             try? await Task.sleep(for: .seconds(2))
             guard !Task.isCancelled else { return }
             if await CacheStore.shared.cachedFileURL(for: nextSong) != nil { return }
             guard !Task.isCancelled else { return }
-            if let resolved = try? await resolver.resolve(nextSong, quality: quality), !Task.isCancelled {
+            if let resolved = try? await resolver.resolve(
+                nextSong,
+                quality: quality,
+                mode: .prefetch,
+                isListenTogetherActive: isListenTogether
+            ), !Task.isCancelled {
                 let cacheKey = AudioCacheKey.identityKey(for: nextSong)
                 await CacheStore.shared.cacheRemoteAudio(
                     songId: cacheKey,
                     remoteURL: resolved.url,
                     headers: resolved.headers,
-                    biliCookie: biliCookie
+                    biliCookie: biliCookie,
+                    expectedDuration: nextSong.duration
                 )
             }
         }
@@ -1139,7 +1188,12 @@ final class AudioPlayerManager: ObservableObject {
         backgroundID = .invalid
     }
 
-    private func makePlayerItem(for url: URL, headers: [String: String], cacheKey: String? = nil) async -> AVPlayerItem? {
+    private func makePlayerItem(
+        for url: URL,
+        headers: [String: String],
+        cacheKey: String? = nil,
+        requireCacheConfirmation: Bool = false
+    ) async -> AVPlayerItem? {
         activeResourceLoader?.cancel()
         activeResourceLoader = nil
 
@@ -1155,7 +1209,8 @@ final class AudioPlayerManager: ObservableObject {
                 originalURL: url,
                 cacheKey: cacheKey,
                 headers: effectiveHeaders,
-                partFileURL: partURL
+                partFileURL: partURL,
+                requireCacheConfirmation: requireCacheConfirmation
             )
             let asset = AVURLAsset(url: customURL)
             asset.resourceLoader.setDelegate(loader, queue: DispatchQueue(label: "echo.audio.resourceLoader.cb"))
@@ -1170,12 +1225,12 @@ final class AudioPlayerManager: ObservableObject {
         return AVPlayerItem(url: url)
     }
 
-    private func handleItemPlaybackFailure(_ error: Error?) {
+    private func handleItemPlaybackFailure(_ error: Error?, invalidDuration: Bool = false) {
         guard let song = currentSong, let failed = playingAudio else { return }
         playingAudio = nil
         // If the item itself failed after installing a mix, give the identical
         // URL one clean attempt without a tap before consuming any backup.
-        let retryWithoutTap = itemUsedTap && wantsPlayback && !isCastDisplayActive && !DlnaCastManager.shared.isCasting
+        let retryWithoutTap = itemUsedTap && canMonitorMix && !invalidDuration
         itemUsedTap = false
         if !retryWithoutTap { attempts.record(failed) }
         itemObservations.removeAll()
@@ -1190,17 +1245,23 @@ final class AudioPlayerManager: ObservableObject {
 
         if retryWithoutTap {
             tapDisabledForSong = true
-            loadAudio(song, backup: failed)
+            LogStore.shared.log("律动混音后播放异常，关闭律动并重试原音源", level: .warning, category: "Player")
+            loadAudio(song, backup: failed, bypassLoader: true)
             return
         }
         let remaining = failed.backupURLs.filter { !attempts.urls.contains($0) }
         if let next = remaining.first {
-            let backup = ResolvedAudio(url: next, sourceName: failed.sourceName, headers: failed.headers,
-                                       backupURLs: Array(remaining.dropFirst()))
-            loadAudio(song, backup: backup)
-        } else if localOnly || attempts.exhausted || (!failed.url.isFileURL &&
-                    (song.platform == .bilibili || FixedAudioSourceStore.source(for: song) == .direct)) {
-            fail(error, stage: .item)
+            loadAudio(song, backup: failed.replacingURL(next, backups: Array(remaining.dropFirst())))
+            return
+        }
+        if !itemPlaybackConfirmed, let pin = failed.attemptedPin,
+           requestEpoch.isCurrent(itemPlaybackEpoch), !ListenTogetherManager.shared.isInRoom {
+            PlaybackSourceStore.shared.recordPinFailure(for: song, failedSource: pin)
+        }
+        if localOnly || attempts.exhausted || (!failed.url.isFileURL &&
+                    (song.platform == .bilibili || (!ListenTogetherManager.shared.isInRoom && FixedAudioSourceStore.source(for: song) == .direct))) {
+            let terminalError: Error? = sawPreviewRejection ? ResolverError.previewOnly : error
+            fail(terminalError, stage: .item)
         } else {
             loadAudio(song)
         }
@@ -1249,9 +1310,12 @@ final class AudioPlayerManager: ObservableObject {
         activeResourceLoader = nil
         itemObservations.removeAll()
         player.replaceCurrentItem(with: nil)
+        let effectiveError: Error? = (sawPreviewRejection || (error as? ResolverError) == .previewOnly)
+            ? ResolverError.previewOnly
+            : error
         let hasCustomSources = !LxScriptStore.shared.scripts.isEmpty
         let decision = Self.playbackFailureMessage(
-            error: error,
+            error: effectiveError,
             isResolutionFailure: isResolutionFailure,
             hasCustomSources: hasCustomSources
         )
@@ -1260,7 +1324,8 @@ final class AudioPlayerManager: ObservableObject {
             playbackAlertMessage = errorMessage
         } else {
             errorMessage = decision.errorMessage
-            if decision.shouldPromptImportSource && initiatedByUser {
+            let isPreviewOnly = (effectiveError as? ResolverError) == .previewOnly
+            if (decision.shouldPromptImportSource || isPreviewOnly) && initiatedByUser {
                 playbackAlertMessage = decision.errorMessage
             }
         }
@@ -1312,10 +1377,10 @@ final class AudioPlayerManager: ObservableObject {
 
     func reloadLyrics(sourceOverride: LyricSourcePreference? = nil) {
         guard let song = currentSong else { return }
-        fetchLyrics(for: song, sourceOverride: sourceOverride)
+        fetchLyrics(for: song, sourceOverride: sourceOverride, forceRefresh: true)
     }
 
-    private func fetchLyrics(for song: Song, sourceOverride: LyricSourcePreference? = nil) {
+    private func fetchLyrics(for song: Song, sourceOverride: LyricSourcePreference? = nil, forceRefresh: Bool = false) {
         lyricsTask?.cancel()
         if sourceOverride == nil, let overrideText = LyricsOverrideStore.overrideText(for: song.id) {
             lyrics = LyricsClient.filterCreditLines(LyricsClient.parseDualLRC(overrideText))
@@ -1340,10 +1405,19 @@ final class AudioPlayerManager: ObservableObject {
             }
             return
         }
-        lyricsTask = Task { [weak self, lyricsClient, preferWordLyrics] in
+        let epoch = requestEpoch.current
+        lyricsTask = Task { [weak self, lyricsClient, preferWordLyrics, epochTracker = requestEpoch] in
             do {
-                let result = try await lyricsClient.fetchLyrics(song, preferWords: preferWordLyrics, sourceOverride: sourceOverride)
-                guard !Task.isCancelled, let self else { return }
+                let result = try await lyricsClient.fetchLyrics(
+                    song,
+                    preferWords: preferWordLyrics,
+                    sourceOverride: sourceOverride,
+                    forceRefresh: forceRefresh,
+                    isCurrent: { epochTracker.isCurrent(epoch) }
+                )
+                guard !Task.isCancelled, let self,
+                      self.requestEpoch.isCurrent(epoch),
+                      self.currentSong?.id == song.id else { return }
                 if !result.lines.isEmpty {
                     self.lyrics = LyricsClient.filterCreditLines(result.lines)
                     self.lyricSourceKey = result.sourceKey
@@ -1360,16 +1434,17 @@ final class AudioPlayerManager: ObservableObject {
                 self.updateCurrentLyricIndex(for: self.currentTime)
             } catch {
                 if Task.isCancelled { return }
-                if let embedded, !embedded.isEmpty, let self {
+                guard let self, self.requestEpoch.isCurrent(epoch), self.currentSong?.id == song.id else { return }
+                if let embedded, !embedded.isEmpty {
                     self.lyrics = LyricsClient.filterCreditLines(LocalMusicStore.parseEmbeddedLyrics(embedded))
                     self.lyricSourceKey = nil
                     self.lyricSourceLabel = "内嵌歌词"
                     self.updateCurrentLyricIndex(for: self.currentTime)
                 } else {
-                    self?.lyrics = []
-                    self?.lyricSourceKey = nil
-                    self?.lyricSourceLabel = "无歌词"
-                    self?.currentLyricIndex = nil
+                    self.lyrics = []
+                    self.lyricSourceKey = nil
+                    self.lyricSourceLabel = "无歌词"
+                    self.currentLyricIndex = nil
                 }
             }
         }
@@ -1433,6 +1508,10 @@ final class AudioPlayerManager: ObservableObject {
         let wasPlaying = isPlaying
         let playing = wantsPlayback && !interrupted && player.timeControlStatus == .playing
         let loading = wantsPlayback && !interrupted && !playing
+        if !playing {
+            itemInitialObservedTime = nil
+            if backgroundMotionReady { backgroundMotionReady = false }
+        }
         if isPlaying != playing { isPlaying = playing }
         if isLoading != loading { isLoading = loading }
         if isPlaying {
@@ -1471,9 +1550,41 @@ final class AudioPlayerManager: ObservableObject {
         guard pendingPosition == nil, let item = player.currentItem, item.status == .readyToPlay else { return }
         let seconds = item.currentTime().seconds
         if seconds.isFinite && seconds >= 0 {
+            if isPlaying && itemInitialObservedTime == nil {
+                itemInitialObservedTime = seconds
+            }
+            let elapsed = seconds - (itemInitialObservedTime ?? seconds)
+            if isPlaying, elapsed >= 1, player.timeControlStatus == .playing {
+                if !backgroundMotionReady { backgroundMotionReady = true }
+                if wantsReactiveBackground && audioTap == nil && !tapDisabledForSong { syncAudioTap() }
+            }
             // A ready item or a momentary .playing before failure isn't proof of playback.
             if isPlaying, seconds > currentTime, let start = playSessionStartedAt, Date().timeIntervalSince(start) >= 1 {
                 failureRun.reset()
+            }
+            if !itemPlaybackConfirmed,
+               isPlaying,
+               player.timeControlStatus == .playing,
+               elapsed >= 0.5,
+               itemReadyPreviewChecked,
+               requestEpoch.isCurrent(itemPlaybackEpoch),
+               !ListenTogetherManager.shared.isInRoom,
+               let song = currentSong,
+               let audio = playingAudio,
+               !audio.url.isFileURL,
+               let source = audio.playbackSource,
+               source.isPinnable {
+                let actualDuration = item.duration.seconds
+                if !isPreviewDuration(expected: song.duration, actual: actualDuration.isFinite ? actualDuration : nil) {
+                    itemPlaybackConfirmed = true
+                    PlaybackSourceStore.shared.recordAuto(
+                        source,
+                        for: song,
+                        isListenTogetherActive: false,
+                        isEpochCurrent: requestEpoch.isCurrent(itemPlaybackEpoch)
+                    )
+                    PlaybackSourceStore.shared.recordPinSuccess(for: song, source: source)
+                }
             }
             if abs(seconds - currentTime) >= 0.2 { currentTime = seconds }
             if abs(seconds - checkpointTime) >= 30 { checkpoint() }
@@ -1486,31 +1597,65 @@ final class AudioPlayerManager: ObservableObject {
         }
     }
 
+    // AVPlayerItem can become ready with an indefinite duration. Do not
+    // promote a cache entry or pin a source until a useful duration arrives.
+    private func validateDuration(of item: AVPlayerItem) -> Bool {
+        guard !itemReadyPreviewChecked else { return true }
+        if playingAudio?.url.isFileURL == false, currentSong?.platform != .bilibili,
+           let expected = currentSong?.duration, expected.isFinite, expected >= 60 {
+            let seconds = item.duration.seconds
+            guard seconds.isFinite, seconds > 0 else { return true }
+            let verdict = evaluateReadyDuration(expected: expected, actual: seconds)
+            if verdict != .acceptable {
+                if verdict == .previewClip { sawPreviewRejection = true }
+                activeResourceLoader?.discardCacheAndCancel()
+                activeResourceLoader = nil
+                let reason = verdict == .shortPrompt ? "短提示音" : "试听片段"
+                LogStore.shared.log("播放器拦截\(reason)，切换候选 [actual=\(seconds)s]", level: .info, category: "Player")
+                let error: Error = verdict == .previewClip ? ResolverError.previewOnly : URLError(.badServerResponse)
+                handleItemPlaybackFailure(error, invalidDuration: true)
+                return false
+            }
+        }
+        itemReadyPreviewChecked = true
+        activeResourceLoader?.confirmCacheEligible()
+        return true
+    }
+
     private func observeItem(_ item: AVPlayerItem) {
+        item.publisher(for: \.duration)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak item] _ in
+                guard let self, let item, self.player.currentItem === item, item.status == .readyToPlay else { return }
+                _ = self.validateDuration(of: item)
+            }
+            .store(in: &itemObservations)
         item.publisher(for: \.status)
             .receive(on: DispatchQueue.main)
             .sink { [weak self, weak item] _ in
                 guard let self, let item, self.player.currentItem === item else { return }
-                if item.status == .readyToPlay, self.playingAudio?.url.isFileURL == false,
-                   self.currentSong?.platform != .bilibili,
-                   isShortPlaybackPrompt(expected: self.currentSong?.duration, actual: item.duration.seconds) {
-                    self.handleItemPlaybackFailure(URLError(.badServerResponse))
+                if item.status == .readyToPlay {
+                    guard self.validateDuration(of: item) else { return }
+                    if let position = self.pendingPosition {
+                        let length = item.duration.seconds
+                        let target = length.isFinite && position >= length ? 0 : position
+                        let time = CMTime(seconds: target, preferredTimescale: 600)
+                        item.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak item] _ in
+                            Task { @MainActor in
+                                guard let self, let item, self.player.currentItem === item else { return }
+                                self.pendingPosition = nil
+                                self.syncPlayback()
+                                if self.wantsPlayback { self.resumeLocal() }
+                            }
+                        }
+                    } else {
+                        self.syncPlayback()
+                    }
                 } else if item.status == .failed {
                     self.handleItemPlaybackFailure(item.error)
+                } else {
+                    self.syncPlayback()
                 }
-                else if item.status == .readyToPlay, let position = self.pendingPosition {
-                    let length = item.duration.seconds
-                    let target = length.isFinite && position >= length ? 0 : position
-                    let time = CMTime(seconds: target, preferredTimescale: 600)
-                    item.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak item] _ in
-                        Task { @MainActor in
-                            guard let self, let item, self.player.currentItem === item else { return }
-                            self.pendingPosition = nil
-                            self.syncPlayback()
-                            if self.wantsPlayback { self.resumeLocal() }
-                        }
-                    }
-                } else { self.syncPlayback() }
             }
             .store(in: &itemObservations)
         let center = NotificationCenter.default

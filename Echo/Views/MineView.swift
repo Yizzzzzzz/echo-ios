@@ -23,6 +23,7 @@ struct MineView: View {
     @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var localMusic: LocalMusicStore
+    @EnvironmentObject private var downloads: DownloadStore
     @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var theme: ThemeManager
@@ -904,19 +905,24 @@ struct MineView: View {
             }
             .buttonStyle(.plain)
 
+            PlayAllButton(
+                songs: library.favorites,
+                style: .icon,
+                accessibilityLabelText: "播放全部我喜欢的音乐"
+            )
+
             Menu {
                 Button {
                     route = .shortcut(.favorites)
                 } label: {
                     Label("打开", systemImage: "music.note.list")
                 }
-                if let first = library.favorites.first {
-                    Button {
-                        playSelection(player, song: first, in: library.favorites)
-                    } label: {
-                        Label("播放全部", systemImage: "play.fill")
-                    }
+                Button {
+                    downloads.enqueueBatch(library.favorites)
+                } label: {
+                    Label("批量下载", systemImage: "arrow.down.circle")
                 }
+                .disabled(library.favorites.isEmpty)
             } label: {
                 Image(systemName: "ellipsis")
                     .rotationEffect(.degrees(90))
@@ -955,19 +961,24 @@ struct MineView: View {
             }
             .buttonStyle(.plain)
 
+            PlayAllButton(
+                songs: list.songs,
+                style: .icon,
+                accessibilityLabelText: "播放全部\(list.name)"
+            )
+
             Menu {
                 Button {
                     route = .playlist(list.id)
                 } label: {
                     Label("打开歌单", systemImage: "music.note.list")
                 }
-                if let first = list.songs.first {
-                    Button {
-                        playSelection(player, song: first, in: list.songs)
-                    } label: {
-                        Label("播放全部", systemImage: "play.fill")
-                    }
+                Button {
+                    downloads.enqueueBatch(list.songs)
+                } label: {
+                    Label("批量下载", systemImage: "arrow.down.circle")
                 }
+                .disabled(list.songs.isEmpty)
                 Button(role: .destructive) {
                     library.deletePlaylist(id: list.id)
                 } label: {
@@ -1019,18 +1030,17 @@ struct MineView: View {
             }
             .buttonStyle(.plain)
 
+            PlayAllButton(
+                songs: localMusic.songs,
+                style: .icon,
+                accessibilityLabelText: "播放全部本地文件"
+            )
+
             Menu {
                 Button {
                     route = .localMusic
                 } label: {
                     Label("打开本地文件", systemImage: "folder")
-                }
-                if let first = localMusic.songs.first {
-                    Button {
-                        playSelection(player, song: first, in: localMusic.songs)
-                    } label: {
-                        Label("播放全部", systemImage: "play.fill")
-                    }
                 }
             } label: {
                 Image(systemName: "ellipsis")

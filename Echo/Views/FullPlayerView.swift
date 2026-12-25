@@ -2,10 +2,51 @@ import QuartzCore
 import SwiftUI
 import UIKit
 
+struct PlayModePopupTracker: Equatable, Sendable {
+    private(set) var isPresented: Bool = false
+    private(set) var generation: UInt64 = 0
+
+    mutating func tapButton() -> (shouldCycle: Bool, generation: UInt64) {
+        let shouldCycle = isPresented
+        isPresented = true
+        generation &+= 1
+        return (shouldCycle, generation)
+    }
+
+    mutating func tapItem() -> UInt64 {
+        isPresented = true
+        generation &+= 1
+        return generation
+    }
+
+    @discardableResult
+    mutating func autoClose(for expectedGeneration: UInt64) -> Bool {
+        guard isPresented, generation == expectedGeneration else { return false }
+        isPresented = false
+        generation &+= 1
+        return true
+    }
+
+    mutating func close() {
+        isPresented = false
+        generation &+= 1
+    }
+}
+
+private struct PlayModeButtonFrameKey: PreferenceKey {
+    static let defaultValue: CGRect? = nil
+
+    static func reduce(value: inout CGRect?, nextValue: () -> CGRect?) {
+        if let next = nextValue() {
+            value = next
+        }
+    }
+}
+
 @MainActor
 struct FullPlayerView: View {
     var presentation: PlayerPresentation = .settled
-    var onCollapseAnchorChange: (HeroAnchorID) -> Void = { _ in }
+    var onCollapseAnchorChange: (HeroAnchorID?) -> Void = { _ in }
     var onInteractiveDismissChanged: ((Double) -> Void)? = nil
     var onInteractiveDismissEnded: ((Bool) -> Void)? = nil
     var onDismiss: (() -> Void)? = nil
@@ -85,11 +126,11 @@ struct FullPlayerView: View {
     @State private var showDlnaCastSheet = false
     @State private var showLyricsEditor = false
     @State private var showLyricPreferences = false
-    @State private var showPlayModeMenu = false
+    @State private var playModePopup = PlayModePopupTracker()
+    @State private var playModeButtonFrame: CGRect?
     @State private var selectLinesRequest = 0
     @State private var lyricsSelectingLines = false
     @State private var playModeMenuCloseTask: Task<Void, Never>?
-    @State private var lastPlayModeMenuInteraction: CFTimeInterval = 0
     @State private var showArtworkPreview = false
     @State private var editing: Song?
     @State private var addingToPlaylist: Song?
@@ -97,6 +138,8 @@ struct FullPlayerView: View {
     @State private var showTimer = false
     @State private var showArtistDetail = false
     @State private var showSongWiki = false
+
+    private var showPlayModeMenu: Bool { playModePopup.isPresented }
 
     private var isShowingLyrics: Bool {
         lyricsPhase == .lyrics || lyricsPhase == .enteringLyrics || lyricsPhase == .draggingReturn
@@ -137,6 +180,7 @@ struct FullPlayerView: View {
         guard !activePresentation.isTransitioning,
               !activePresentation.isInteractiveDismiss,
               !lyricsTransitioning else { return false }
+        closePlayModeMenu()
         if let onDismiss {
             onDismiss()
         } else {
@@ -154,12 +198,16 @@ struct FullPlayerView: View {
     private func animateLyrics(_ show: Bool) {
         lyricsToken += 1
         let request = lyricsToken
+        let target: Double = show ? 1 : 0
+        if abs(lyricsProgress - target) < 0.0005 {
+            lyricsProgress = target
+            lyricsPhase = show ? .lyrics : .cover
+            return
+        }
         lyricsPhase = show ? .enteringLyrics : .returningToCover
-        let animation: Animation = reduceMotion
-            ? .easeInOut(duration: 0.2)
-            : .spring(response: 0.4, dampingFraction: 0.88)
+        let animation = PlayerTransitionCurves.lyrics(reduceMotion: reduceMotion)
         withAnimation(animation, completionCriteria: .logicallyComplete) {
-            lyricsProgress = show ? 1 : 0
+            lyricsProgress = target
         } completion: {
             guard request == lyricsToken else { return }
             lyricsPhase = show ? .lyrics : .cover
@@ -197,9 +245,7 @@ struct FullPlayerView: View {
         } else {
             fallbackDismissing = false
             if commit {
-                let animation: Animation = reduceMotion
-                    ? .easeInOut(duration: 0.22)
-                    : .spring(response: 0.36, dampingFraction: 0.86)
+                let animation = PlayerTransitionCurves.collapse(reduceMotion: reduceMotion)
                 withAnimation(animation, completionCriteria: .logicallyComplete) {
                     fallbackDismissProgress = 1
                 } completion: {
@@ -210,9 +256,7 @@ struct FullPlayerView: View {
                     }
                 }
             } else {
-                let animation: Animation = reduceMotion
-                    ? .easeInOut(duration: 0.22)
-                    : .spring(response: 0.32, dampingFraction: 0.90)
+                let animation = PlayerTransitionCurves.restore(reduceMotion: reduceMotion)
                 withAnimation(animation) {
                     fallbackDismissProgress = 0
                 }
@@ -233,8 +277,15 @@ struct FullPlayerView: View {
 
     private func dragReturn(dx: CGFloat, width: CGFloat) {
         guard lyricsInteractive, !activePresentation.isTransitioning else { return }
-        lyricsPhase = .draggingReturn
-        lyricsProgress = 1 - Self.rightSwipeProgress(dx: dx, width: width)
+        if lyricsPhase != .draggingReturn {
+            lyricsToken += 1
+            lyricsPhase = .draggingReturn
+        }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            lyricsProgress = 1 - Self.rightSwipeProgress(dx: dx, width: width)
+        }
     }
 
     private func endReturn(dx: CGFloat, velocity: CGFloat, width: CGFloat) {
@@ -360,7 +411,11 @@ struct FullPlayerView: View {
         coverDragTracker.record(value)
         switch coverDragDirection {
         case .entering:
-            lyricsProgress = Self.rightSwipeProgress(dx: -dx, width: width)
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                lyricsProgress = Self.rightSwipeProgress(dx: -dx, width: width)
+            }
         case .exiting:
             updateInteractiveDismiss(dx: dx, width: width)
         case .undecided, .ignored:
@@ -419,42 +474,53 @@ struct FullPlayerView: View {
 
     // MARK: - Play Mode Popup Menu
 
-    private func schedulePlayModeMenuAutoClose() {
+    private func schedulePlayModeMenuAutoClose(generation: UInt64) {
         playModeMenuCloseTask?.cancel()
         playModeMenuCloseTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            do {
+                try await Task.sleep(nanoseconds: 2_000_000_000)
+            } catch {
+                return
+            }
             guard !Task.isCancelled else { return }
-            closePlayModeMenu()
+            withAnimation(.easeOut(duration: 0.14)) {
+                _ = playModePopup.autoClose(for: generation)
+            }
         }
     }
 
     private func closePlayModeMenu() {
         playModeMenuCloseTask?.cancel()
         playModeMenuCloseTask = nil
-        guard showPlayModeMenu else { return }
+        guard playModePopup.isPresented else { return }
         withAnimation(.easeOut(duration: 0.14)) {
-            showPlayModeMenu = false
+            playModePopup.close()
         }
     }
 
     private func handlePlayModeButtonTap() {
-        lastPlayModeMenuInteraction = CACurrentMediaTime()
         EchoHaptics.impact(.light)
-        if showPlayModeMenu {
-            player.playMode.cycle()
+        let outcome: (shouldCycle: Bool, generation: UInt64)
+        if playModePopup.isPresented {
+            outcome = playModePopup.tapButton()
         } else {
+            var opened: (shouldCycle: Bool, generation: UInt64) = (false, 0)
             withAnimation(.easeOut(duration: 0.18)) {
-                showPlayModeMenu = true
+                opened = playModePopup.tapButton()
             }
+            outcome = opened
         }
-        schedulePlayModeMenuAutoClose()
+        if outcome.shouldCycle {
+            player.playMode.cycle()
+        }
+        schedulePlayModeMenuAutoClose(generation: outcome.generation)
     }
 
     private func handlePlayModeItemTap(_ mode: PlayMode) {
-        lastPlayModeMenuInteraction = CACurrentMediaTime()
         EchoHaptics.impact(.light)
         if player.playMode != mode { player.playMode = mode }
-        schedulePlayModeMenuAutoClose()
+        let generation = playModePopup.tapItem()
+        schedulePlayModeMenuAutoClose(generation: generation)
     }
 
     var body: some View {
@@ -486,13 +552,40 @@ struct FullPlayerView: View {
                         coverURL: displayedCoverURL,
                         fallbackColors: playerBackgroundColors
                     )
+                    .compositingGroup()
                     .clipShape(RoundedRectangle(cornerRadius: currentPresentation.surfaceCornerRadius, style: .continuous))
                     .opacity(currentPresentation.backgroundOpacity)
                     .ignoresSafeArea()
                 }
                 .scaleEffect(currentPresentation.surfaceScale, anchor: .bottom)
                 .offset(y: currentPresentation.surfaceOffsetY)
+
+                if showPlayModeMenu {
+                    ZStack(alignment: .bottomLeading) {
+                        Color.black.opacity(0.001)
+                            .ignoresSafeArea()
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                closePlayModeMenu()
+                            }
+                            .accessibilityAddTraits(.isButton)
+                            .accessibilityLabel("关闭播放模式菜单")
+
+                        if let btnFrame = playModeButtonFrame {
+                            VStack(alignment: .leading, spacing: 8) {
+                                playModePopupCard
+                                    .transition(.scale(scale: 0.88, anchor: .bottomLeading).combined(with: .opacity))
+                                playModeButton(isCompact: isCompact)
+                            }
+                            .padding(.leading, max(12, min(btnFrame.minX, max(12, geometry.size.width - 180))))
+                            .padding(.bottom, max(0, geometry.size.height - btnFrame.maxY))
+                        }
+                    }
+                    .frame(width: geometry.size.width, height: geometry.size.height, alignment: .bottomLeading)
+                    .zIndex(50)
+                }
             }
+            .coordinateSpace(name: "FullPlayerRoot")
             .frame(width: geometry.size.width, height: geometry.size.height)
             .contentShape(Rectangle())
             .onPreferenceChange(HeroAnchorKey.self) { updated in
@@ -500,8 +593,15 @@ struct FullPlayerView: View {
                     anchors = updated
                 }
             }
-            .onChange(of: isShowingLyrics && !isLandscape && !isImmersive, initial: true) { _, small in
-                onCollapseAnchorChange(small ? .lyricsSmall : .large)
+            .onPreferenceChange(PlayModeButtonFrameKey.self) { frame in
+                if let frame, !frame.isEmpty {
+                    playModeButtonFrame = frame
+                }
+            }
+            .onChange(of: isShowingLyrics && !isLandscape && !isImmersive, initial: true) { _, inLyrics in
+                // 59a8e7e 重设计后的歌词页顶栏无常驻小封面，直接收起播放器时走平滑整体缩小过渡，
+                // 不从歌词标题处凭空弹出封面浮层。
+                onCollapseAnchorChange(inLyrics ? nil : .large)
             }
             .foregroundStyle(playerForeground)
             .simultaneousGesture(
@@ -527,17 +627,6 @@ struct FullPlayerView: View {
                     let dy = gesture.translation.height
                     if dy > 90 && dy > abs(dx) * 1.2 {
                         closePlayer()
-                    }
-                }
-            )
-            .simultaneousGesture(
-                TapGesture().onEnded {
-                    guard showPlayModeMenu else { return }
-                    // 延迟一个 runloop，让播放模式按钮或菜单项的点击先刷新交互时间。
-                    DispatchQueue.main.async {
-                        guard showPlayModeMenu,
-                              CACurrentMediaTime() - lastPlayModeMenuInteraction >= 0.08 else { return }
-                        closePlayModeMenu()
                     }
                 }
             )
@@ -607,7 +696,7 @@ struct FullPlayerView: View {
             resetEdgeDrag()
             playModeMenuCloseTask?.cancel()
             playModeMenuCloseTask = nil
-            showPlayModeMenu = false
+            playModePopup.close()
             UIApplication.shared.isIdleTimerDisabled = false
         }
     }
@@ -615,33 +704,45 @@ struct FullPlayerView: View {
     // MARK: - Layouts
 
     private func portraitPlayer(size: CGSize, isCompact: Bool, progress p: Double) -> some View {
-        let hero = lyricsTransitioning && !reduceMotion && anchors[.large] != nil && anchors[.lyricsSmall] != nil
-        let coverChrome = reduceMotion ? 1 - p : max(0, 1 - p / 0.65)
-        let lyricsChrome = reduceMotion ? p : max(0, (p - 0.35) / 0.65)
-        // 进入时歌词稍晚淡入上升；返回/跟手时提前淡出，让封面成为焦点。
-        let returning = lyricsPhase == .returningToCover || lyricsPhase == .draggingReturn || lyricsPhase == .draggingEnter
-        let lyricsContent = reduceMotion ? p
-            : returning ? min(1, p / 0.45)
-            : max(0, (p - 0.15) / 0.85)
+        let largeAnchor = anchors[.large]
+        let lyricsTarget = anchors[.lyricsSmall]
+            ?? largeAnchor.map { LyricsTransitionPresentation.fallbackLyricsTarget(from: $0, isCompact: isCompact) }
+        let transition = LyricsTransitionPresentation(
+            progress: p,
+            isTransitioning: lyricsTransitioning,
+            reduceMotion: reduceMotion,
+            hasHeroAnchors: largeAnchor != nil && lyricsTarget != nil
+        )
         return ZStack {
             portraitLayout(
-                size: size, isCompact: isCompact,
-                coverOpacity: hero ? 0 : (1 - p) * activePresentation.coverOpacity,
-                chrome: coverChrome * activePresentation.chromeOpacity
+                size: size,
+                isCompact: isCompact,
+                coverOpacity: transition.coverOpacity * activePresentation.coverOpacity,
+                chrome: transition.coverChromeOpacity * activePresentation.chromeOpacity,
+                coverScale: transition.fallbackCoverScale,
+                coverOffsetY: transition.fallbackCoverOffsetY
             )
             .allowsHitTesting(lyricsPhase == .cover || lyricsPhase == .draggingEnter)
             .accessibilityHidden(lyricsPhase != .cover && lyricsPhase != .draggingEnter)
 
             lyricsLayout(
-                size: size, isCompact: isCompact, landscape: false,
-                coverOpacity: hero ? 0 : p * activePresentation.coverOpacity,
-                chrome: lyricsChrome * activePresentation.chromeOpacity,
-                content: lyricsContent * activePresentation.chromeOpacity,
-                offset: reduceMotion ? 0 : 18 * CGFloat(1 - p)
+                size: size,
+                isCompact: isCompact,
+                landscape: false,
+                coverOpacity: 0,
+                chrome: transition.lyricsChromeOpacity * activePresentation.chromeOpacity,
+                content: transition.lyricsContentOpacity * activePresentation.chromeOpacity,
+                offset: transition.lyricsContentOffsetY
             )
 
-            if hero, let large = anchors[.large], let small = anchors[.lyricsSmall] {
-                HeroCoverOverlay(url: displayedCoverURL, from: large, to: small, progress: p)
+            if transition.useHeroCover, let large = largeAnchor, let small = lyricsTarget {
+                HeroCoverOverlay(
+                    url: displayedCoverURL,
+                    from: large,
+                    to: small,
+                    progress: p,
+                    opacity: transition.heroCoverOpacity * activePresentation.backgroundOpacity
+                )
             }
         }
     }
@@ -693,7 +794,14 @@ struct FullPlayerView: View {
         .accessibilityHidden(!lyricsInteractive)
     }
 
-    private func portraitLayout(size: CGSize, isCompact: Bool, coverOpacity: Double, chrome: Double) -> some View {
+    private func portraitLayout(
+        size: CGSize,
+        isCompact: Bool,
+        coverOpacity: Double,
+        chrome: Double,
+        coverScale: CGFloat = 1,
+        coverOffsetY: CGFloat = 0
+    ) -> some View {
         let horizontalPad: CGFloat = isCompact ? 20 : 24
         let coverSize = min(
             size.width - (isCompact ? 64 : 48),
@@ -703,6 +811,8 @@ struct FullPlayerView: View {
             topBar.opacity(chrome)
             Spacer(minLength: isCompact ? 4 : 8)
             coverView(size: coverSize, cornerRadius: isCompact ? 20 : 26, opacity: coverOpacity, containerWidth: size.width, horizontalGesturesEnabled: true)
+                .scaleEffect(coverScale)
+                .offset(y: coverOffsetY)
             if toolbarPosition == .belowCover {
                 bottomGlassCapsule(isCompact: isCompact)
                     .opacity(chrome).offset(y: activePresentation.chromeOffsetY)
@@ -1036,22 +1146,17 @@ struct FullPlayerView: View {
         let playFrame = controlSize.playButtonDiameter * (isCompact ? 0.90 : 1.0)
         let skipFrame = controlSize.skipButtonSize
         return HStack {
-            Button { handlePlayModeButtonTap() } label: {
-                Image(systemName: player.playMode.iconName)
-                    .font(.system(size: isCompact ? 18 : 20, weight: .medium))
-                    .foregroundStyle(player.playMode == .sequence ? Color.white.opacity(0.78) : Color.white)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(player.playMode.label)
-            .overlay(alignment: .bottomLeading) {
-                if showPlayModeMenu {
-                    playModePopupCard
-                        .offset(x: -4, y: -52)
-                        .transition(.scale(scale: 0.88, anchor: .bottomLeading).combined(with: .opacity))
+            playModeButton(isCompact: isCompact)
+                .background {
+                    GeometryReader { proxy in
+                        Color.clear.preference(
+                            key: PlayModeButtonFrameKey.self,
+                            value: proxy.frame(in: .named("FullPlayerRoot"))
+                        )
+                    }
                 }
-            }
+                .opacity(showPlayModeMenu ? 0 : 1)
+                .allowsHitTesting(!showPlayModeMenu)
 
             Spacer()
 
@@ -1107,6 +1212,18 @@ struct FullPlayerView: View {
             .buttonStyle(.plain)
             .accessibilityLabel("播放队列")
         }
+    }
+
+    private func playModeButton(isCompact: Bool) -> some View {
+        Button { handlePlayModeButtonTap() } label: {
+            Image(systemName: player.playMode.iconName)
+                .font(.system(size: isCompact ? 18 : 20, weight: .medium))
+                .foregroundStyle(player.playMode == .sequence ? Color.white.opacity(0.78) : Color.white)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(player.playMode.label)
     }
 
     private var playModePopupCard: some View {

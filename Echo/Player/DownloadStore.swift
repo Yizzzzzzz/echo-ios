@@ -417,7 +417,7 @@ final class DownloadStore: ObservableObject {
             for candidate in candidates {
                 if Task.isCancelled { return }
                 do {
-                    resolvedAudio = try await resolver.resolve(song, quality: candidate.rawValue)
+                    resolvedAudio = try await resolver.resolve(song, quality: candidate.rawValue, mode: .download)
                     usedQuality = candidate
                     break
                 } catch {
