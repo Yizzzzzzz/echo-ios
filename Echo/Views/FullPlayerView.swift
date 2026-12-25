@@ -398,7 +398,7 @@ struct FullPlayerView: View {
             onReturnDragChanged: { dragReturn(dx: $0, width: size.width) },
             onReturnDragEnded: { endReturn(dx: $0, velocity: $1, width: size.width) },
             onBackToCover: { setShowingLyrics(false) },
-            onDismissPlayer: closePlayer,
+            onDismissPlayer: { _ = closePlayer() },
             onShowTimer: { showTimer = true },
             onShowDlnaCast: { showDlnaCastSheet = true },
             onShowAddToPlaylist: { addingToPlaylist = player.currentSong },
