@@ -3,7 +3,7 @@ import CryptoKit
 
 enum CacheBehaviorSettings {
     static let prefetchNextEnabledKey = "echo.cache.prefetchNext"
-    static let prefetchWifiOnlyKey = "echo.cache.prefetchWifiOnly"
+    static let prefetchWifiOnlyKey = "echo.cache.prefetchWifiOnly.v2"
     static let streamCacheEnabledKey = "echo.cache.streamCache"
 
     static var prefetchNextEnabled: Bool {
@@ -12,8 +12,16 @@ enum CacheBehaviorSettings {
     }
 
     static var prefetchWifiOnly: Bool {
-        get { UserDefaults.standard.object(forKey: prefetchWifiOnlyKey) as? Bool ?? true }
-        set { UserDefaults.standard.set(newValue, forKey: prefetchWifiOnlyKey) }
+        get { prefetchWifiOnly(in: .standard) }
+        set { setPrefetchWifiOnly(newValue, in: .standard) }
+    }
+
+    static func prefetchWifiOnly(in defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: prefetchWifiOnlyKey) as? Bool ?? false
+    }
+
+    static func setPrefetchWifiOnly(_ value: Bool, in defaults: UserDefaults) {
+        defaults.set(value, forKey: prefetchWifiOnlyKey)
     }
 
     static var streamCacheEnabled: Bool {

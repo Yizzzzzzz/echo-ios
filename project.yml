@@ -8,12 +8,15 @@ targets:
     type: application
     platform: iOS
     sources: [Echo]
+    dependencies: [{sdk: MediaToolbox.framework}]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.kangkang.echo
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "5.0"
+        CLANG_ENABLE_OBJC_ARC: YES
+        SWIFT_OBJC_BRIDGING_HEADER: Echo/Player/EchoAudioTap.h
         TARGETED_DEVICE_FAMILY: "1,2"
         INFOPLIST_FILE: Echo/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -26,4 +29,5 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.kangkang.echo.tests
+        CLANG_ENABLE_OBJC_ARC: YES
         GENERATE_INFOPLIST_FILE: YES

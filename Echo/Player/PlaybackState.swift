@@ -98,3 +98,31 @@ struct PlaybackStore {
         return (queue, restored.index, restored.time)
     }
 }
+
+/// One event per failed song, after all of its candidates and backup URLs.
+struct PlaybackFailureRun {
+    enum Decision: Equatable {
+        case stop
+        case limitReached
+        case skip(to: Int)
+    }
+
+    static let limit = 5
+    private var failedIDs: Set<String> = []
+
+    mutating func reset() {
+        failedIDs.removeAll()
+    }
+
+    mutating func exhaustedSource(in queue: [Song], current: Int, mode: PlayMode, excluding disliked: Set<String>,
+                                  enabled: Bool, wantsPlayback: Bool, privateFM: Bool, casting: Bool) -> Decision {
+        guard enabled, wantsPlayback, !privateFM, !casting, mode != .repeatOne,
+              queue.indices.contains(current) else { return .stop }
+        failedIDs.insert(queue[current].id)
+        guard failedIDs.count < Self.limit else { return .limitReached }
+        // A short queue can run out sooner. Never wrap or shuffle back to a failed song.
+        guard let next = playbackSuccessor(in: queue, current: current, mode: mode,
+                                           excluding: disliked.union(failedIDs)) else { return .stop }
+        return .skip(to: next)
+    }
+}

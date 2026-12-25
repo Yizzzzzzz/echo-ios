@@ -95,25 +95,59 @@ struct MarqueeText: View {
     }
 }
 
-// MARK: - 135 + 043 + 165 Thin Progress Bar with Elapsed/-Remaining, Lyric Preview & Haptics
+// MARK: - 135 + 043 + 165 Mood Swell & Thin Progress Bar with Elapsed/-Remaining, Lyric Preview & Haptics
 
-struct MoodWaveProgressBar: View {
+/// 封面和歌词页共用播放器发布的快照，进度更新只刷新叶视图。
+@MainActor
+struct PlayerProgressBarLeaf: View {
+    let isActive: Bool
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var progress: PlaybackProgress
+    @EnvironmentObject private var theme: ThemeManager
+
+    var body: some View {
+        let songId = player.currentSong?.id
+        MoodWaveProgressBar(
+            currentTime: progress.currentTime,
+            duration: progress.duration,
+            canSeek: player.canSeek,
+            songId: songId,
+            moodChorusData: player.moodChorusData,
+            lyrics: player.lyrics,
+            lyricOffset: player.lyricOffset,
+            isPlaying: isActive && player.isPlaying,
+            harmonizeColor: theme.accentColor,
+            onSeek: { time in
+                guard player.currentSong?.id == songId else { return }
+                player.seek(to: time)
+            }
+        )
+        .id(songId)
+    }
+}
+
+@MainActor
+private struct MoodWaveProgressBar: View {
     let currentTime: TimeInterval
     let duration: TimeInterval
     let canSeek: Bool
-    let accentColor: Color
     let songId: String?
+    let moodChorusData: MoodChorusData?
     let lyrics: [LyricLine]
     let lyricOffset: Double
+    let isPlaying: Bool
+    let harmonizeColor: Color
     let onSeek: (TimeInterval) -> Void
-    var showRemaining: Bool = true
 
+    @AppStorage(EchoPlayerStorageKeys.moodWaveEnabled) private var moodWaveEnabled = true
     @AppStorage(EchoPlayerStorageKeys.lyricsHapticsEnabled) private var hapticsEnabled = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.displayScale) private var displayScale
 
     @State private var isDragging = false
     @State private var dragTime: TimeInterval = 0
     @State private var lastPreviewLineId: Int?
+    @State private var renderCache = MoodProgressBarRenderCache()
 
     private var safeDuration: TimeInterval { max(duration, 1) }
     private var displayTime: TimeInterval { isDragging ? dragTime : currentTime }
@@ -129,25 +163,54 @@ struct MoodWaveProgressBar: View {
         return nil
     }
 
+    private static func wavePhase(at date: Date) -> Double {
+        let cycleSeconds = 2.0
+        let raw = date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: cycleSeconds)
+        let positive = raw < 0 ? raw + cycleSeconds : raw
+        return (positive / cycleSeconds) * 2.0 * .pi
+    }
+
     var body: some View {
+        let harmonizeRGBA = MoodRGBA(swiftUIColor: harmonizeColor, userInterfaceStyle: .dark)
+        let resolved = renderCache.resolveModel(
+            songId: songId,
+            data: moodChorusData,
+            duration: duration,
+            harmonize: harmonizeRGBA,
+            isDragging: isDragging,
+            enabled: moodWaveEnabled
+        )
+        let rippleActive = moodWaveEnabled
+            && isPlaying
+            && !isDragging
+            && !reduceMotion
+            && resolved.track != nil
+            && resolved.ink != nil
+            && !(resolved.track?.swell.isStillAt(fraction) ?? true)
+
         VStack(spacing: 6) {
             ZStack(alignment: .top) {
                 GeometryReader { geo in
                     let width = max(1, geo.size.width)
                     let trackHeight: CGFloat = isDragging ? 7 : 4
 
-                    ZStack(alignment: .leading) {
-                        Capsule(style: .continuous)
-                            .fill(Color.white.opacity(0.24))
-                            .frame(height: trackHeight)
-
-                        Capsule(style: .continuous)
-                            .fill(Color.white.opacity(isDragging ? 1.0 : 0.92))
-                            .frame(width: max(trackHeight, width * fraction), height: trackHeight)
-                            .shadow(color: .black.opacity(0.18), radius: 2, y: 1)
+                    TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !rippleActive)) { timeline in
+                        let phase = rippleActive ? Self.wavePhase(at: timeline.date) : 0
+                        MoodProgressCanvasView(
+                            trackThickness: trackHeight,
+                            fraction: fraction,
+                            displayScale: displayScale,
+                            moodWaveEnabled: moodWaveEnabled,
+                            isDragging: isDragging,
+                            rippleActive: rippleActive,
+                            phase: phase,
+                            swellTrack: resolved.track,
+                            progressInk: resolved.ink,
+                            cache: renderCache
+                        )
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isDragging)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isDragging)
                     .contentShape(Rectangle())
                     .gesture(
                         DragGesture(minimumDistance: 0)
@@ -200,7 +263,7 @@ struct MoodWaveProgressBar: View {
             HStack {
                 Text(formatTime(displayTime))
                 Spacer()
-                Text(showRemaining ? "-\(formatTime(remainingTime))" : formatTime(duration))
+                Text("-\(formatTime(remainingTime))")
             }
             .font(.caption2.monospacedDigit().weight(.medium))
             .foregroundStyle(Color.white.opacity(0.68))
@@ -218,9 +281,108 @@ struct MoodWaveProgressBar: View {
     }
 
     private func formatTime(_ seconds: TimeInterval) -> String {
-        guard seconds.isFinite && seconds >= 0 else { return "0:00" }
-        let total = Int(seconds)
+        guard seconds >= 0, let total = Int(exactly: seconds.rounded(.down)) else { return "0:00" }
         return String(format: "%d:%02d", total / 60, total % 60)
+    }
+}
+
+private struct MoodProgressCanvasView: View, Animatable {
+    var trackThickness: CGFloat
+    let fraction: Double
+    let displayScale: CGFloat
+    let moodWaveEnabled: Bool
+    let isDragging: Bool
+    let rippleActive: Bool
+    let phase: Double
+    let swellTrack: SwellTrack?
+    let progressInk: ProgressInk?
+    let cache: MoodProgressBarRenderCache
+
+    var animatableData: CGFloat {
+        get { trackThickness }
+        set { trackThickness = newValue }
+    }
+
+    var body: some View {
+        Canvas { context, size in
+            let width = max(1, size.width)
+            let centerY = size.height / 2
+            let clampedFraction = fraction.isFinite ? min(1, max(0, fraction)) : 0
+            let half = max(1, trackThickness / 2)
+            let baseActiveColor = Color.white.opacity(isDragging ? 1.0 : 0.92)
+            let baseInactiveColor = Color.white.opacity(0.24)
+
+            guard moodWaveEnabled, let swellTrack else {
+                // 开关关闭或无副歌数据时绘制普通圆角细条
+                let fullRect = CGRect(x: 0, y: centerY - half, width: width, height: trackThickness)
+                let fullPath = Path(roundedRect: fullRect, cornerRadius: half, style: .continuous)
+                context.fill(fullPath, with: .color(baseInactiveColor))
+
+                let activeWidth = min(width, max(trackThickness, width * CGFloat(clampedFraction)))
+                let activeRect = CGRect(x: 0, y: centerY - half, width: activeWidth, height: trackThickness)
+                let activePath = Path(roundedRect: activeRect, cornerRadius: half, style: .continuous)
+                context.fill(activePath, with: .color(baseActiveColor))
+                return
+            }
+
+            let contourPath = cache.contourPath(
+                track: swellTrack,
+                width: width,
+                y: centerY,
+                half: half,
+                lift: SwellTrack.flatSwellHalfHeight,
+                progress: clampedFraction,
+                phase: phase,
+                rippleActive: rippleActive
+            )
+
+            let scale = max(1, displayScale)
+            let rawProgressX = width * CGFloat(clampedFraction)
+            let splitX = min(width, max(0, (rawProgressX * scale).rounded() / scale))
+
+            let playedShading: GraphicsContext.Shading
+            let unplayedShading: GraphicsContext.Shading
+            if let progressInk {
+                let stops = cache.gradientStops(
+                    ink: progressInk,
+                    width: width,
+                    shoulderWidth: ProgressInk.chorusShoulder
+                )
+                if stops.played.count >= 2 {
+                    playedShading = .linearGradient(
+                        Gradient(stops: stops.played),
+                        startPoint: CGPoint(x: 0, y: centerY),
+                        endPoint: CGPoint(x: width, y: centerY)
+                    )
+                } else {
+                    playedShading = .color(baseActiveColor)
+                }
+                if stops.unplayed.count >= 2 {
+                    unplayedShading = .linearGradient(
+                        Gradient(stops: stops.unplayed),
+                        startPoint: CGPoint(x: 0, y: centerY),
+                        endPoint: CGPoint(x: width, y: centerY)
+                    )
+                } else {
+                    unplayedShading = .color(baseInactiveColor)
+                }
+            } else {
+                playedShading = .color(baseActiveColor)
+                unplayedShading = .color(baseInactiveColor)
+            }
+
+            if splitX > 0 {
+                var leftContext = context
+                leftContext.clip(to: Path(CGRect(x: 0, y: 0, width: splitX, height: size.height)))
+                leftContext.fill(contourPath, with: playedShading)
+            }
+
+            if splitX < width {
+                var rightContext = context
+                rightContext.clip(to: Path(CGRect(x: splitX, y: 0, width: width - splitX, height: size.height)))
+                rightContext.fill(contourPath, with: unplayedShading)
+            }
+        }
     }
 }
 

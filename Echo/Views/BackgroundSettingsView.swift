@@ -82,12 +82,23 @@ struct BackgroundSettingsView: View {
             }
 
             Section {
-                Toggle("播放页封面模糊背景", isOn: $store.playerCoverBlurEnabled)
-                Toggle("动态缓慢缩放背景", isOn: $store.dynamicBackgroundEnabled)
+                Toggle("模糊封面", isOn: $store.backdrop.blurEnabled)
+                if store.backdrop.blurEnabled {
+                    VStack {
+                        LabeledContent("模糊强度", value: "\(Int(store.coverBlurAmount.rounded()))")
+                        Slider(value: $store.coverBlurAmount, in: 0...500, step: 5)
+                    }
+                    VStack {
+                        LabeledContent("压暗程度", value: "\(Int((store.coverBlurDarken * 100).rounded()))%")
+                        Slider(value: $store.coverBlurDarken, in: 0...0.8, step: 0.05)
+                    }
+                }
+                Toggle("动态背景", isOn: $store.backdrop.dynamicEnabled)
+                Toggle("音频律动", isOn: $store.backdrop.reactiveEnabled)
             } header: {
                 Text("播放页与动效")
             } footer: {
-                Text("当系统开启「减弱动态效果」时，动态背景会自动暂停。")
+                Text("音频律动会同时开启动态背景。开启「减弱动态效果」后暂停动效，低电量模式下降低帧率。")
             }
 
             Section {
@@ -179,8 +190,6 @@ extension View {
 @MainActor
 struct AppBackgroundLayer: View {
     @ObservedObject private var store = BackgroundSettingsStore.shared
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var animateScale = false
 
     var body: some View {
         GeometryReader { proxy in
@@ -191,37 +200,16 @@ struct AppBackgroundLayer: View {
                         .resizable()
                         .scaledToFill()
                         .frame(width: proxy.size.width, height: proxy.size.height)
-                        .scaleEffect(shouldAnimate && animateScale ? 1.08 : 1.0)
                         .blur(radius: store.blurRadius)
                         .opacity(store.opacity)
                         .overlay(Color.black.opacity(store.dimming))
                         .clipped()
-                        .onAppear {
-                            updateAnimation()
-                        }
-                        .onChange(of: shouldAnimate) { _, _ in
-                            updateAnimation()
-                        }
                 }
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
             .clipped()
         }
         .ignoresSafeArea()
-    }
-
-    private var shouldAnimate: Bool {
-        store.dynamicBackgroundEnabled && !reduceMotion
-    }
-
-    private func updateAnimation() {
-        if shouldAnimate {
-            withAnimation(.easeInOut(duration: 14).repeatForever(autoreverses: true)) {
-                animateScale = true
-            }
-        } else {
-            animateScale = false
-        }
     }
 }
 
@@ -231,8 +219,6 @@ struct PlayerCoverBackgroundLayer: View {
     let fallbackColors: [Color]
 
     @ObservedObject private var store = BackgroundSettingsStore.shared
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var animateScale = false
 
     var body: some View {
         GeometryReader { proxy in
@@ -243,41 +229,33 @@ struct PlayerCoverBackgroundLayer: View {
                     endPoint: .bottom
                 )
 
-                if store.playerCoverBlurEnabled, let coverURL {
+                if store.backdrop.dynamicEnabled {
+                    FlowingCoverBackground(coverURL: coverURL, reactive: store.backdrop.reactiveEnabled)
+                } else if store.backdrop.blurEnabled, let coverURL {
                     CachedImage(url: coverURL) { image in
+                        // Android blurs a 640px remote or 384px local thumbnail before cropping.
+                        let size = proxy.size
+                        let strength = coverURL.isFileURL ? min(64, store.coverBlurAmount) : store.coverBlurAmount
+                        let reference: CGFloat = coverURL.isFileURL ? 384 : 640
+                        let scale = max(1, strength / 25)
                         image
                             .resizable()
                             .scaledToFill()
-                            .frame(width: proxy.size.width, height: proxy.size.height)
-                            .scaleEffect(shouldAnimate && animateScale ? 1.15 : 1.05)
-                            .blur(radius: max(18, store.blurRadius))
-                            .opacity(max(0.45, store.opacity))
-                            .overlay(Color.black.opacity(max(0.25, store.dimming)))
+                            .frame(width: size.width / scale, height: size.height / scale)
+                            .clipped()
+                            .blur(radius: min(25, strength) * max(size.width, size.height) / reference, opaque: true)
+                            .scaleEffect(scale)
+                            .frame(width: size.width, height: size.height)
+                            .overlay(Color.black.opacity(store.coverBlurDarken))
                             .clipped()
                     } placeholder: {
                         Color.clear
                     }
-                    .onAppear { updateAnimation() }
-                    .onChange(of: shouldAnimate) { _, _ in updateAnimation() }
                 }
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
             .clipped()
         }
         .ignoresSafeArea()
-    }
-
-    private var shouldAnimate: Bool {
-        store.dynamicBackgroundEnabled && !reduceMotion
-    }
-
-    private func updateAnimation() {
-        if shouldAnimate {
-            withAnimation(.easeInOut(duration: 16).repeatForever(autoreverses: true)) {
-                animateScale = true
-            }
-        } else {
-            animateScale = false
-        }
     }
 }

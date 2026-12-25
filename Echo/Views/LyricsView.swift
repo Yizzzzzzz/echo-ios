@@ -642,7 +642,7 @@ struct LyricsView: View {
 
     private var bottomSection: some View {
         VStack(spacing: isCompact ? 10 : 14) {
-            LyricsProgressBarLeaf()
+            PlayerProgressBarLeaf(isActive: isActive && bottomOpacity > 0)
 
             HStack(spacing: isCompact ? 42 : 52) {
                 Button(action: player.previous) {
@@ -1050,26 +1050,6 @@ private struct CurrentLineSweepLeaf: View {
             duration: progress.duration,
             lyricOffset: player.lyricOffset,
             songID: player.currentSong?.id
-        )
-    }
-}
-
-/// 歌词页进度条叶视图：观察 progress，避免 LyricsView 本体随 2Hz 进度失效。
-@MainActor
-private struct LyricsProgressBarLeaf: View {
-    @EnvironmentObject private var player: AudioPlayerManager
-    @EnvironmentObject private var progress: PlaybackProgress
-
-    var body: some View {
-        MoodWaveProgressBar(
-            currentTime: progress.currentTime,
-            duration: progress.duration,
-            canSeek: player.canSeek,
-            accentColor: .white,
-            songId: player.currentSong?.id,
-            lyrics: player.lyrics,
-            lyricOffset: player.lyricOffset,
-            onSeek: { player.seek(to: $0) }
         )
     }
 }

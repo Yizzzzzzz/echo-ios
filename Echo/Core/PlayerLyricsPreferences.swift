@@ -14,6 +14,12 @@ enum EchoPlayerStorageKeys {
     // 047
     static let skipDisliked = "echo.player.skipDisliked"
 
+    static let skipFailed = "echo.player.skipFailed"
+
+    static var isSkipFailedEnabled: Bool {
+        UserDefaults.standard.object(forKey: skipFailed) as? Bool ?? true
+    }
+
     static var isSkipDislikedEnabled: Bool {
         if UserDefaults.standard.object(forKey: skipDisliked) == nil { return true }
         return UserDefaults.standard.bool(forKey: skipDisliked)
@@ -318,6 +324,10 @@ struct MoodChorusData: Codable, Equatable, Sendable {
     let segments: [MoodSegment]
     let chorusRanges: [ChorusRange]
     let updatedAt: Date
+    // Optional for pre-timeline records and importers that only supply one layer.
+    var duration: TimeInterval? = nil
+    var estimatedSegments: Bool? = nil
+    var estimatedChorus: Bool? = nil
 }
 
 enum MoodChorusStore {

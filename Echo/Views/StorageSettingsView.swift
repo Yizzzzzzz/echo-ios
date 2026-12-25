@@ -13,7 +13,7 @@ struct StorageSettingsView: View {
     @State private var message = ""
     @AppStorage(CacheBehaviorSettings.streamCacheEnabledKey) private var streamCacheEnabled = true
     @AppStorage(CacheBehaviorSettings.prefetchNextEnabledKey) private var prefetchNextEnabled = true
-    @AppStorage(CacheBehaviorSettings.prefetchWifiOnlyKey) private var prefetchWifiOnly = true
+    @AppStorage(CacheBehaviorSettings.prefetchWifiOnlyKey) private var prefetchWifiOnly = false
 
     private var lyricsCacheDir: URL {
         let fm = FileManager.default

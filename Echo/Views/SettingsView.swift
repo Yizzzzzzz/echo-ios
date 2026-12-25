@@ -375,6 +375,52 @@ private struct MineCategoryOrderSettingsView: View {
     }
 }
 
+enum ThemePresetSelection {
+    static func isPlatformThemeSelected(
+        _ theme: EchoTheme,
+        current: EchoTheme,
+        useCustomSeedColor: Bool,
+        coverColorEnabled: Bool
+    ) -> Bool {
+        !coverColorEnabled && !useCustomSeedColor && current == theme
+    }
+
+    static func isSeedPresetSelected(
+        _ hex: String,
+        seedColorHex: String,
+        useCustomSeedColor: Bool,
+        coverColorEnabled: Bool
+    ) -> Bool {
+        !coverColorEnabled
+            && useCustomSeedColor
+            && seedColorHex.caseInsensitiveCompare(hex) == .orderedSame
+    }
+
+    @MainActor
+    static func selectPlatformTheme(
+        _ item: EchoTheme,
+        theme: ThemeManager,
+        coverColor: CoverColorStore
+    ) {
+        theme.current = item
+        theme.useCustomSeedColor = false
+        coverColor.isEnabled = false
+        theme.coverPalette = nil
+    }
+
+    @MainActor
+    static func selectSeedColor(
+        hex: String,
+        theme: ThemeManager,
+        coverColor: CoverColorStore
+    ) {
+        theme.seedColorHex = hex
+        theme.useCustomSeedColor = true
+        coverColor.isEnabled = false
+        theme.coverPalette = nil
+    }
+}
+
 @MainActor
 private struct ThemeSettings: View {
     @EnvironmentObject private var theme: ThemeManager
@@ -384,8 +430,11 @@ private struct ThemeSettings: View {
         Binding(
             get: { ThemeColorHelper.color(fromHex: theme.seedColorHex) ?? theme.current.accentColor },
             set: { newColor in
-                theme.seedColorHex = ThemeColorHelper.hexString(from: newColor)
-                theme.useCustomSeedColor = true
+                ThemePresetSelection.selectSeedColor(
+                    hex: ThemeColorHelper.hexString(from: newColor),
+                    theme: theme,
+                    coverColor: coverColor
+                )
             }
         )
     }
@@ -407,9 +456,18 @@ private struct ThemeSettings: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 12) {
                             ForEach(ThemeManager.seedPresets, id: \.hex) { preset in
-                                let selected = theme.seedColorHex.caseInsensitiveCompare(preset.hex) == .orderedSame
+                                let selected = ThemePresetSelection.isSeedPresetSelected(
+                                    preset.hex,
+                                    seedColorHex: theme.seedColorHex,
+                                    useCustomSeedColor: theme.useCustomSeedColor,
+                                    coverColorEnabled: coverColor.isEnabled
+                                )
                                 Button {
-                                    theme.seedColorHex = preset.hex
+                                    ThemePresetSelection.selectSeedColor(
+                                        hex: preset.hex,
+                                        theme: theme,
+                                        coverColor: coverColor
+                                    )
                                 } label: {
                                     VStack(spacing: 4) {
                                         Circle()
@@ -437,26 +495,38 @@ private struct ThemeSettings: View {
             } header: {
                 Text("种子色")
             } footer: {
-                Text("开启后将基于所选种子色派生强调色与容器色；关闭时恢复使用下方平台主题配色。")
+                Text("开启后仅改变强调色与选中态，不改变页面背景；关闭时恢复使用下方平台主题预设。")
             }
 
-            Section("平台主题预设") {
+            Section {
                 ForEach(EchoTheme.allCases) { item in
                     Button {
-                        theme.current = item
-                        theme.useCustomSeedColor = false
+                        ThemePresetSelection.selectPlatformTheme(
+                            item,
+                            theme: theme,
+                            coverColor: coverColor
+                        )
                     } label: {
                         HStack(spacing: 12) {
                             Circle().fill(item.accentColor).frame(width: 24, height: 24)
                             Text(item.displayName).foregroundStyle(.primary)
                             Spacer()
-                            if !theme.useCustomSeedColor && theme.current == item {
+                            if ThemePresetSelection.isPlatformThemeSelected(
+                                item,
+                                current: theme.current,
+                                useCustomSeedColor: theme.useCustomSeedColor,
+                                coverColorEnabled: coverColor.isEnabled
+                            ) {
                                 Image(systemName: "checkmark").foregroundStyle(.tint)
                             }
                         }
                     }
                     .buttonStyle(.plain)
                 }
+            } header: {
+                Text("平台主题预设")
+            } footer: {
+                Text("仅改变强调色与选中态，不改变页面背景。")
             }
 
             Section {
@@ -481,7 +551,7 @@ private struct ThemeSettings: View {
             } header: {
                 Text("封面取色")
             } footer: {
-                Text("开启后，播放页背景渐变与强调色将自动跟随当前歌曲封面主色；关闭或无封面时回退至平台主题配色。")
+                Text("开启后仅随当前歌曲封面主色改变强调色与选中态，不改变页面背景；关闭或无封面时回退至上方主题设置。")
             }
         }
         .listStyle(.insetGrouped)

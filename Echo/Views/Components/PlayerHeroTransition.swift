@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 enum HeroAnchorID: Hashable {
@@ -97,23 +98,60 @@ struct AnimatableProgressReader<Content: View>: View, Animatable {
     }
 }
 
-struct PlayerPresentation {
+struct PlayerPresentation: Equatable {
+    let progress: Double
     let backgroundOpacity: Double
     let chromeOpacity: Double
     let chromeOffsetY: CGFloat
     let coverOpacity: Double
+    let surfaceScale: CGFloat
+    let surfaceOffsetY: CGFloat
+    let surfaceCornerRadius: CGFloat
+    /// 非交互式展开/收起/回弹动画进行中，用于阻断并发点击与手势。
     let isTransitioning: Bool
+    /// 手势跟手退出进行中（允许当前 DragGesture 持续回调，但封面与表面已进入收起映射）。
+    let isInteractiveDismiss: Bool
 
-    static let settled = PlayerPresentation(progress: 1, reduceMotion: false, isTransitioning: false)
+    static let settled = PlayerPresentation(
+        progress: 1,
+        reduceMotion: false,
+        useHeroCover: false,
+        isTransitioning: false,
+        isInteractiveDismiss: false
+    )
 
-    init(progress: Double, reduceMotion: Bool, isTransitioning: Bool = true) {
-        let p = min(1, max(0, progress))
+    init(
+        progress: Double,
+        reduceMotion: Bool,
+        useHeroCover: Bool? = nil,
+        isTransitioning: Bool = true,
+        isInteractiveDismiss: Bool = false,
+        suppressSurfaceTransform: Bool = false
+    ) {
+        let p = min(1, max(0, progress.isFinite ? progress : 0))
+        let dismiss = 1 - p
+        let heroCover = useHeroCover ?? (!reduceMotion && (isTransitioning || isInteractiveDismiss))
+        let disableTransform = reduceMotion || suppressSurfaceTransform
+        self.progress = p
         self.isTransitioning = isTransitioning
+        self.isInteractiveDismiss = isInteractiveDismiss
         // 背景先到位，控件后半程才淡入上移；收起时顺序自动反转。
-        backgroundOpacity = reduceMotion ? p : min(1, p / 0.45)
-        chromeOpacity = reduceMotion ? p : max(0, (p - 0.5) / 0.5)
+        backgroundOpacity = reduceMotion ? p : min(1, p / 0.55)
+        chromeOpacity = reduceMotion ? p : max(0, (p - 0.48) / 0.52)
         chromeOffsetY = reduceMotion ? 0 : 14 * CGFloat(1 - chromeOpacity)
-        coverOpacity = reduceMotion || !isTransitioning ? p : 0
+        coverOpacity = heroCover ? 0 : (reduceMotion ? p : backgroundOpacity)
+        // 向下缩小收进迷你播放器：封面作为焦点向底部收拢，整体表面圆角缩小下移，不随手指右移。
+        surfaceScale = disableTransform ? 1 : 1 - 0.14 * CGFloat(dismiss)
+        surfaceOffsetY = disableTransform ? 0 : 56 * CGFloat(dismiss)
+        surfaceCornerRadius = disableTransform ? 0 : CGFloat(min(1, dismiss * 3.0)) * 34
+    }
+
+    /// 将左往右滑手势的原始进度 (0...1) 映射为向下缩小收进的跟手进度。
+    /// 保留松手前的可见附着感，松手提交后再平滑收完剩余行程。
+    static func interactiveDismissFraction(for rawProgress: Double) -> Double {
+        guard rawProgress.isFinite, rawProgress > 0 else { return 0 }
+        let clamped = min(1, max(0, rawProgress))
+        return 0.68 * (1 - pow(1 - clamped, 1.35))
     }
 }
 

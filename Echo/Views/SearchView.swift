@@ -168,6 +168,7 @@ struct SearchView: View {
                 .scrollDismissesKeyboard(.immediately)
             }
             .echoPageBackground()
+            .echoTabNavigationBarBackground()
             .navigationTitle("搜索")
             .navigationBarTitleDisplayMode(.large)
             .navigationDestination(item: $linkDestination) { dest in

@@ -13,6 +13,7 @@ struct PlayerPageSettingsView: View {
     @AppStorage(EchoPlayerStorageKeys.lyricsHapticsEnabled) private var hapticsEnabled = true
     @AppStorage(EchoPlayerStorageKeys.mixWithOthers) private var mixWithOthers = false
     @AppStorage(EchoPlayerStorageKeys.skipDisliked) private var skipDisliked = true
+    @AppStorage(EchoPlayerStorageKeys.skipFailed) private var skipFailed = true
     @State private var confirmClearDislikes = false
 
     var body: some View {
@@ -59,15 +60,16 @@ struct PlayerPageSettingsView: View {
 
             Section {
                 Toggle("播放时自动跳过不喜欢", isOn: $skipDisliked)
+                Toggle("播放失败时自动跳过", isOn: $skipFailed)
                 LabeledContent("不喜欢歌曲数", value: "\(library.dislikes.count) 首")
                 Button("清空不喜欢", role: .destructive) {
                     confirmClearDislikes = true
                 }
                 .disabled(library.dislikes.isEmpty)
             } header: {
-                Text("不喜欢")
+                Text("自动跳过")
             } footer: {
-                Text("开启后，切歌与自动连播将跳过已标记为不喜欢的歌曲。")
+                Text("所有音源均失败后尝试下一首，连续失败 5 首后停止。单曲循环、私人 FM 和 DLNA 投屏时不自动跳过失败歌曲。")
             }
         }
         .listStyle(.insetGrouped)

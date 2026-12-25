@@ -151,7 +151,7 @@ private struct MainTabView: View {
     @AppStorage(EchoAppStorageKeys.onboardingCompleted) private var onboardingCompleted = false
     @AppStorage(EchoAppStorageKeys.hideHomeTab) private var hideHomeTab = false
     @State private var selectedTab: Int = EchoStartTab.resolveInitialTab()
-    private enum Phase { case collapsed, expanding, expanded, collapsing }
+    private enum Phase { case collapsed, expanding, expanded, draggingCollapse, collapsing, restoring }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var phase: Phase = .collapsed
@@ -164,7 +164,8 @@ private struct MainTabView: View {
     @State private var heroTo: HeroCoverFrame?
     @State private var fadeOnly = false
 
-    private var transitioning: Bool { phase == .expanding || phase == .collapsing }
+    private var transitioning: Bool { phase == .expanding || phase == .collapsing || phase == .restoring }
+    private var heroActive: Bool { phase != .collapsed && phase != .expanded }
 
     private let tabs: [TabItemSpec] = [
         TabItemSpec(index: 0, title: "首页", icon: "house", activeIcon: "house.fill"),
@@ -193,6 +194,18 @@ private struct MainTabView: View {
                 playerLayer
                     .transition(.identity)
                     .zIndex(100)
+            }
+        }
+        .overlay(alignment: .top) {
+            if let notice = player.skipNotice {
+                Text(notice)
+                    .font(.subheadline)
+                    .lineLimit(2)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(.regularMaterial, in: Capsule())
+                    .padding()
+                    .allowsHitTesting(false)
             }
         }
         .environment(\.playSelection, PlaySelection(expand: expand))
@@ -268,10 +281,23 @@ private struct MainTabView: View {
 
     private var playerLayer: some View {
         AnimatableProgressReader(progress: progress) { p in
+            let awaitingExpandAnchor = phase == .expanding && heroTo == nil && !fadeOnly
+            let currentPresentation: PlayerPresentation = heroActive
+                ? PlayerPresentation(
+                    progress: p,
+                    reduceMotion: reduceMotion,
+                    useHeroCover: !fadeOnly,
+                    isTransitioning: transitioning,
+                    isInteractiveDismiss: phase == .draggingCollapse,
+                    suppressSurfaceTransform: awaitingExpandAnchor
+                )
+                : .settled
             ZStack {
                 FullPlayerView(
-                    presentation: transitioning ? PlayerPresentation(progress: p, reduceMotion: fadeOnly) : .settled,
+                    presentation: currentPresentation,
                     onCollapseAnchorChange: { collapseAnchor = $0 },
+                    onInteractiveDismissChanged: updateInteractiveCollapse,
+                    onInteractiveDismissEnded: finishInteractiveCollapse,
                     onDismiss: collapse
                 )
                 .allowsHitTesting(!transitioning)
@@ -279,15 +305,17 @@ private struct MainTabView: View {
 
                 if transitioning {
                     Color.clear.ignoresSafeArea().contentShape(Rectangle()).onTapGesture {}
-                    if !fadeOnly, let heroFrom, let heroTo, let song = player.currentSong {
-                        HeroCoverOverlay(url: library.displaySong(song).coverURL, from: heroFrom, to: heroTo, progress: p)
-                    }
+                }
+                if heroActive, !fadeOnly, let heroFrom, let heroTo, let song = player.currentSong {
+                    HeroCoverOverlay(url: library.displaySong(song).coverURL, from: heroFrom, to: heroTo, progress: p)
                 }
             }
         }
         .onPreferenceChange(HeroAnchorKey.self) { anchors in
-            playerAnchors = anchors
-            if let large = anchors[.large] {
+            if phase == .expanded || (phase == .expanding && heroTo == nil) {
+                playerAnchors = anchors
+            }
+            if phase == .expanding, heroTo == nil, let large = anchors[.large] {
                 startExpansion(destination: large)
             }
         }
@@ -329,6 +357,58 @@ private struct MainTabView: View {
         fadeOnly = reduceMotion || heroFrom == nil || heroTo == nil
         phase = .collapsing
         animatePlayer(expanding: false)
+    }
+
+    private func updateInteractiveCollapse(_ dismissProgress: Double) {
+        let clamped = dismissProgress.isFinite ? min(1, max(0, dismissProgress)) : 0
+        if phase == .expanded {
+            guard player.currentSong != nil else { return }
+            token += 1
+            heroFrom = miniAnchor
+            heroTo = playerAnchors[collapseAnchor]
+            fadeOnly = reduceMotion || heroFrom == nil || heroTo == nil
+            phase = .draggingCollapse
+        }
+        guard phase == .draggingCollapse else { return }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            progress = 1 - clamped
+        }
+    }
+
+    private func finishInteractiveCollapse(commit: Bool) {
+        if phase == .expanded {
+            if commit { collapse() }
+            return
+        }
+        guard phase == .draggingCollapse else { return }
+        token += 1
+        let request = token
+        let target: Double = commit ? 0 : 1
+        if abs(progress - target) < 0.0005 {
+            progress = target
+            phase = commit ? .collapsed : .expanded
+            heroFrom = nil
+            heroTo = nil
+            if commit { playerAnchors = [:] }
+            return
+        }
+        phase = commit ? .collapsing : .restoring
+        let animation: Animation = fadeOnly
+            ? .easeInOut(duration: 0.22)
+            : (commit
+                ? .spring(response: 0.36, dampingFraction: 0.86)
+                : .spring(response: 0.32, dampingFraction: 0.90))
+        withAnimation(animation, completionCriteria: .logicallyComplete) {
+            progress = target
+        } completion: {
+            guard token == request else { return }
+            phase = commit ? .collapsed : .expanded
+            heroFrom = nil
+            heroTo = nil
+            if commit { playerAnchors = [:] }
+        }
     }
 
     private func animatePlayer(expanding: Bool) {

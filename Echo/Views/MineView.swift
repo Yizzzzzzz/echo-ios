@@ -213,6 +213,7 @@ struct MineView: View {
                 }
             }
             .echoPageBackground()
+            .echoTabNavigationBarBackground()
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
             .navigationDestination(item: $route) { destination in
@@ -1738,7 +1739,7 @@ struct SongStrip: View {
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal)
+            .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
         }
     }
 }

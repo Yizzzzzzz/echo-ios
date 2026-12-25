@@ -47,6 +47,7 @@ struct DiscoverView: View {
                 .id(refresh)
             }
             .echoPageBackground()
+            .echoTabNavigationBarBackground()
             .refreshable {
                 refresh += 1
             }
@@ -105,7 +106,7 @@ struct DiscoverView: View {
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal)
+            .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
         }
     }
 
@@ -143,7 +144,7 @@ struct DiscoverView: View {
                     navigateToToplist = true
                 }
             }
-            .padding(.horizontal)
+            .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
         }
     }
 
@@ -198,7 +199,7 @@ struct DiscoverView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Label("继续播放", systemImage: "play.circle.fill")
                         .font(.headline)
-                        .padding(.horizontal)
+                        .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
                     SongStrip(songs: library.recentlyPlayed)
                 }
             }
@@ -272,12 +273,12 @@ private struct HomePlaylists: View {
         VStack(alignment: .leading, spacing: 10) {
             Label(title, systemImage: "music.note.list")
                 .font(.headline)
-                .padding(.horizontal)
+                .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
             if let lists {
                 if lists.isEmpty {
                     Button("重试") { retry += 1 }
                         .buttonStyle(.echoBorderlessCapsule)
-                        .padding(.horizontal)
+                        .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
                 }
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 12) {
@@ -297,11 +298,11 @@ private struct HomePlaylists: View {
                             .buttonStyle(.plain)
                         }
                     }
-                    .padding(.horizontal)
+                    .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
                 }
             } else {
                 ProgressView()
-                    .padding(.horizontal)
+                    .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
             }
         }
         .task(id: retry) {
@@ -344,37 +345,34 @@ private struct HomeSongs: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(songs?.isEmpty != false)
+                .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
             }
             if let songs {
                 if songs.isEmpty {
                     Button("重试") { retry += 1 }
                         .buttonStyle(.echoBorderlessCapsule)
+                        .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
                 } else if expanded {
                     allSongs
                 } else {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        LazyHStack(spacing: 12) {
-                            ForEach(Array(stride(from: 0, to: songs.count, by: 3)), id: \.self) { start in
-                                VStack(spacing: 10) {
-                                    ForEach(Array(songs.dropFirst(start).prefix(3))) { song in
-                                        row(song)
-                                    }
-                                }
-                                .padding(12)
-                                .echoCardSurface(cornerRadius: 14, coverActive: theme.coverPalette != nil)
-                                .containerRelativeFrame(.horizontal)
-                            }
+                    HomeSongCardStrip(
+                        songs: songs,
+                        currentSongId: player.currentSong?.id,
+                        coverActive: theme.coverPalette != nil,
+                        actionsForSong: { song in
+                            SongRowActions.playback(song, player: player, selection: playSelection)
+                        },
+                        onSelectSong: { song in
+                            playSelection(player, song: song, in: songs)
                         }
-                        .scrollTargetLayout()
-                    }
-                    .scrollTargetBehavior(.viewAligned)
+                    )
                 }
             } else {
                 ProgressView("正在加载…")
                     .font(.caption)
+                    .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
             }
         }
-        .padding(.horizontal, expanded ? 0 : 16)
         .navigationTitle(expanded ? title : "")
         .navigationBarTitleDisplayMode(.inline)
         .task(id: retry) {
@@ -609,12 +607,12 @@ private struct NeteaseAuthHomeSection: View {
                     .disabled(isLoading)
                 }
             }
-            .padding(.horizontal)
+            .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
 
             if isLoading && songs.isEmpty {
                 ProgressView("正在加载…")
                     .font(.caption)
-                    .padding(.horizontal)
+                    .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
             } else if let errorMessage, songs.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(errorMessage)
@@ -625,7 +623,7 @@ private struct NeteaseAuthHomeSection: View {
                     }
                     .buttonStyle(.echoBorderlessCapsule)
                 }
-                .padding(.horizontal)
+                .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
             } else if songs.isEmpty {
                 HStack(spacing: 10) {
                     Text("暂无推荐歌曲")
@@ -636,7 +634,7 @@ private struct NeteaseAuthHomeSection: View {
                     }
                     .font(.caption.weight(.medium))
                 }
-                .padding(.horizontal)
+                .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
             } else {
                 if let errorMessage {
                     HStack(spacing: 8) {
@@ -650,27 +648,19 @@ private struct NeteaseAuthHomeSection: View {
                         }
                         .font(.caption.weight(.semibold))
                     }
-                    .padding(.horizontal)
+                    .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
                 }
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: 12) {
-                        ForEach(Array(stride(from: 0, to: songs.count, by: 3)), id: \.self) { start in
-                            VStack(spacing: 10) {
-                                ForEach(Array(songs.dropFirst(start).prefix(3))) { song in
-                                    SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions.playback(song, player: player, selection: playSelection)) {
-                                        playSelection(player, song: song, in: songs)
-                                    }
-                                }
-                            }
-                            .padding(12)
-                            .echoCardSurface(cornerRadius: 14, coverActive: theme.coverPalette != nil)
-                            .containerRelativeFrame(.horizontal)
-                        }
+                HomeSongCardStrip(
+                    songs: songs,
+                    currentSongId: player.currentSong?.id,
+                    coverActive: theme.coverPalette != nil,
+                    actionsForSong: { song in
+                        SongRowActions.playback(song, player: player, selection: playSelection)
+                    },
+                    onSelectSong: { song in
+                        playSelection(player, song: song, in: songs)
                     }
-                    .scrollTargetLayout()
-                    .padding(.horizontal)
-                }
-                .scrollTargetBehavior(.viewAligned)
+                )
             }
         }
         .task(id: "\(retryToken)-\(credentials.meta(for: .netease).savedAt?.timeIntervalSince1970 ?? 0)") {
