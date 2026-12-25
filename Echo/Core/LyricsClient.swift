@@ -60,7 +60,7 @@ struct LyricsClient: Sendable {
             tried.insert(.amll)
             best = await fetchWordFirst(song, primary: primary, preferWords: preferWords,
                                         forceAMLL: preferred == .amll)
-            if let best = best, best.lines.contains(where: \.hasWordTiming) { return best }
+            if let best = best, best.lines.contains(where: { $0.hasWordTiming }) { return best }
         }
 
         if let best = best, !preferWords { return best }
@@ -69,7 +69,7 @@ struct LyricsClient: Sendable {
             guard tried.insert(source).inserted else { continue }
             try Task.checkCancellation()
             guard let result = await fetchFromSource(source, song: song, preferWords: preferWords) else { continue }
-            if !preferWords || preferred == .lrclib || result.lines.contains(where: \.hasWordTiming) { return result }
+            if !preferWords || preferred == .lrclib || result.lines.contains(where: { $0.hasWordTiming }) { return result }
             if best == nil { best = result }
         }
 
@@ -100,8 +100,8 @@ struct LyricsClient: Sendable {
                 // 未指定 AMLL 时原生逐字优先：AMLL 先到也要等原生确认是行歌词/无结果，
                 // 否则竞速会绕过用户指定的来源。逐字结果完全没有译文时等另一来源补译文；
                 // 已有任一行译文（或对方已到达）即可结束，不为音译等待。
-                let nativeWord = native?.lines.contains(where: \.hasWordTiming) == true
-                let amllWord = amll?.lines.contains(where: \.hasWordTiming) == true
+                let nativeWord = native?.lines.contains(where: { $0.hasWordTiming }) == true
+                let amllWord = amll?.lines.contains(where: { $0.hasWordTiming }) == true
                 let done: Bool
                 if forceAMLL {
                     done = amllWord && (nativeArrived || !Self.needsTracks(amll?.lines ?? []))
@@ -133,10 +133,10 @@ struct LyricsClient: Sendable {
         }
         // 原生已有逐字且用户未指定 AMLL 时用原生，仅借 AMLL 补缺失的译文/音译。
         // 原生只有行歌词（如 QQ）时仍由 AMLL 逐字升级。
-        if !forceAMLL, let native = native, native.lines.contains(where: \.hasWordTiming) {
+        if !forceAMLL, let native = native, native.lines.contains(where: { $0.hasWordTiming }) {
             return fillingTracks(of: native, from: amll)
         }
-        if let amll = amll, amll.lines.contains(where: \.hasWordTiming) {
+        if let amll = amll, amll.lines.contains(where: { $0.hasWordTiming }) {
             return fillingTracks(of: amll, from: native)
         }
         if let native = native, !native.lines.isEmpty { return native }
@@ -261,7 +261,7 @@ struct LyricsClient: Sendable {
                let bytes = Data(base64Encoded: data.string("content"), options: .ignoreUnknownCharacters),
                let text = Self.decryptKRC(bytes) {
                 let lines = Self.parseKRC(text)
-                if lines.contains(where: \.hasWordTiming) { return lines }
+                if lines.contains(where: { $0.hasWordTiming }) { return lines }
             }
         }
         let params = query(["ver": "1", "client": "pc", "id": match.string("id"), "accesskey": match.string("accesskey"),
@@ -641,7 +641,7 @@ final class LyricsCache: @unchecked Sendable {
     /// 已满足模式的结果（逐字，或行模式的行歌词）保留 6 小时。
     private func ttl(for key: Key, result: LyricFetchResult?) -> TimeInterval {
         guard let result = result else { return 120 }
-        if key.preferWords && !result.lines.contains(where: \.hasWordTiming) { return 300 }
+        if key.preferWords && !result.lines.contains(where: { $0.hasWordTiming }) { return 300 }
         return 6 * 60 * 60
     }
 
@@ -891,19 +891,21 @@ extension LyricsClient {
         let title = song.title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty, let data = try? await amllData(path: "api/search-lyrics", title: title),
               let rows = try? JSONSerialization.jsonObject(with: data) as? [JSONObject] else { return [] }
-        let candidates = rows.compactMap { AmllCandidate($0) }
-        let matches = candidates.map { (item: $0, rank: $0.matchScore(for: song)) }
-            .filter { $0.rank >= 70 }
-            .sorted { lhs, rhs in
-                lhs.rank == rhs.rank ? lhs.item.score > rhs.item.score : lhs.rank > rhs.rank
-            }
+        let candidates: [AmllCandidate] = rows.compactMap { AmllCandidate($0) }
+        let scored: [(item: AmllCandidate, rank: Int)] = candidates.map { (candidate: AmllCandidate) -> (item: AmllCandidate, rank: Int) in
+            (item: candidate, rank: candidate.matchScore(for: song))
+        }
+        let filtered: [(item: AmllCandidate, rank: Int)] = scored.filter { $0.rank >= 70 }
+        let matches: [(item: AmllCandidate, rank: Int)] = filtered.sorted { lhs, rhs in
+            lhs.rank == rhs.rank ? lhs.item.score > rhs.item.score : lhs.rank > rhs.rank
+        }
         for match in matches.prefix(5) {
             if Task.isCancelled { break }
             guard let bytes = try? await amllData(path: "raw-lyrics/" + encoded(match.item.file)),
                   let xml = String(data: bytes, encoding: .utf8) else { continue }
             let lines = Self.parseTTML(xml)
             let duration = lines.map { max($0.time, $0.endTime ?? 0) }.max() ?? 0
-            if lines.contains(where: \.hasWordTiming),
+            if lines.contains(where: { $0.hasWordTiming }),
                Self.amllDurationCompatible(expected: song.duration, candidate: duration) { return lines }
         }
         return []
