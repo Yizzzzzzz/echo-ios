@@ -92,6 +92,7 @@ struct RemotePlaylistMirrorsView: View {
 @MainActor
 struct RemotePlaylistMirrorDetailView: View {
     let mirror: RemotePlaylistMirror
+    @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var downloads: DownloadStore
 
@@ -115,7 +116,7 @@ struct RemotePlaylistMirrorDetailView: View {
 
                 if let first = mirror.songs.first {
                     Button {
-                        player.play(song: first, in: mirror.songs)
+                        playSelection(player, song: first, in: mirror.songs)
                     } label: {
                         Label("播放全部", systemImage: "play.fill")
                     }
@@ -124,14 +125,17 @@ struct RemotePlaylistMirrorDetailView: View {
 
             Section("歌曲列表（只读镜像）") {
                 ForEach(mirror.songs) { song in
-                    SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions(onPlay: { player.play(song: song) }, onPlayNext: { player.enqueue(song, next: true) }, onAddToQueue: { player.enqueue(song, next: false) })) {
-                        player.play(song: song, in: mirror.songs)
+                    SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions.playback(song, player: player, selection: playSelection)) {
+                        playSelection(player, song: song, in: mirror.songs)
                     }
                 }
             }
         }
         .listStyle(.insetGrouped)
         .navigationTitle(mirror.name)
+        .playlistActions(mirror.name, source: "\(mirror.platform.rawValue):\(mirror.sourceId)") {
+            mirror.songs
+        }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if !mirror.songs.isEmpty {

@@ -45,6 +45,7 @@ struct LocalMusicView: View {
 
     @EnvironmentObject private var localMusic: LocalMusicStore
     @EnvironmentObject private var library: LibraryStore
+    @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
     @State private var importingFiles = false
     @State private var importingFolder = false
@@ -114,8 +115,8 @@ struct LocalMusicView: View {
                     } else {
                         let songs = localMusic.songs
                         ForEach(localMusic.tracks) { track in
-                            SongRowView(song: track.song, isCurrent: player.currentSong?.id == track.song.id, actions: SongRowActions(onPlay: { player.play(song: track.song) }, onPlayNext: { player.enqueue(track.song, next: true) }, onAddToQueue: { player.enqueue(track.song, next: false) })) {
-                                player.play(song: track.song, in: songs)
+                            SongRowView(song: track.song, isCurrent: player.currentSong?.id == track.song.id, actions: SongRowActions.playback(track.song, player: player, selection: playSelection)) {
+                                playSelection(player, song: track.song, in: songs)
                             }
                             .swipeActions {
                                 Button("删除", role: .destructive) {
@@ -172,6 +173,7 @@ struct LocalMusicView: View {
         }
         .listStyle(.insetGrouped)
         .navigationTitle("本地音乐")
+        .playlistActions("本地音乐") { localMusic.songs }
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: albumGroups.isEmpty) { _, isEmpty in
             if isEmpty && viewMode == .albums {
@@ -259,14 +261,15 @@ struct LocalMusicView: View {
 @MainActor
 private struct LocalAlbumDetailView: View {
     let group: LocalAlbumGroup
+    @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
 
     var body: some View {
         List {
             Section {
                 ForEach(group.songs) { song in
-                    SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions(onPlay: { player.play(song: song) }, onPlayNext: { player.enqueue(song, next: true) }, onAddToQueue: { player.enqueue(song, next: false) })) {
-                        player.play(song: song, in: group.songs)
+                    SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions.playback(song, player: player, selection: playSelection)) {
+                        playSelection(player, song: song, in: group.songs)
                     }
                 }
             } header: {
@@ -275,6 +278,7 @@ private struct LocalAlbumDetailView: View {
         }
         .listStyle(.insetGrouped)
         .navigationTitle(group.name)
+        .playlistActions(group.name) { group.songs }
         .navigationBarTitleDisplayMode(.inline)
     }
 }

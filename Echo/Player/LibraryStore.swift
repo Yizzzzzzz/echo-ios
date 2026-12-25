@@ -144,6 +144,54 @@ final class LibraryStore: ObservableObject {
 
     // MARK: - Playlists
 
+    enum BatchTarget {
+        case liked
+        case playlist(UUID)
+        case create(name: String, source: String?)
+    }
+
+    // 先在副本中完成去重和历史快照，原子写入成功后才发布变更。
+    func addSongs(_ tracks: [Song], to target: BatchTarget) throws -> Int {
+        guard !tracks.isEmpty else { return 0 }
+        var next = payload
+        let count: Int
+        switch target {
+        case .liked:
+            var seen = Set(favorites.map(\.id))
+            let additions = tracks.filter { seen.insert($0.id).inserted }
+            count = additions.count
+            next.favorites.insert(contentsOf: additions, at: 0)
+        case .playlist(let id):
+            guard let index = playlists.firstIndex(where: { $0.id == id }) else {
+                throw CocoaError(.fileNoSuchFile)
+            }
+            let original = playlists[index]
+            next.playlists[index].prepend(tracks, at: Date())
+            count = next.playlists[index].songs.count - original.songs.count
+            guard count > 0 else { return 0 }
+            var snapshots = history
+            Self.snapshot(original, "添加 \(count) 首歌曲", in: &snapshots)
+            next.history = snapshots
+        case .create(let name, let source):
+            if let source, playlists.contains(where: { $0.favoriteSource == source }) { return 0 }
+            var list = UserPlaylist(name: name)
+            list.favoriteSource = source
+            list.prepend(tracks, at: Date())
+            count = list.songs.count
+            next.playlists.insert(list, at: 0)
+        }
+        guard count > 0 else { return 0 }
+        try write(next)
+        switch target {
+        case .liked:
+            favorites = next.favorites
+        case .playlist, .create:
+            history = next.history ?? [:]
+            playlists = next.playlists
+        }
+        return count
+    }
+
     func createPlaylist(name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }

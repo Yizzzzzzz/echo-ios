@@ -9,15 +9,22 @@ final class PlaybackTests: XCTestCase {
 
     func testModesAndEndOfQueue() {
         var mode = PlayMode.sequence
-        for expected in [PlayMode.repeatAll, .shuffle, .repeatOne, .sequence] {
+        for expected in [PlayMode.shuffle, .repeatOne, .sequence] {
             mode.cycle()
             XCTAssertEqual(mode, expected)
         }
+        XCTAssertEqual(PlayMode.migrated(rawValue: "repeatAll"), .sequence)
+        XCTAssertEqual(PlayMode.migrated(rawValue: "sequence"), .sequence)
+        XCTAssertEqual(PlayMode.migrated(rawValue: "shuffle"), .shuffle)
+        XCTAssertEqual(PlayMode.migrated(rawValue: "repeatOne"), .repeatOne)
+        XCTAssertEqual(PlayMode.migrated(rawValue: nil), .sequence)
+
         let queue = [song("a"), song("b"), song("c")]
         let excluded: Set<String> = [queue[1].id]
         XCTAssertEqual(playbackSuccessor(in: queue, current: 0, mode: .sequence, excluding: excluded), 2)
-        XCTAssertNil(playbackSuccessor(in: queue, current: 2, mode: .sequence, excluding: excluded))
-        XCTAssertEqual(playbackSuccessor(in: queue, current: 2, mode: .repeatAll, excluding: excluded), 0)
+        XCTAssertEqual(playbackSuccessor(in: queue, current: 2, mode: .sequence, excluding: excluded), 0)
+        XCTAssertTrue(hasPlayableAfter(in: queue, current: 0, excluding: excluded))
+        XCTAssertFalse(hasPlayableAfter(in: queue, current: 2, excluding: excluded))
     }
 
     func testShuffleAvoidsCurrentAndDislikes() {

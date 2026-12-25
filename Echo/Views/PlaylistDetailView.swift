@@ -24,6 +24,7 @@ struct PlaylistDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @EnvironmentObject private var library: LibraryStore
+    @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var downloads: DownloadStore
     @State private var query = ""
@@ -65,6 +66,9 @@ struct PlaylistDetailView: View {
         .searchable(text: $query, prompt: "搜索歌曲、歌手或专辑")
         .onChange(of: query) { _, _ in selected.removeAll() }
         .navigationTitle(playlist?.name ?? "歌单")
+        .playlistActions(playlist?.name ?? "歌单", localID: playlistId, visible: !mode.isEditing) {
+            playlist?.songs ?? []
+        }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -142,7 +146,7 @@ struct PlaylistDetailView: View {
             HStack(spacing: 12) {
                 Button {
                     if let first = songs.first {
-                        player.play(song: first, in: songs)
+                        playSelection(player, song: first, in: songs)
                     }
                 } label: {
                     Label("播放全部", systemImage: "play.fill")
@@ -156,7 +160,7 @@ struct PlaylistDetailView: View {
                 Button {
                     player.playMode = .shuffle
                     if let pick = songs.randomElement() {
-                        player.play(song: pick, in: songs)
+                        playSelection(player, song: pick, in: songs)
                     }
                 } label: {
                     Label("随机播放", systemImage: "shuffle")
@@ -181,8 +185,8 @@ struct PlaylistDetailView: View {
                 Text(item.artist).font(.caption).foregroundStyle(.secondary)
             }.lineLimit(1)
         } else {
-            SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions(onPlay: { player.play(song: song) }, onPlayNext: { player.enqueue(song, next: true) }, onAddToQueue: { player.enqueue(song, next: false) })) {
-                player.play(song: song, in: songs)
+            SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions.playback(song, player: player, selection: playSelection)) {
+                playSelection(player, song: song, in: songs)
             }
         }
     }

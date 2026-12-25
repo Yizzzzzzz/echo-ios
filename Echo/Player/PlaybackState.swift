@@ -42,11 +42,15 @@ func playbackSuccessor(in queue: [Song], current: Int, mode: PlayMode, excluding
         return queue.indices.filter {
             queue[$0].id != queue[current].id && !excluded.contains(queue[$0].id)
         }.randomElement()
-    case .sequence:
-        return queue.indices.dropFirst(current + 1).first { !excluded.contains(queue[$0].id) }
-    case .repeatAll, .repeatOne:
+    case .sequence, .repeatOne:
         return nextPlayableIndex(queue: queue, after: current, excluding: excluded)
     }
+}
+
+/// 判断队列中当前索引之后是否仍有未排除的可播歌曲（不回绕，供定时关闭队尾判断与私人 FM 续拉使用）。
+func hasPlayableAfter(in queue: [Song], current: Int, excluding excluded: Set<String>) -> Bool {
+    guard queue.indices.contains(current) else { return false }
+    return queue.indices.dropFirst(current + 1).contains { !excluded.contains(queue[$0].id) }
 }
 
 // Store the large queue separately so periodic checkpoints only write the cursor.

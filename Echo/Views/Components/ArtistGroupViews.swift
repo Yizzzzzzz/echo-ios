@@ -214,6 +214,7 @@ struct ArtistDetailView: View {
     let avatarURL: URL?
     let localSongs: [Song]
 
+    @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
     @ObservedObject private var followedStore = FollowedArtistStore.shared
 
@@ -249,6 +250,19 @@ struct ArtistDetailView: View {
 
     private var effectiveArtistId: String? {
         detail?.id ?? artistId
+    }
+
+    private var artistSource: String? {
+        guard let detail, !detail.hotSongs.isEmpty else { return nil }
+        return "artist:\(platform.rawValue):\(detail.id)"
+    }
+
+    private func artistSongs() async throws -> [Song] {
+        guard errorMessage == nil else { throw IncompletePlaylist() }
+        if let detail, !detail.hotSongs.isEmpty, platform == .bilibili {
+            return try await SearchClient().allUploaderSongs(mid: detail.id, name: effectiveName)
+        }
+        return displaySongs
     }
 
     private var displaySongs: [Song] {
@@ -300,7 +314,7 @@ struct ArtistDetailView: View {
 
                     if let first = displaySongs.first {
                         Button {
-                            player.play(song: first, in: displaySongs)
+                            playSelection(player, song: first, in: displaySongs)
                         } label: {
                             Label("播放全部（\(displaySongs.count)）", systemImage: "play.fill")
                                 .font(.subheadline.weight(.semibold))
@@ -338,8 +352,8 @@ struct ArtistDetailView: View {
             if !displaySongs.isEmpty {
                 Section(platform == .bilibili ? "投稿列表" : (detail != nil ? "热门歌曲" : "曲库歌曲")) {
                     ForEach(displaySongs) { song in
-                        SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions(onPlay: { player.play(song: song) }, onPlayNext: { player.enqueue(song, next: true) }, onAddToQueue: { player.enqueue(song, next: false) })) {
-                            player.play(song: song, in: displaySongs)
+                        SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions.playback(song, player: player, selection: playSelection)) {
+                            playSelection(player, song: song, in: displaySongs)
                         }
                     }
                 }
@@ -378,6 +392,7 @@ struct ArtistDetailView: View {
         }
         .listStyle(.insetGrouped)
         .navigationTitle(effectiveName)
+        .playlistActions(effectiveName, source: artistSource, visible: !isLoading, load: artistSongs)
         .navigationBarTitleDisplayMode(.inline)
         .task(id: reloadToken) {
             await loadRemoteDetail()
@@ -447,6 +462,7 @@ struct ArtistDetailView: View {
 struct RemotePlaylistSongsView: View {
     let title: String
     let playlistId: String
+    @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
     @State private var songs: [Song]?
     @State private var errorMessage: String?
@@ -461,7 +477,7 @@ struct RemotePlaylistSongsView: View {
                     Section {
                         Button {
                             if let first = songs.first {
-                                player.play(song: first, in: songs)
+                                playSelection(player, song: first, in: songs)
                             }
                         } label: {
                             Label("播放全部（\(songs.count) 首）", systemImage: "play.fill")
@@ -470,8 +486,8 @@ struct RemotePlaylistSongsView: View {
                     }
                     Section {
                         ForEach(songs) { song in
-                            SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions(onPlay: { player.play(song: song) }, onPlayNext: { player.enqueue(song, next: true) }, onAddToQueue: { player.enqueue(song, next: false) })) {
-                                player.play(song: song, in: songs)
+                            SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions.playback(song, player: player, selection: playSelection)) {
+                                playSelection(player, song: song, in: songs)
                             }
                         }
                     }
@@ -495,6 +511,9 @@ struct RemotePlaylistSongsView: View {
         .listStyle(.insetGrouped)
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
+        .playlistActions(title, source: "netease:\(playlistId)", visible: songs != nil) {
+            try await HomeFeed.completeSongs(playlistId, preview: songs ?? [])
+        }
         .task(id: retry) {
             songs = nil
             errorMessage = nil

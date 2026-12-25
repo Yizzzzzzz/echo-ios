@@ -328,6 +328,18 @@ final class LxScriptStore: ObservableObject {
         persist()
     }
 
+    func sortByProbe(_ results: [UUID: LxProbeResult]) {
+        // Swift 稳定排序：同耗时、失败或本轮新增的源保持原相对顺序。
+        let ordered = scripts.sorted { left, right in
+            let lhs = results[left.id]?.latency ?? Int.max
+            let rhs = results[right.id]?.latency ?? Int.max
+            return lhs < rhs
+        }
+        guard ordered.map(\.id) != scripts.map(\.id) else { return }
+        scripts = ordered
+        persist()
+    }
+
     func move(id: UUID, to destination: Int) {
         guard let index = scripts.firstIndex(where: { $0.id == id }),
               scripts.indices.contains(destination), destination != index else { return }
@@ -348,7 +360,57 @@ final class LxScriptStore: ObservableObject {
     }
 }
 
+enum LxProbeResult: Sendable, Equatable {
+    case checking
+    case available(Int, [String])
+    case unavailable(Int, String)
+    case timeout(Int)
+
+    var latency: Int? {
+        if case .available(let ms, _) = self { return ms }
+        return nil
+    }
+}
+
 struct LxScriptEngine: Sendable {
+    static func probeAll(
+        _ scripts: [LxScript],
+        onResult: @escaping @MainActor @Sendable (UUID, LxProbeResult) -> Void
+    ) async {
+        let _: [Void] = await LxScriptBatchImporter.runBoundedConcurrent(
+            items: scripts, maxConcurrency: 4,
+            operation: { script in
+                guard !Task.isCancelled else { return }
+                await onResult(script.id, .checking)
+                let result = await probe(script)
+                if !Task.isCancelled { await onResult(script.id, result) }
+            }
+        )
+    }
+
+    static func probe(_ script: LxScript) async -> LxProbeResult {
+        let text = script.text
+        guard text.contains("lx"), text.contains("inited") || text.contains("EVENT_NAMES") else {
+            return .unavailable(0, "缺少 inited 协议")
+        }
+        guard !ScriptExecutionGuard.probes.isStuck(script.id) else {
+            return .unavailable(0, "上次探活仍在阻塞")
+        }
+        let start = DispatchTime.now().uptimeNanoseconds
+        let runtime = ScriptRuntime(probing: true)
+        let result: String = await withTaskCancellationHandler {
+            await withCheckedContinuation { runtime.start(script, nil, "", $0) }
+        } onCancel: { runtime.finish("") }
+        let ms = Int((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
+        if result == "timeout" { return .timeout(ms) }
+        guard let platforms = try? JSONDecoder().decode([String].self, from: Data(result.utf8)),
+              !platforms.isEmpty else {
+            let reason = result.isEmpty || result == "[]" ? "未声明可用平台" : result
+            return .unavailable(ms, reason)
+        }
+        return .available(ms, platforms.map { $0.uppercased() }.sorted())
+    }
+
     static let shared = LxScriptEngine()
     var scripts: [LxScript] {
         get async { await LxScriptStore.shared.scripts }
@@ -446,6 +508,7 @@ private func lxLog(_ message: String, level: AppLogLevel = .warning) {
 
 private final class ScriptExecutionGuard: @unchecked Sendable {
     static let shared = ScriptExecutionGuard()
+    static let probes = ScriptExecutionGuard()
     private let lock = NSLock()
     private var stuckScripts = Set<UUID>()
 
@@ -482,7 +545,16 @@ private final class ScriptRuntime: @unchecked Sendable {
     private var scriptID: UUID?
     private let session = URLSession(configuration: .ephemeral)
 
-    func start(_ script: LxScript, _ song: Song, _ quality: String, _ reply: CheckedContinuation<String, Never>) {
+    private let probing: Bool
+    private let executionGuard: ScriptExecutionGuard
+    private var probeValue: String?  // 只在 JS 队列访问
+
+    init(probing: Bool = false) {
+        self.probing = probing
+        executionGuard = probing ? .probes : .shared
+    }
+
+    func start(_ script: LxScript, _ song: Song?, _ quality: String, _ reply: CheckedContinuation<String, Never>) {
         lock.lock()
         if stopped { lock.unlock(); reply.resume(returning: ""); return }
         continuation = reply
@@ -500,16 +572,16 @@ private final class ScriptRuntime: @unchecked Sendable {
         let id = scriptID
         let reply = continuation
         continuation = nil
-        lock.unlock()
         if timedOut && wasEvaluating, let id {
-            ScriptExecutionGuard.shared.markStuck(id)
+            executionGuard.markStuck(id)
         }
+        lock.unlock()
         session.invalidateAndCancel()
         queue.async { [self] in context = nil }
-        reply?.resume(returning: value)
+        reply?.resume(returning: probing && timedOut ? "timeout" : value)
     }
 
-    private func evaluate(_ script: LxScript, _ song: Song, _ quality: String) {
+    private func evaluate(_ script: LxScript, _ song: Song?, _ quality: String) {
         guard script.text.utf8.count <= Self.maxScriptBytes else {
             lxLog("LX 脚本过大，已跳过 [\(script.name)] (\(script.text.utf8.count) bytes)")
             finish("")
@@ -521,13 +593,17 @@ private final class ScriptRuntime: @unchecked Sendable {
         lock.withLock { evaluating = true }
         defer {
             lock.withLock { evaluating = false }
-            ScriptExecutionGuard.shared.clearStuck(script.id)
+            executionGuard.clearStuck(script.id)
         }
         let scriptName = script.name
         js.exceptionHandler = { [weak self] _, exception in
             let message = exception?.toString() ?? "Unknown JS exception"
-            lxLog("LX 脚本异常 [\(scriptName)]: \(message)")
-            self?.finish("")
+            if self?.probing == true {
+                self?.finish("脚本异常：" + String(message.prefix(120)))
+            } else {
+                lxLog("LX 脚本异常 [\(scriptName)]: \(message)")
+                self?.finish("")
+            }
         }
         let done: @convention(block) (JSValue?) -> Void = { [weak self] value in
             self?.finish(jsString(value))
@@ -557,7 +633,14 @@ private final class ScriptRuntime: @unchecked Sendable {
                 lxLog("LX 脚本异常 [\(scriptName)]: \(message)")
             }
         }
-        js.setObject(done, forKeyedSubscript: "__done" as NSString)
+        if probing {
+            let inited: @convention(block) (JSValue?) -> Void = { [weak self] value in
+                self?.probeValue = jsString(value)
+            }
+            js.setObject(inited, forKeyedSubscript: "__probeInited" as NSString)
+        } else {
+            js.setObject(done, forKeyedSubscript: "__done" as NSString)
+        }
         js.setObject(http, forKeyedSubscript: "__http" as NSString)
         js.setObject(delay, forKeyedSubscript: "__delay" as NSString)
         js.setObject(hash, forKeyedSubscript: "__hash" as NSString)
@@ -569,14 +652,27 @@ private final class ScriptRuntime: @unchecked Sendable {
         guard !lock.withLock({ stopped }), js.exception == nil else { finish(""); return }
         js.evaluateScript(script.text)
         guard !lock.withLock({ stopped }), js.exception == nil else { finish(""); return }
+        // 等顶层脚本执行成功后再接受握手，避免 inited 后抛错被误报为可用。
+        guard let song else {
+            if let probeValue { finish(probeValue) }
+            return
+        }
         js.objectForKeyedSubscript("__start")?.call(withArguments: [song.musicInfo, quality])
         if js.exception != nil { finish("") }
     }
 
     private func deliver(_ id: Int32, _ body: String, _ ok: Bool) {
         guard !lock.withLock({ stopped }), let js = context else { return }
+        if probing { lock.withLock { evaluating = true } }
+        defer {
+            if probing {
+                lock.withLock { evaluating = false }
+                if let id = scriptID { executionGuard.clearStuck(id) }
+            }
+        }
         js.objectForKeyedSubscript("__deliver")?.call(withArguments: [id, body, ok])
         if js.exception != nil { finish("") }
+        else if let probeValue { finish(probeValue) }
     }
 
     private func request(_ json: String, id: Int32) {
@@ -665,7 +761,12 @@ private final class ScriptRuntime: @unchecked Sendable {
     try { return String(__aes(data == null ? '' : String(data), String(mode), key == null ? '' : String(key), iv == null ? '' : String(iv))); } catch (e) { return ''; }
   }
   function __lxOnInited(json) {
-    try { sources = (JSON.parse(json) || {}).sources || {}; } catch (e) { sources = {}; }
+    var payload = {};
+    try { payload = JSON.parse(json) || {}; sources = payload.sources || {}; } catch (e) { sources = {}; }
+    if (typeof __probeInited === 'function') {
+      if (payload.status === false) __probeInited(String(payload.message || '脚本初始化失败'));
+      else __probeInited(JSON.stringify(Object.keys(sources)));
+    }
   }
   function __lxOnUpdateAlert() {}
   function bridge(send) {

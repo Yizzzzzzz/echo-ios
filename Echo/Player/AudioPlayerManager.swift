@@ -7,14 +7,19 @@ import UIKit
 
 enum PlayMode: String, CaseIterable {
     case sequence
-    case repeatAll
     case shuffle
     case repeatOne
 
+    /// 兼容旧版持久化值：已移除的 "repeatAll" 统一迁移为 .sequence（列表循环）。
+    static func migrated(rawValue: String?) -> PlayMode {
+        guard let rawValue else { return .sequence }
+        if rawValue == "repeatAll" { return .sequence }
+        return PlayMode(rawValue: rawValue) ?? .sequence
+    }
+
     var iconName: String {
         switch self {
-        case .sequence: return "arrow.right"
-        case .repeatAll: return "repeat"
+        case .sequence: return "repeat"
         case .shuffle: return "shuffle"
         case .repeatOne: return "repeat.1"
         }
@@ -23,7 +28,6 @@ enum PlayMode: String, CaseIterable {
     var label: String {
         switch self {
         case .sequence: return "顺序播放"
-        case .repeatAll: return "列表循环"
         case .shuffle: return "随机播放"
         case .repeatOne: return "单曲循环"
         }
@@ -31,8 +35,7 @@ enum PlayMode: String, CaseIterable {
 
     mutating func cycle() {
         switch self {
-        case .sequence: self = .repeatAll
-        case .repeatAll: self = .shuffle
+        case .sequence: self = .shuffle
         case .shuffle: self = .repeatOne
         case .repeatOne: self = .sequence
         }
@@ -128,6 +131,8 @@ final class AudioPlayerManager: ObservableObject {
     }
     private var privateFMFetcher: (@Sendable () async -> [Song])?
     private var isRefillingFM = false
+    /// 预加载续拉期间到达队尾（手动下一首/自然播完）的切歌请求，续拉完成后执行，避免丢失。
+    private var pendingFMAdvance = false
     static let playbackRateKey = "playback.rate"
     static let supportedPlaybackRates: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
 
@@ -149,7 +154,7 @@ final class AudioPlayerManager: ObservableObject {
         }
     }
 
-    @Published var playMode = PlayMode(rawValue: UserDefaults.standard.string(forKey: "playback.mode") ?? "") ?? .sequence {
+    @Published var playMode = PlayMode.migrated(rawValue: UserDefaults.standard.string(forKey: "playback.mode")) {
         didSet {
             UserDefaults.standard.set(playMode.rawValue, forKey: "playback.mode")
             history = ShuffleHistory()
@@ -339,6 +344,7 @@ final class AudioPlayerManager: ObservableObject {
         if let newQueue, !newQueue.isEmpty {
             isPrivateFMActive = false
             privateFMFetcher = nil
+            pendingFMAdvance = false
             history = ShuffleHistory()
             var seen = Set<String>()
             queue = newQueue.filter { seen.insert($0.id).inserted }
@@ -373,6 +379,7 @@ final class AudioPlayerManager: ObservableObject {
         currentIndex = queue.firstIndex(where: { $0.id == first.id }) ?? 0
         isPrivateFMActive = true
         privateFMFetcher = fetchMore
+        pendingFMAdvance = false
         playMode = .sequence
         store.saveQueue(queue)
         if DlnaCastManager.shared.isCasting {
@@ -387,30 +394,43 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     private func refillPrivateFMIfNeeded(autoplayNext: Bool) {
-        guard isPrivateFMActive, !isRefillingFM, let fetcher = privateFMFetcher else { return }
+        guard isPrivateFMActive, let fetcher = privateFMFetcher else { return }
+        if isRefillingFM {
+            if autoplayNext { pendingFMAdvance = true }
+            return
+        }
         isRefillingFM = true
         Task { @MainActor [weak self] in
             let fetched = await fetcher()
             guard let self else { return }
             self.isRefillingFM = false
+            let shouldAdvance = autoplayNext || self.pendingFMAdvance
+            self.pendingFMAdvance = false
             guard self.isPrivateFMActive else { return }
             var existing = Set(self.queue.map(\.id))
             let additions = fetched.filter { existing.insert($0.id).inserted }
             guard !additions.isEmpty else {
-                if autoplayNext { self.finishPaused() }
+                if shouldAdvance { self.finishPaused() }
                 return
             }
             let previousEnd = self.queue.count
             self.queue.append(contentsOf: additions)
             self.store.saveQueue(self.queue)
-            if autoplayNext, previousEnd < self.queue.count {
-                self.currentIndex = previousEnd
-                if DlnaCastManager.shared.isCasting {
-                    self.startCurrentSong(autoplay: false, userInitiated: false)
-                    DlnaCastManager.shared.castResolvedCurrentSong(targetGeneration: self.generation)
-                } else {
-                    self.startCurrentSong(userInitiated: false)
-                }
+            guard shouldAdvance else { return }
+            // 跳过不喜欢：只在新追加区间内找第一首可播，全部被排除则再续拉一批。
+            let excluded = self.excludedDislikedIds
+            guard let target = (previousEnd..<self.queue.count).first(where: {
+                !excluded.contains(self.queue[$0].id)
+            }) else {
+                self.refillPrivateFMIfNeeded(autoplayNext: true)
+                return
+            }
+            self.currentIndex = target
+            if DlnaCastManager.shared.isCasting {
+                self.startCurrentSong(autoplay: false, userInitiated: false)
+                DlnaCastManager.shared.castResolvedCurrentSong(targetGeneration: self.generation)
+            } else {
+                self.startCurrentSong(userInitiated: false)
             }
         }
     }
@@ -563,8 +583,13 @@ final class AudioPlayerManager: ObservableObject {
     private func advance(natural: Bool, autoplay: Bool = true) -> Bool {
         guard let current = currentIndex, let song = currentSong else { return false }
         let excluded = excludedDislikedIds
-        let mode: PlayMode = !natural && playMode == .sequence ? .repeatAll : playMode
-        guard let index = playbackSuccessor(in: queue, current: current, mode: mode, excluding: excluded) else {
+        // 私人 FM 在顺序模式下不回绕重播队首，播到队尾且无后续可播曲目时直接触发续拉。
+        if isPrivateFMActive, playMode == .sequence,
+           !hasPlayableAfter(in: queue, current: current, excluding: excluded) {
+            refillPrivateFMIfNeeded(autoplayNext: true)
+            return true
+        }
+        guard let index = playbackSuccessor(in: queue, current: current, mode: playMode, excluding: excluded) else {
             if isPrivateFMActive {
                 refillPrivateFMIfNeeded(autoplayNext: true)
                 return true
@@ -656,9 +681,9 @@ final class AudioPlayerManager: ObservableObject {
                     }
                     endOfQueueRemainingInShuffle = remaining
                 } else {
-                    let hasNextInQueue = currentIndex.flatMap { current in
-                        playbackSuccessor(in: queue, current: current, mode: .sequence, excluding: excluded)
-                    } != nil
+                    let hasNextInQueue = currentIndex.map { current in
+                        hasPlayableAfter(in: queue, current: current, excluding: excluded)
+                    } ?? false
                     if !hasNextInQueue {
                         setSleepTimer(nil)
                         finishPaused()
@@ -869,6 +894,7 @@ final class AudioPlayerManager: ObservableObject {
         setSleepTimer(nil)
         isPrivateFMActive = false
         privateFMFetcher = nil
+        pendingFMAdvance = false
         history = ShuffleHistory()
         resetItem()
         wantsPlayback = false
@@ -1324,9 +1350,9 @@ final class AudioPlayerManager: ObservableObject {
                             }
                             self.endOfQueueRemainingInShuffle = remaining
                         } else {
-                            let hasNextInQueue = self.currentIndex.flatMap { current in
-                                playbackSuccessor(in: self.queue, current: current, mode: .sequence, excluding: excluded)
-                            } != nil
+                            let hasNextInQueue = self.currentIndex.map { current in
+                                hasPlayableAfter(in: self.queue, current: current, excluding: excluded)
+                            } ?? false
                             if !hasNextInQueue {
                                 self.setSleepTimer(nil)
                                 self.finishPaused()

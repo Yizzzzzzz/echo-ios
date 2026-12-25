@@ -5,6 +5,7 @@ import SwiftUI
 struct RemotePlatformPlaylistView: View {
     let playlist: RemotePlaylistSummary
 
+    @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
     @ObservedObject private var credentials = PlatformCredentialStore.shared
 
@@ -23,6 +24,23 @@ struct RemotePlatformPlaylistView: View {
     @State private var nextPage = 1
     @State private var kugouUseCloud = true
 
+    private var collectionID: String {
+        let id = playlist.playlistId.isEmpty ? playlist.secondaryId ?? "" : playlist.playlistId
+        return "\(playlist.platform.rawValue):\(id)"
+    }
+
+    private func completeSongs() async throws -> [Song] {
+        // 复用详情页的分页任务和断点重试，刷新或离开页面后不提交旧结果。
+        if !isLoading && (!isComplete || errorMessage != nil) {
+            startLoad(reset: songs.isEmpty || isComplete)
+        }
+        let task = loadTask
+        await task?.value
+        try Task.checkCancellation()
+        guard task == loadTask, isComplete, errorMessage == nil else { throw IncompletePlaylist() }
+        return songs
+    }
+
     private var credentialPlatform: CredentialPlatform {
         switch playlist.platform {
         case .netease: return .netease
@@ -38,7 +56,7 @@ struct RemotePlatformPlaylistView: View {
                 Section {
                     Button {
                         if let first = songs.first {
-                            player.play(song: first, in: songs)
+                            playSelection(player, song: first, in: songs)
                         }
                     } label: {
                         HStack {
@@ -84,8 +102,8 @@ struct RemotePlatformPlaylistView: View {
             } else {
                 Section {
                     ForEach(songs) { song in
-                        SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions(onPlay: { player.play(song: song) }, onPlayNext: { player.enqueue(song, next: true) }, onAddToQueue: { player.enqueue(song, next: false) })) {
-                            player.play(song: song, in: songs)
+                        SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions.playback(song, player: player, selection: playSelection)) {
+                            playSelection(player, song: song, in: songs)
                         }
                     }
                 } header: {
@@ -119,6 +137,7 @@ struct RemotePlatformPlaylistView: View {
         }
         .listStyle(.insetGrouped)
         .navigationTitle(playlist.name)
+        .playlistActions(playlist.name, source: collectionID, load: completeSongs)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -264,10 +283,11 @@ struct RemotePlatformPlaylistView: View {
                 }
 
                 let decision = PlatformPagination.evaluateNeteaseBatch(
-                    collectedCount: songs.count,
+                    collectedCount: nextOffset,
                     rawSongsCount: page.rawCount,
                     expectedTotal: expectedTotal ?? 0,
-                    hasMoreBatches: page.hasMore ?? false
+                    hasMoreBatches: page.hasMore ?? false,
+                    maxItems: Int.max
                 )
                 switch decision {
                 case .continueNext:
@@ -304,8 +324,9 @@ struct RemotePlatformPlaylistView: View {
                 if let total = page.totalCount, total > 0 {
                     expectedTotal = total
                 }
+                // 下架/无效条目会被解析层过滤，不应中断整单加载；完整性按原始条数判定。
                 let added = PlatformPagination.appendUnique(into: &songs, seenIds: &seenIds, incoming: page.songs)
-                if page.rawCount > 0 && added == 0 {
+                if !page.songs.isEmpty && added == 0 {
                     if let total = expectedTotal, songs.count < total {
                         errorMessage = PlatformAccountError.incompletePagination(
                             loaded: songs.count,
@@ -313,18 +334,19 @@ struct RemotePlatformPlaylistView: View {
                             reason: "QQ音乐返回重复分页"
                         ).localizedDescription
                     } else {
-                        isComplete = true
+                        errorMessage = "服务端返回重复分页，请重试"
                     }
                     return
                 }
                 nextOffset += page.rawCount
 
                 let decision = PlatformPagination.evaluate(
-                    collectedCount: songs.count,
+                    collectedCount: nextOffset,
                     rawPageCount: page.rawCount,
                     totalCount: expectedTotal,
                     hasMore: page.hasMore,
-                    pageSize: pageSize
+                    pageSize: pageSize,
+                    maxItems: Int.max
                 )
                 switch decision {
                 case .continueNext:
@@ -385,8 +407,9 @@ struct RemotePlatformPlaylistView: View {
                 if let total = page.totalCount, total > 0 {
                     expectedTotal = total
                 }
+                // 下架/无效条目会被解析层过滤，不应中断整单加载；完整性按原始条数判定。
                 let added = PlatformPagination.appendUnique(into: &songs, seenIds: &seenIds, incoming: page.songs)
-                if page.rawCount > 0 && added == 0 {
+                if !page.songs.isEmpty && added == 0 {
                     if let total = expectedTotal, songs.count < total {
                         errorMessage = PlatformAccountError.incompletePagination(
                             loaded: songs.count,
@@ -394,7 +417,7 @@ struct RemotePlatformPlaylistView: View {
                             reason: "酷狗返回重复分页"
                         ).localizedDescription
                     } else {
-                        isComplete = true
+                        errorMessage = "服务端返回重复分页，请重试"
                     }
                     return
                 }
@@ -402,11 +425,12 @@ struct RemotePlatformPlaylistView: View {
                 nextPage += 1
 
                 let decision = PlatformPagination.evaluate(
-                    collectedCount: songs.count,
+                    collectedCount: nextOffset,
                     rawPageCount: page.rawCount,
                     totalCount: expectedTotal,
                     hasMore: page.hasMore,
-                    pageSize: pageSize
+                    pageSize: pageSize,
+                    maxItems: Int.max
                 )
                 switch decision {
                 case .continueNext:

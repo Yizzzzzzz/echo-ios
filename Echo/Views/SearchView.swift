@@ -45,6 +45,7 @@ private enum SearchLinkDestination: Hashable {
 struct SearchView: View {
     var isActive: Bool = true
     @EnvironmentObject private var library: LibraryStore
+    @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var theme: ThemeManager
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -261,8 +262,8 @@ struct SearchView: View {
                 if !results.isEmpty {
                     VStack(spacing: 0) {
                         ForEach(Array(results.enumerated()), id: \.element.id) { index, song in
-                            SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions(onPlay: { player.play(song: song) }, onPlayNext: { player.enqueue(song, next: true) }, onAddToQueue: { player.enqueue(song, next: false) })) {
-                                player.play(song: song, in: results)
+                            SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions.playback(song, player: player, selection: playSelection)) {
+                                playSelection(player, song: song, in: results)
                             }
                             .padding(.horizontal, 14)
                             .padding(.vertical, 10)
@@ -458,7 +459,7 @@ struct SearchView: View {
                 isSearching = true
                 defer { isSearching = false }
                 if let song = try? await searchClient.fetchNeteaseSongById(id) {
-                    player.play(song: song)
+                    playSelection(player, song: song)
                 } else {
                     linkNotice = "未能解析该网易云歌曲 (ID: \(id))，请检查链接是否有效。"
                 }
@@ -468,7 +469,7 @@ struct SearchView: View {
                 isSearching = true
                 defer { isSearching = false }
                 if let song = try? await searchClient.fetchBiliVideoByBvid(bvid) {
-                    player.play(song: song)
+                    playSelection(player, song: song)
                 } else {
                     linkNotice = "未能解析该 B站视频 (\(bvid))，请检查 BV 号是否有效。"
                 }
@@ -479,7 +480,7 @@ struct SearchView: View {
                 defer { isSearching = false }
                 if let songs = try? await searchClient.search(platform: .qq, keyword: mid, page: 1, pageSize: 5),
                    let first = songs.first {
-                    player.play(song: first, in: songs)
+                    playSelection(player, song: first, in: songs)
                 } else {
                     triggerSearch(reset: true)
                 }

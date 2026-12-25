@@ -291,7 +291,9 @@ struct EchoTabHighlightGlassModifier<ID: Hashable & Sendable>: ViewModifier {
     }
 }
 
+@MainActor
 struct EchoCardSurfaceModifier: ViewModifier {
+    @ObservedObject private var background = BackgroundSettingsStore.shared
     let cornerRadius: CGFloat
     let coverActive: Bool
 
@@ -300,10 +302,13 @@ struct EchoCardSurfaceModifier: ViewModifier {
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         content
-            .background(
-                EchoSurfaceTokens.card(coverActive: coverActive, reduceTransparency: reduceTransparency),
-                in: shape
-            )
+            .background {
+                if background.customImage != nil {
+                    shape.fill(.ultraThinMaterial)
+                } else {
+                    shape.fill(EchoSurfaceTokens.card(coverActive: coverActive, reduceTransparency: reduceTransparency))
+                }
+            }
             .echoAccessibilityStroke(in: shape)
     }
 }
@@ -383,6 +388,7 @@ extension View {
         modifier(EchoGlassButtonCapsuleModifier(selected: selected))
     }
 
+    @MainActor
     func echoCardSurface(cornerRadius: CGFloat = 14, coverActive: Bool) -> some View {
         modifier(EchoCardSurfaceModifier(cornerRadius: cornerRadius, coverActive: coverActive))
     }

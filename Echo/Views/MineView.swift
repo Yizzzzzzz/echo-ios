@@ -23,6 +23,7 @@ struct MineView: View {
     @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var localMusic: LocalMusicStore
+    @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var theme: ThemeManager
     @ObservedObject private var credentials = PlatformCredentialStore.shared
@@ -284,6 +285,7 @@ struct MineView: View {
                                     }
                                 }
                             }
+                            .echoRowBackground()
 
                             ForEach(autoPlatformOrder) { platform in
                                 let key = platformStorageKey(platform)
@@ -306,6 +308,7 @@ struct MineView: View {
                                     }
                                 }
                                 .disabled(!loggedIn)
+                                .echoRowBackground()
                             }
                         } header: {
                             Text("选择头像与资料来源")
@@ -314,6 +317,7 @@ struct MineView: View {
                         }
                     }
                     .listStyle(.insetGrouped)
+                    .echoListBackground()
                     .navigationTitle("资料来源")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
@@ -443,10 +447,12 @@ struct MineView: View {
                 } else {
                     ForEach(deleted) { entry in
                         Button("恢复「\(entry.playlist.name)」") { library.rollback(entry) }
+                            .echoRowBackground()
                     }
                 }
             }
             .listStyle(.insetGrouped)
+            .echoListBackground()
             .navigationTitle("已删除的歌单")
             .navigationBarTitleDisplayMode(.inline)
         case .biliFavFolder(let folder):
@@ -905,7 +911,7 @@ struct MineView: View {
                 }
                 if let first = library.favorites.first {
                     Button {
-                        player.play(song: first, in: library.favorites)
+                        playSelection(player, song: first, in: library.favorites)
                     } label: {
                         Label("播放全部", systemImage: "play.fill")
                     }
@@ -956,7 +962,7 @@ struct MineView: View {
                 }
                 if let first = list.songs.first {
                     Button {
-                        player.play(song: first, in: list.songs)
+                        playSelection(player, song: first, in: list.songs)
                     } label: {
                         Label("播放全部", systemImage: "play.fill")
                     }
@@ -1020,7 +1026,7 @@ struct MineView: View {
                 }
                 if let first = localMusic.songs.first {
                     Button {
-                        player.play(song: first, in: localMusic.songs)
+                        playSelection(player, song: first, in: localMusic.songs)
                     } label: {
                         Label("播放全部", systemImage: "play.fill")
                     }
@@ -1709,13 +1715,14 @@ struct MineView: View {
 struct SongStrip: View {
     let songs: [Song]
     @EnvironmentObject private var library: LibraryStore
+    @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(spacing: 12) {
                 ForEach(songs) { song in
-                    Button { player.play(song: song, in: songs) } label: {
+                    Button { playSelection(player, song: song, in: songs) } label: {
                         VStack(alignment: .leading, spacing: 6) {
                             SongArtworkView(url: song.coverURL, size: 104, cornerRadius: 12)
                             Text(library.displaySong(song).title)
@@ -1742,11 +1749,13 @@ private struct LibrarySongs: View {
     var disliked = false
     @State private var clearing = false
     @EnvironmentObject private var library: LibraryStore
+    @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var downloads: DownloadStore
 
     var body: some View {
-        let songs = recent ? library.recentlyPlayed : (disliked ? library.dislikes : library.favorites)
+        let songs: [Song] = recent ? library.recentlyPlayed : (disliked ? library.dislikes : library.favorites)
+        let title: String = recent ? "最近播放" : (disliked ? "不喜欢" : "我喜欢")
         List {
             if songs.isEmpty {
                 ContentUnavailableView(
@@ -1756,9 +1765,10 @@ private struct LibrarySongs: View {
                 )
             } else {
                 ForEach(songs) { song in
-                    SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions(onPlay: { player.play(song: song) }, onPlayNext: { player.enqueue(song, next: true) }, onAddToQueue: { player.enqueue(song, next: false) })) {
-                        player.play(song: song, in: songs)
+                    SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions.playback(song, player: player, selection: playSelection)) {
+                        playSelection(player, song: song, in: songs)
                     }
+                    .echoRowBackground()
                     .swipeActions {
                         if disliked {
                             Button("移除", role: .destructive) { library.toggleDislike(song) }
@@ -1768,7 +1778,9 @@ private struct LibrarySongs: View {
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle(recent ? "最近播放" : (disliked ? "不喜欢" : "我喜欢"))
+        .echoListBackground()
+        .navigationTitle(title)
+        .playlistActions(title, isLiked: !recent && !disliked) { songs }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if recent && !songs.isEmpty {
@@ -1789,6 +1801,7 @@ private struct BiliFavSongsView: View {
     let mediaId: Int64?
     let totalCount: Int?
 
+    @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
     @State private var songs: [Song] = []
     @State private var isLoading = false
@@ -1827,9 +1840,10 @@ private struct BiliFavSongsView: View {
                 )
             } else {
                 ForEach(songs) { song in
-                    SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions(onPlay: { player.play(song: song) }, onPlayNext: { player.enqueue(song, next: true) }, onAddToQueue: { player.enqueue(song, next: false) })) {
-                        player.play(song: song, in: songs)
+                    SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions.playback(song, player: player, selection: playSelection)) {
+                        playSelection(player, song: song, in: songs)
                     }
+                    .echoRowBackground()
                 }
 
                 if mediaId != nil && hasMore {
@@ -1846,11 +1860,14 @@ private struct BiliFavSongsView: View {
                         Spacer()
                     }
                     .padding(.vertical, 8)
+                    .echoRowBackground()
                 }
             }
         }
         .listStyle(.insetGrouped)
+        .echoListBackground()
         .navigationTitle(title)
+        .playlistActions(title, source: mediaId.map { "bilibili:folder:\($0)" }, load: completeSongs)
         .navigationBarTitleDisplayMode(.inline)
         .refreshable {
             await load()
@@ -1891,6 +1908,33 @@ private struct BiliFavSongsView: View {
             }
         } catch {
             errorMessage = "加载失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func completeSongs() async throws -> [Song] {
+        guard let cookie = PlatformCredentialStore.shared.loadCredentialIfEnabled(for: .bilibili) else {
+            throw PlatformAccountError.notLoggedIn("哔哩哔哩")
+        }
+        guard let mediaId else { return try await BiliAccountAPI.fetchToViewSongs(cookie: cookie) }
+        var result: [Song] = []
+        var seen = Set<String>()
+        var page = 1
+        var loadedRawCount = 0
+        while true {
+            try Task.checkCancellation()
+            let batch = try await BiliAccountAPI.fetchFavFolderSongsPage(
+                mediaId: mediaId, page: page, pageSize: 20, cookie: cookie
+            )
+            // 失效视频会被解析层过滤，完整性按原始已拉条数判定，不能要求解析数与总数相等。
+            loadedRawCount += batch.rawCount
+            let added = PlatformPagination.appendUnique(into: &result, seenIds: &seen, incoming: batch.songs)
+            if !batch.hasMore || loadedRawCount >= (totalCount ?? Int.max) {
+                guard loadedRawCount >= (totalCount ?? 0) else { throw IncompletePlaylist() }
+                return result
+            }
+            // 整页都是已见歌曲说明服务端重复分页；整页失效则继续翻页。
+            guard added > 0 || batch.songs.isEmpty else { throw IncompletePlaylist() }
+            page += 1
         }
     }
 

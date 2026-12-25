@@ -191,9 +191,9 @@ enum EchoColorSchemePreference: String, CaseIterable, Identifiable, Codable {
         }
     }
 
-    var preferredColorScheme: ColorScheme? {
+    var uiUserInterfaceStyle: UIUserInterfaceStyle {
         switch self {
-        case .system: return nil
+        case .system: return .unspecified
         case .light: return .light
         case .dark: return .dark
         }
@@ -336,6 +336,7 @@ final class ThemeManager: ObservableObject {
     @Published var colorSchemePreference: EchoColorSchemePreference {
         didSet {
             UserDefaults.standard.set(colorSchemePreference.rawValue, forKey: Self.schemeKey)
+            applyColorSchemePreference()
         }
     }
 
@@ -389,6 +390,23 @@ final class ThemeManager: ObservableObject {
         }
         self.useCustomSeedColor = defaults.bool(forKey: Self.useSeedKey)
         self.seedColorHex = defaults.string(forKey: Self.seedHexKey) ?? "#146B41"
+        applyColorSchemePreference()
+    }
+
+    /// 遍历窗口及已呈现的控制器链统一覆盖深浅色，避免 SwiftUI preferredColorScheme 与 sheet 冲突。
+    func applyColorSchemePreference() {
+        let style = colorSchemePreference.uiUserInterfaceStyle
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                window.overrideUserInterfaceStyle = style
+                var presented = window.rootViewController?.presentedViewController
+                while let controller = presented {
+                    controller.overrideUserInterfaceStyle = style
+                    presented = controller.presentedViewController
+                }
+            }
+        }
     }
 
     func resetToDefault() {

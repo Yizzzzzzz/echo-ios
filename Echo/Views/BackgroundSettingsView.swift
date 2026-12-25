@@ -122,20 +122,45 @@ struct BackgroundSettingsView: View {
     }
 }
 
-/// 页面背景：仅当用户设置了自定义背景图时透明（露出 AppBackgroundLayer 的图片），
-/// 否则恒 level0。不再由封面色驱动，避免封面渐变渗入页面背景。
+// 放在 NavigationStack 内，避免系统导航容器遮住背景图。
 @MainActor
 private struct EchoPageBackgroundModifier: ViewModifier {
-    var ignoresSafeArea = false
+    let ignoresSafeArea: Bool
     @ObservedObject private var store = BackgroundSettingsStore.shared
 
     func body(content: Content) -> some View {
-        let color = store.customImage != nil ? Color.clear : EchoSurfaceTokens.level0
-        if ignoresSafeArea {
-            content.background(color.ignoresSafeArea())
-        } else {
-            content.background(color)
+        content.background {
+            if store.customImage != nil {
+                AppBackgroundLayer()
+            } else if ignoresSafeArea {
+                EchoSurfaceTokens.level0.ignoresSafeArea()
+            } else {
+                EchoSurfaceTokens.level0
+            }
         }
+    }
+}
+
+@MainActor
+private struct EchoListBackground: ViewModifier {
+    @ObservedObject private var store = BackgroundSettingsStore.shared
+
+    func body(content: Content) -> some View {
+        content
+            .scrollContentBackground(store.customImage == nil ? .automatic : .hidden)
+            .background {
+                if store.customImage != nil { AppBackgroundLayer() }
+            }
+    }
+}
+
+@MainActor
+private struct EchoRowBackground: ViewModifier {
+    @ObservedObject private var store = BackgroundSettingsStore.shared
+
+    func body(content: Content) -> some View {
+        let fill: Material? = store.customImage == nil ? nil : .ultraThin
+        content.listRowBackground(fill.map { Rectangle().fill($0) })
     }
 }
 
@@ -144,6 +169,11 @@ extension View {
     func echoPageBackground(ignoresSafeArea: Bool = false) -> some View {
         modifier(EchoPageBackgroundModifier(ignoresSafeArea: ignoresSafeArea))
     }
+
+    @MainActor
+    func echoListBackground() -> some View { modifier(EchoListBackground()) }
+    @MainActor
+    func echoRowBackground() -> some View { modifier(EchoRowBackground()) }
 }
 
 @MainActor
@@ -153,24 +183,29 @@ struct AppBackgroundLayer: View {
     @State private var animateScale = false
 
     var body: some View {
-        ZStack {
-            EchoSurfaceTokens.level0
-            if let image = store.customImage {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-                    .scaleEffect(shouldAnimate && animateScale ? 1.08 : 1.0)
-                    .blur(radius: store.blurRadius)
-                    .opacity(store.opacity)
-                    .overlay(Color.black.opacity(store.dimming))
-                    .clipped()
-                    .onAppear {
-                        updateAnimation()
-                    }
-                    .onChange(of: shouldAnimate) { _, _ in
-                        updateAnimation()
-                    }
+        GeometryReader { proxy in
+            ZStack {
+                EchoSurfaceTokens.level0
+                if let image = store.customImage {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                        .scaleEffect(shouldAnimate && animateScale ? 1.08 : 1.0)
+                        .blur(radius: store.blurRadius)
+                        .opacity(store.opacity)
+                        .overlay(Color.black.opacity(store.dimming))
+                        .clipped()
+                        .onAppear {
+                            updateAnimation()
+                        }
+                        .onChange(of: shouldAnimate) { _, _ in
+                            updateAnimation()
+                        }
+                }
             }
+            .frame(width: proxy.size.width, height: proxy.size.height)
+            .clipped()
         }
         .ignoresSafeArea()
     }
@@ -200,29 +235,34 @@ struct PlayerCoverBackgroundLayer: View {
     @State private var animateScale = false
 
     var body: some View {
-        ZStack {
-            LinearGradient(
-                colors: fallbackColors,
-                startPoint: .top,
-                endPoint: .bottom
-            )
+        GeometryReader { proxy in
+            ZStack {
+                LinearGradient(
+                    colors: fallbackColors,
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
 
-            if store.playerCoverBlurEnabled, let coverURL {
-                CachedImage(url: coverURL) { image in
-                    image
-                        .resizable()
-                        .scaledToFill()
-                        .scaleEffect(shouldAnimate && animateScale ? 1.15 : 1.05)
-                        .blur(radius: max(18, store.blurRadius))
-                        .opacity(max(0.45, store.opacity))
-                        .overlay(Color.black.opacity(max(0.25, store.dimming)))
-                        .clipped()
-                } placeholder: {
-                    Color.clear
+                if store.playerCoverBlurEnabled, let coverURL {
+                    CachedImage(url: coverURL) { image in
+                        image
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: proxy.size.width, height: proxy.size.height)
+                            .scaleEffect(shouldAnimate && animateScale ? 1.15 : 1.05)
+                            .blur(radius: max(18, store.blurRadius))
+                            .opacity(max(0.45, store.opacity))
+                            .overlay(Color.black.opacity(max(0.25, store.dimming)))
+                            .clipped()
+                    } placeholder: {
+                        Color.clear
+                    }
+                    .onAppear { updateAnimation() }
+                    .onChange(of: shouldAnimate) { _, _ in updateAnimation() }
                 }
-                .onAppear { updateAnimation() }
-                .onChange(of: shouldAnimate) { _, _ in updateAnimation() }
             }
+            .frame(width: proxy.size.width, height: proxy.size.height)
+            .clipped()
         }
         .ignoresSafeArea()
     }

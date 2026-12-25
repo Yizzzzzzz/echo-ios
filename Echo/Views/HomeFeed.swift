@@ -86,20 +86,26 @@ enum HomeFeed {
         return try rankSongs(result.object("data").rows("list"))
     }
 
+    private static func biliRankPage(_ page: Int) async throws -> [Song] {
+        let data = try await SearchClient().get(
+            "https://app.bilibili.com/x/v2/rank/region?rid=3&type=all&pn=\(page)&ps=100",
+            headers: SearchClient.biliHeaders)
+        guard data["data"] is [JSONObject] else { throw IncompletePlaylist() }
+        let rows = data.rows("data")
+        let songs = try SearchClient.parse(.bilibili, rows.compactMap { row -> JSONObject? in
+            guard let aid = Int(row.string("param")), aid > 0 else { return nil }
+            return ["bvid": videoID(aid), "title": row.string("title"), "author": row.string("name"),
+                    "pic": row.string("cover"), "duration": row.string("duration")]
+        })
+        guard songs.count == rows.count else { throw IncompletePlaylist() }
+        return songs
+    }
+
     static func songs(_ id: String) async throws -> [Song] {
         if id == "热门榜" || id == "原创榜" {
             return try await musicRank(original: id == "原创榜")
         }
-        if id == "bili" {
-            let data = try await SearchClient().get(
-                "https://app.bilibili.com/x/v2/rank/region?rid=3&type=all&pn=1&ps=100",
-                headers: SearchClient.biliHeaders)
-            return try SearchClient.parse(.bilibili, data.rows("data").compactMap { row -> JSONObject? in
-                guard let aid = Int(row.string("param")), aid > 0 else { return nil }
-                return ["bvid": videoID(aid), "title": row.string("title"), "author": row.string("name"),
-                        "pic": row.string("cover"), "duration": row.string("duration")]
-            })
-        }
+        if id == "bili" { return try await biliRankPage(1) }
         let rows: [JSONObject]
         if id == "new" {
             let data = try await fetch("personalized/newsong?limit=30")
@@ -119,5 +125,66 @@ enum HomeFeed {
             track["dt"] = row["dt"] ?? row["duration"]
             return track
         })
+    }
+}
+
+extension HomeFeed {
+    // 首页的 100 首预览不能作为收藏快照。公开歌单无需登录，按曲目 ID 分批补齐。
+    static func completeSongs(_ id: String, preview: [Song]) async throws -> [Song] {
+        if id == "new" || id == "热门榜" || id == "原创榜" { return preview }
+        if id == "bili" {
+            var songs = preview
+            var seen = Set(songs.map(\.platformId))
+            var page = 2
+            var fetchedRawCount = preview.count
+            while fetchedRawCount == (page - 1) * 100 {
+                try Task.checkCancellation()
+                let batch = try await biliRankPage(page)
+                guard !batch.isEmpty else { break }
+                fetchedRawCount += batch.count
+                let added = PlatformPagination.appendUnique(into: &songs, seenIds: &seen, incoming: batch)
+                // 榜单变动会跨页重复，跳过重复即可；整页重复才判定分页异常。
+                guard added > 0 else { throw IncompletePlaylist() }
+                page += 1
+            }
+            return songs
+        }
+        guard let pid = Int64(id), pid > 0 else { throw IncompletePlaylist() }
+        let ids = try await completeTrackIDs(pid, minimum: preview.count)
+        let total = ids.count
+        var songs: [Song] = []
+        for start in stride(from: 0, to: total, by: 100) {
+            try Task.checkCancellation()
+            let slice = ids[start..<min(total, start + 100)]
+            let query = slice.map { String($0) }.joined(separator: ",")
+            let page = try await fetch("song/detail?ids=%5B\(query)%5D")
+            let batch = try parseTracks(page.rows("songs"))
+            // 下架曲目会被 song/detail 静默省略，跳过单条；整批为空才判定拉取失败。
+            guard !batch.isEmpty else { throw IncompletePlaylist() }
+            var byID: [String: Song] = [:]
+            for song in batch { byID[song.platformId] = song }
+            for trackID in slice {
+                if let song = byID[String(trackID)] { songs.append(song) }
+            }
+        }
+        return songs
+    }
+
+    private static func completeTrackIDs(_ pid: Int64, minimum: Int) async throws -> [Int64] {
+        // 部分公开歌单只在旧版接口返回 tracks。两种响应都必须与总数对齐。
+        let paths = ["v6/playlist/detail", "playlist/detail"]
+        for path in paths {
+            try Task.checkCancellation()
+            guard let data = try? await fetch("\(path)?id=\(pid)&n=100000&s=0") else { continue }
+            let playlist = data.object(path == paths[0] ? "playlist" : "result")
+            guard let total = Int(playlist.string("trackCount")), total >= minimum else { continue }
+            for key in ["trackIds", "tracks"] {
+                let rows = playlist.rows(key)
+                guard rows.count == total else { continue }
+                let ids: [Int64] = rows.compactMap { Int64($0.string("id")) }
+                if ids.count == total { return ids }
+            }
+        }
+        throw IncompletePlaylist()
     }
 }

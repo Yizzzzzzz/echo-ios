@@ -44,7 +44,7 @@ enum EchoPlayerStorageKeys {
     static let coverLyricFontSize = "echo.lyrics.coverFontSize"
     static let pageLyricFontSize = "echo.lyrics.pageFontSize"
     static let translationFontSize = "echo.lyrics.translationFontSize"
-    static let inactiveLyricBlurEnabled = "echo.lyrics.inactiveBlurEnabled"
+    static let inactiveLyricBlurEnabled = "echo.lyrics.inactiveBlurEnabled.v2"
     static let inactiveLyricBlurRadius = "echo.lyrics.inactiveBlurRadius"
 
     // 089

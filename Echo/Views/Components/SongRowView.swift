@@ -7,6 +7,15 @@ struct SongRowActions {
     var onPlay: () -> Void
     var onPlayNext: () -> Void
     var onAddToQueue: () -> Void
+
+    @MainActor
+    static func playback(_ song: Song, player: AudioPlayerManager, selection: PlaySelection) -> Self {
+        Self(
+            onPlay: { selection(player, song: song) },
+            onPlayNext: { player.enqueue(song, next: true) },
+            onAddToQueue: { player.enqueue(song, next: false) }
+        )
+    }
 }
 
 /// storedMoodTag 每行 body 都读 UserDefaults + JSON 解码；60s TTL 内存缓存，
@@ -121,6 +130,7 @@ struct SongRowView: View {
                     name: display.artist,
                     initialSongs: [song]
                 )
+                .dismissOnSelection { viewingArtist = false }
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("完成") { viewingArtist = false }

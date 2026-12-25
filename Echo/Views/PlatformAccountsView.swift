@@ -12,8 +12,10 @@ struct PlatformAccountsView: View {
     @State private var pendingNoticeMessage: String?
     @State private var showingBiliQrLogin = false
     @State private var qrLoginPlatform: CredentialPlatform?
+    @State private var profileRefreshToken = 0
 
     var body: some View {
+        let _ = profileRefreshToken
         List {
             Section {
                 Text("手动粘贴各平台 Cookie 或凭据后，将加密保存至系统 Keychain（按平台分账号存储）。本页不回显明文，且当前无在线校验接口，保存状态均标注为「未验证」。")
@@ -24,59 +26,62 @@ struct PlatformAccountsView: View {
             ForEach(CredentialPlatform.allCases) { platform in
                 let meta = store.meta(for: platform)
                 Section {
-                    HStack(spacing: 12) {
-                        Image(systemName: platform.systemImage)
-                            .font(.title2)
-                            .foregroundStyle(meta.length > 0 && meta.enabled ? Color.accentColor : Color.secondary)
-                            .frame(width: 32)
-                        VStack(alignment: .leading, spacing: 3) {
+                    HStack(alignment: .center, spacing: 14) {
+                        PlatformIconView(platform: platform)
+
+                        VStack(alignment: .leading, spacing: 4) {
                             Text(platform.displayName)
                                 .font(.headline)
-                            if meta.length > 0 {
-                                if !meta.enabled {
-                                    Text("已停用 · \(meta.length) 字符")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                } else if let savedNick = PlatformProfileStorage.nickname(for: platform) {
-                                    Text("已登录 · \(savedNick)")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                } else {
-                                    Text("已保存 · \(meta.length) 字符 · 未验证")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                if let savedAt = meta.savedAt {
-                                    Text("保存于 \(savedAt.formatted(date: .abbreviated, time: .shortened))")
-                                        .font(.caption2)
-                                        .foregroundStyle(.tertiary)
-                                }
-                            } else {
-                                Text("未保存凭据")
-                                    .font(.caption)
+                                .foregroundStyle(.primary)
+
+                            Text(accountSubtitle(for: platform, meta: meta))
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(authorizationDotColor(for: platform, meta: meta))
+                                    .frame(width: 6, height: 6)
+                                Text(authorizationStatusText(meta: meta))
+                                    .font(.caption.weight(.medium))
                                     .foregroundStyle(.secondary)
                             }
+
+                            if meta.length > 0, let savedAt = meta.savedAt {
+                                Text("保存于 \(savedAt.formatted(date: .abbreviated, time: .shortened))")
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                            }
                         }
-                        Spacer()
-                        Button(meta.length > 0 ? "更新" : "粘贴") {
-                            draftCookie = ""
-                            editingPlatform = platform
+
+                        Spacer(minLength: 8)
+
+                        if meta.length > 0 {
+                            accountAvatarView(for: platform)
                         }
-                        .buttonStyle(.echoBorderlessCapsule)
                     }
+                    .padding(.vertical, 4)
 
                     if platform == .bilibili {
                         Button {
                             showingBiliQrLogin = true
                         } label: {
-                            Label("扫码登录", systemImage: "qrcode.viewfinder")
+                            Label(meta.length > 0 ? "重新登录" : "登录", systemImage: "qrcode.viewfinder")
                         }
                     } else {
                         Button {
                             qrLoginPlatform = platform
                         } label: {
-                            Label("扫码登录", systemImage: "qrcode.viewfinder")
+                            Label(meta.length > 0 ? "重新登录" : "登录", systemImage: "qrcode.viewfinder")
                         }
+                    }
+
+                    Button {
+                        draftCookie = ""
+                        editingPlatform = platform
+                    } label: {
+                        Label(meta.length > 0 ? "更新 Cookie" : "粘贴 Cookie", systemImage: "doc.on.clipboard")
                     }
 
                     if meta.length > 0 {
@@ -95,6 +100,9 @@ struct PlatformAccountsView: View {
         .listStyle(.insetGrouped)
         .navigationTitle("第三方平台登录")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            profileRefreshToken += 1
+        }
         .sheet(item: $editingPlatform) { platform in
             NavigationStack {
                 Form {
@@ -118,6 +126,7 @@ struct PlatformAccountsView: View {
                         Button("保存") {
                             if store.saveCredential(draftCookie, for: platform) {
                                 PlatformProfileStorage.clear(for: platform)
+                                profileRefreshToken += 1
                                 noticeMessage = "已将 \(platform.displayName) 凭据保存至 Keychain（状态：未验证）。"
                             } else {
                                 noticeMessage = "保存失败，请确认内容非空。"
@@ -161,6 +170,7 @@ struct PlatformAccountsView: View {
             Text(noticeMessage ?? "")
         }
         .sheet(isPresented: $showingBiliQrLogin, onDismiss: {
+            profileRefreshToken += 1
             if let pending = pendingNoticeMessage {
                 pendingNoticeMessage = nil
                 noticeMessage = pending
@@ -171,6 +181,7 @@ struct PlatformAccountsView: View {
             }
         }
         .sheet(item: $qrLoginPlatform, onDismiss: {
+            profileRefreshToken += 1
             if let pending = pendingNoticeMessage {
                 pendingNoticeMessage = nil
                 noticeMessage = pending
@@ -180,6 +191,53 @@ struct PlatformAccountsView: View {
                 pendingNoticeMessage = message
             }
         }
+    }
+
+    private func accountSubtitle(for platform: CredentialPlatform, meta: PlatformCredentialMeta) -> String {
+        guard meta.length > 0 else {
+            return "扫码或粘贴 Cookie 登录"
+        }
+        if let savedNick = PlatformProfileStorage.nickname(for: platform) {
+            return savedNick
+        }
+        return "已保存 \(meta.length) 字符"
+    }
+
+    private func authorizationStatusText(meta: PlatformCredentialMeta) -> String {
+        guard meta.length > 0 else {
+            return "未保存授权"
+        }
+        return meta.enabled ? "已保存授权" : "已保存授权 · 已停用"
+    }
+
+    private func authorizationDotColor(for platform: CredentialPlatform, meta: PlatformCredentialMeta) -> Color {
+        guard meta.length > 0 else {
+            return Color.secondary.opacity(0.6)
+        }
+        return meta.enabled ? platform.brandColor : Color.orange
+    }
+
+    private func accountAvatarView(for platform: CredentialPlatform) -> some View {
+        let avatarURL = PlatformProfileStorage.avatarURL(for: platform)
+        return ZStack {
+            Circle()
+                .fill(Color(.tertiarySystemFill))
+            Image(systemName: "person")
+                .font(.system(size: 22))
+                .foregroundStyle(.secondary)
+            if let avatarURL {
+                CachedImage(url: avatarURL) { image in
+                    image
+                        .resizable()
+                        .scaledToFill()
+                } placeholder: {
+                    Color.clear
+                }
+            }
+        }
+        .frame(width: 48, height: 48)
+        .clipShape(Circle())
+        .accessibilityLabel("\(platform.displayName)头像")
     }
 }
 
@@ -216,7 +274,12 @@ private struct BiliQrLoginSheet: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 20) {
-                Spacer(minLength: 12)
+                PlatformQrLoginHeaderView(
+                    platform: .bilibili,
+                    subtitle: "使用哔哩哔哩 App 扫码"
+                )
+
+                Spacer(minLength: 8)
 
                 ZStack {
                     RoundedRectangle(cornerRadius: 16, style: .continuous)

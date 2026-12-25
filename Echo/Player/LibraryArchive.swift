@@ -40,6 +40,7 @@ struct UserPlaylist: Identifiable, Codable, Equatable {
     var addedAt: [String: Date]?
     var coverURL: URL?
     var photoID: UUID?
+    var favoriteSource: String?
 
     func visibleSongs(sort: PlaylistSort, query: String, overrides: [String: TrackOverride]) -> [Song] {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)

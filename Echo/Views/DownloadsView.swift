@@ -4,6 +4,7 @@ import SwiftUI
 struct DownloadsView: View {
     @EnvironmentObject private var downloads: DownloadStore
     @EnvironmentObject private var library: LibraryStore
+    @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var theme: ThemeManager
     @State private var query = ""
@@ -88,8 +89,8 @@ struct DownloadsView: View {
                         }
                         .buttonStyle(.plain)
                     } else {
-                        SongRowView(song: item.song, isCurrent: player.currentSong?.id == item.song.id, actions: SongRowActions(onPlay: { player.play(song: item.song) }, onPlayNext: { player.enqueue(item.song, next: true) }, onAddToQueue: { player.enqueue(item.song, next: false) })) {
-                            player.play(song: item.song, in: songs)
+                        SongRowView(song: item.song, isCurrent: player.currentSong?.id == item.song.id, actions: SongRowActions.playback(item.song, player: player, selection: playSelection)) {
+                            playSelection(player, song: item.song, in: songs)
                         }
                         .swipeActions {
                             Button("删除", role: .destructive) {

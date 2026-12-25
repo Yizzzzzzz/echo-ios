@@ -266,15 +266,38 @@ extension SearchClient {
             sign = info.string("sign")
         }
 
-        let vlist: [JSONObject]
-        if let wbiArc = try? await bili("space/wbi/arc/search", params: ["mid": mid, "ps": "30", "pn": "1"]) {
-            vlist = wbiArc.object("list").rows("vlist")
-        } else {
-            let fallback = try await get("https://api.bilibili.com/x/space/arc/search?mid=\(encoded(mid))&ps=30&pn=1", headers: Self.biliHeaders)
-            guard fallback.string("code") == "0" else { throw URLError(.badServerResponse) }
-            vlist = fallback.object("data").object("list").rows("vlist")
+        let songs = try await uploaderPage(mid: mid, name: name, page: 1).songs
+
+        if name.isEmpty, let firstAuthor = songs.first?.artist, !firstAuthor.isEmpty {
+            name = firstAuthor
         }
 
+        return ArtistProfileDetail(
+            id: mid,
+            platform: .bilibili,
+            name: name.isEmpty ? "UP主 \(mid)" : name,
+            avatarURL: avatar,
+            briefDesc: sign,
+            hotSongs: songs,
+            albums: [],
+            albumsNote: nil
+        )
+    }
+
+    private func uploaderPage(mid: String, name: String, page: Int) async throws
+        -> (songs: [Song], rawCount: Int, total: Int?) {
+        let data: JSONObject
+        if let wbiArc = try? await bili("space/wbi/arc/search", params: ["mid": mid, "ps": "30", "pn": String(page)]) {
+            data = wbiArc
+        } else {
+            let fallback = try await get("https://api.bilibili.com/x/space/arc/search?mid=\(encoded(mid))&ps=30&pn=\(page)", headers: Self.biliHeaders)
+            guard fallback.string("code") == "0" else { throw URLError(.badServerResponse) }
+            data = fallback.object("data")
+        }
+
+        guard let vlist = data.object("list")["vlist"] as? [JSONObject] else {
+            throw IncompletePlaylist()
+        }
         let songs: [Song] = vlist.compactMap { row in
             let bvid = row.string("bvid")
             let title = row.string("title")
@@ -294,20 +317,31 @@ extension SearchClient {
             )
         }
 
-        if name.isEmpty, let firstAuthor = songs.first?.artist, !firstAuthor.isEmpty {
-            name = firstAuthor
-        }
+        return (songs, vlist.count, Int(data.object("page").string("count")))
+    }
 
-        return ArtistProfileDetail(
-            id: mid,
-            platform: .bilibili,
-            name: name.isEmpty ? "UP主 \(mid)" : name,
-            avatarURL: avatar,
-            briefDesc: sign,
-            hotSongs: songs,
-            albums: [],
-            albumsNote: nil
-        )
+    func allUploaderSongs(mid: String, name: String) async throws -> [Song] {
+        var songs: [Song] = []
+        var seen = Set<String>()
+        var page = 1
+        var total: Int?
+        var loadedRawCount = 0
+        while true {
+            try Task.checkCancellation()
+            let batch = try await uploaderPage(mid: mid, name: name, page: page)
+            total = batch.total ?? total
+            // 无效条目会被解析层过滤，完整性按原始已拉条数判定。
+            loadedRawCount += batch.rawCount
+            let added = PlatformPagination.appendUnique(into: &songs, seenIds: &seen, incoming: batch.songs)
+            if let total, loadedRawCount >= total { return songs }
+            if batch.rawCount < 30 {
+                if let total, loadedRawCount < total { throw IncompletePlaylist() }
+                return songs
+            }
+            // 整页都是已见歌曲说明重复分页；整页无效则继续翻页。
+            guard added > 0 || batch.songs.isEmpty else { throw IncompletePlaylist() }
+            page += 1
+        }
     }
 
     // MARK: 017 Song Wiki (Netease)

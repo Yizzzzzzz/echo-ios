@@ -36,7 +36,7 @@ final class BackgroundSettingsStore: ObservableObject {
 
     init() {
         let defaults = UserDefaults.standard
-        self.opacity = defaults.object(forKey: Keys.opacity) as? Double ?? 0.35
+        self.opacity = defaults.object(forKey: Keys.opacity) as? Double ?? 0.6
         self.blurRadius = defaults.object(forKey: Keys.blurRadius) as? Double ?? 12
         self.dimming = defaults.object(forKey: Keys.dimming) as? Double ?? 0.25
         self.playerCoverBlurEnabled = defaults.bool(forKey: Keys.playerCoverBlur)
@@ -64,7 +64,7 @@ final class BackgroundSettingsStore: ObservableObject {
 
     func restoreDefaults() {
         removeCustomImage()
-        opacity = 0.35
+        opacity = 0.6
         blurRadius = 12
         dimming = 0.25
         playerCoverBlurEnabled = false

@@ -5,6 +5,7 @@ import UIKit
 @MainActor
 struct PlayStatsView: View {
     @EnvironmentObject private var library: LibraryStore
+    @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var theme: ThemeManager
     @ObservedObject private var eventStore = PlayEventStore.shared
@@ -68,6 +69,15 @@ struct PlayStatsView: View {
             knownSongs: knownSongsById,
             limit: 20
         )
+    }
+
+    private func rankedSongs() async throws -> [Song] {
+        let known = knownSongsById
+        let ranked = PlayStatsAggregator.topSongs(
+            events: filteredEvents, legacyPlayCounts: effectiveLegacyCounts,
+            knownSongs: known, limit: Int.max
+        )
+        return ranked.compactMap { known[$0.songId] }
     }
 
     private var topArtists: [RankedArtistStat] {
@@ -140,6 +150,7 @@ struct PlayStatsView: View {
         }
         .listStyle(.insetGrouped)
         .navigationTitle("播放统计")
+        .playlistActions("歌曲排行", visible: rankingTab == .songs, load: rankedSongs)
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             moodSpectrum = Self.loadMoodSpectrum()
@@ -343,7 +354,7 @@ struct PlayStatsView: View {
                     ForEach(Array(topSongs.enumerated()), id: \.element.id) { index, item in
                         Button {
                             if let song = knownSongsById[item.songId] {
-                                player.play(song: song, in: [song])
+                                playSelection(player, song: song, in: [song])
                             }
                         } label: {
                             HStack(spacing: 12) {
@@ -380,7 +391,7 @@ struct PlayStatsView: View {
                                 $0.artist.localizedCaseInsensitiveContains(item.artist)
                             }
                             if let first = artistSongs.first {
-                                player.play(song: first, in: artistSongs)
+                                playSelection(player, song: first, in: artistSongs)
                             }
                         } label: {
                             HStack(spacing: 12) {

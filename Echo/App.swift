@@ -38,8 +38,8 @@ struct EchoApp: App {
             .environmentObject(downloadStore)
             .environmentObject(localMusicStore)
             .tint(themeManager.accentColor)
-            .preferredColorScheme(themeManager.colorSchemePreference.preferredColorScheme)
             .onAppear {
+                themeManager.applyColorSchemePreference()
                 _ = NetworkPathObserver.shared
                 safeModeManager.installHandlersAndEvaluateLaunch()
                 playerManager.attachLibraryStore(libraryStore)
@@ -64,8 +64,11 @@ struct EchoApp: App {
                 }
             }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .active && !safeModeManager.shouldEnterSafeMode {
-                    CloudSyncAutoSync.shared.syncIfConfigured(library: libraryStore)
+                if phase == .active {
+                    themeManager.applyColorSchemePreference()
+                    if !safeModeManager.shouldEnterSafeMode {
+                        CloudSyncAutoSync.shared.syncIfConfigured(library: libraryStore)
+                    }
                 }
             }
             .onOpenURL { url in
@@ -192,6 +195,7 @@ private struct MainTabView: View {
                     .zIndex(100)
             }
         }
+        .environment(\.playSelection, PlaySelection(expand: expand))
         .onChange(of: selectedTab) { _, newTab in
             if hideHomeTab && newTab == 0 {
                 selectedTab = 1
@@ -381,6 +385,7 @@ private struct MainTabView: View {
                 player.playMode = .shuffle
                 if let pick = library.favorites.randomElement() {
                     player.play(song: pick, in: library.favorites)
+                    expand()
                 }
             } else {
                 selectedTab = 2
@@ -434,11 +439,9 @@ private struct MainTabView: View {
 
     @ViewBuilder
     private func compactTabPage<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        ZStack {
-            AppBackgroundLayer()
-            content()
-        }
-        .contentMargins(.bottom, 16, for: .scrollContent)
+        content()
+            .background(EchoSurfaceTokens.level0.ignoresSafeArea())
+            .contentMargins(.bottom, 16, for: .scrollContent)
     }
 
     @ViewBuilder
@@ -466,12 +469,11 @@ private struct MainTabView: View {
                     }
                 }
         }
-        .echoPageBackground(ignoresSafeArea: true)
+        .background(EchoSurfaceTokens.level0.ignoresSafeArea())
     }
 
     private var tabContent: some View {
         ZStack {
-            AppBackgroundLayer()
             if !hideHomeTab {
                 DiscoverView().tabVisibility(selectedTab == 0)
             }

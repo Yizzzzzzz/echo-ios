@@ -3,6 +3,7 @@ import SwiftUI
 @MainActor
 struct DiscoverView: View {
     @EnvironmentObject private var library: LibraryStore
+    @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var theme: ThemeManager
     @ObservedObject private var credentials = PlatformCredentialStore.shared
@@ -183,6 +184,7 @@ struct DiscoverView: View {
             player.startPrivateFM(initialSongs: songs) {
                 (try? await SearchClient().fetchNeteasePrivateFM(cookie: cookie)) ?? []
             }
+            playSelection.expand()
         } catch {
             fmError = "拉取私人 FM 失败：\(error.localizedDescription)"
         }
@@ -316,11 +318,13 @@ private struct HomeSongs: View {
     let title: String
     let id: String
     var expanded = false
+    @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var theme: ThemeManager
     @State private var songs: [Song]?
     @State private var retry = 0
-    @State private var mirrorSaved = false
+    @State private var savingMirror = false
+    @State private var mirrorMessage = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -386,44 +390,64 @@ private struct HomeSongs: View {
             row(song)
         }
         .listStyle(.insetGrouped)
+        .echoListBackground()
         .navigationTitle(title)
+        .playlistActions(title, source: collectionID, load: completeSongs)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if let list = songs, !list.isEmpty {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        let platform = list.first?.platform ?? .netease
-                        RemotePlaylistMirrorStore.shared.saveMirror(
-                            sourceId: id,
-                            name: title,
-                            platform: platform,
-                            coverURL: list.first?.coverURL,
-                            songs: list
-                        )
-                        mirrorSaved = true
-                    } label: {
-                        Label("保存为本地镜像", systemImage: "square.stack.3d.down.right")
-                    }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { savingMirror = true } label: {
+                    Label("保存为本地镜像", systemImage: "square.stack.3d.down.right")
                 }
+                .disabled(savingMirror || songs?.isEmpty != false)
             }
         }
-        .alert("已保存镜像", isPresented: $mirrorSaved) {
+        .task(id: savingMirror) {
+            if savingMirror { await saveMirror() }
+        }
+        .alert(mirrorMessage, isPresented: Binding(
+            get: { !mirrorMessage.isEmpty }, set: { if !$0 { mirrorMessage = "" } }
+        )) {
             Button("好", role: .cancel) {}
-        } message: {
-            Text("「\(title)」已保存为本地远程歌单镜像，可在「我的 → 远程歌单镜像」中查看。")
+        }
+    }
+
+    private var collectionID: String {
+        let platform = songs?.first?.platform ?? .netease
+        return "\(platform.rawValue):\(id)"
+    }
+
+    private func completeSongs() async throws -> [Song] {
+        try await HomeFeed.completeSongs(id, preview: songs ?? [])
+    }
+
+    private func saveMirror() async {
+        defer { savingMirror = false }
+        do {
+            let tracks = try await completeSongs()
+            try Task.checkCancellation()
+            guard let first = tracks.first else { throw IncompletePlaylist() }
+            RemotePlaylistMirrorStore.shared.saveMirror(
+                sourceId: id, name: title, platform: first.platform, coverURL: first.coverURL, songs: tracks
+            )
+            mirrorMessage = "「\(title)」已保存为本地镜像，可在「我的 → 远程歌单镜像」中查看。"
+        } catch {
+            if !Task.isCancelled { mirrorMessage = error.localizedDescription }
         }
     }
 
     private func row(_ song: Song) -> some View {
-        SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions(onPlay: { player.play(song: song) }, onPlayNext: { player.enqueue(song, next: true) }, onAddToQueue: { player.enqueue(song, next: false) })) {
-            player.play(song: song, in: songs)
+        SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions.playback(song, player: player, selection: playSelection)) {
+            playSelection(player, song: song, in: songs)
         }
+        .echoRowBackground()
     }
 }
 
 /// 007 每日推荐详情页（需网易云登录 Cookie）
 @MainActor
 private struct NeteaseDailyRecommendView: View {
+    @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
     @ObservedObject private var credentials = PlatformCredentialStore.shared
     @State private var songs: [Song]?
@@ -439,18 +463,20 @@ private struct NeteaseDailyRecommendView: View {
                     Section {
                         Button {
                             if let first = songs.first {
-                                player.play(song: first, in: songs)
+                                playSelection(player, song: first, in: songs)
                             }
                         } label: {
                             Label("播放全部（\(songs.count) 首）", systemImage: "play.fill")
                                 .font(.subheadline.weight(.semibold))
                         }
+                        .echoRowBackground()
                     }
                     Section {
                         ForEach(songs) { song in
-                            SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions(onPlay: { player.play(song: song) }, onPlayNext: { player.enqueue(song, next: true) }, onAddToQueue: { player.enqueue(song, next: false) })) {
-                                player.play(song: song, in: songs)
+                            SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions.playback(song, player: player, selection: playSelection)) {
+                                playSelection(player, song: song, in: songs)
                             }
+                            .echoRowBackground()
                         }
                     }
                 }
@@ -471,7 +497,9 @@ private struct NeteaseDailyRecommendView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .echoListBackground()
         .navigationTitle("每日推荐")
+        .playlistActions("每日推荐", visible: songs != nil) { songs ?? [] }
         .navigationBarTitleDisplayMode(.inline)
         .task(id: retry) {
             songs = nil
@@ -515,6 +543,7 @@ private struct NeteaseToplistView: View {
                             }
                             .padding(.vertical, 2)
                         }
+                        .echoRowBackground()
                     }
                 }
             } else if let errorMessage {
@@ -534,6 +563,7 @@ private struct NeteaseToplistView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .echoListBackground()
         .navigationTitle("排行榜")
         .navigationBarTitleDisplayMode(.inline)
         .task(id: retry) {
@@ -555,6 +585,7 @@ private struct NeteaseAuthHomeSection: View {
     let systemImage: String
     let isPersonalFm: Bool
 
+    @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var theme: ThemeManager
     @ObservedObject private var credentials = PlatformCredentialStore.shared
@@ -626,8 +657,8 @@ private struct NeteaseAuthHomeSection: View {
                         ForEach(Array(stride(from: 0, to: songs.count, by: 3)), id: \.self) { start in
                             VStack(spacing: 10) {
                                 ForEach(Array(songs.dropFirst(start).prefix(3))) { song in
-                                    SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions(onPlay: { player.play(song: song) }, onPlayNext: { player.enqueue(song, next: true) }, onAddToQueue: { player.enqueue(song, next: false) })) {
-                                        player.play(song: song, in: songs)
+                                    SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions.playback(song, player: player, selection: playSelection)) {
+                                        playSelection(player, song: song, in: songs)
                                     }
                                 }
                             }

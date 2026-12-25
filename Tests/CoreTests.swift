@@ -299,3 +299,29 @@ private actor BatchImportTracker {
         progress.append((completed, total))
     }
 }
+
+#if canImport(JavaScriptCore)
+extension CoreTests {
+    func testProbeWaitsForHandshakeWithoutResolving() async {
+        let script = LxScript(id: UUID(), name: "Probe", text: """
+        lx.on(lx.EVENT_NAMES.request, () => { throw Error('unexpected request') });
+        setTimeout(() => lx.send(lx.EVENT_NAMES.inited, {sources:{wy:{},kg:{}}}), 1);
+        """, enabled: false)
+        let result = await LxScriptEngine.probe(script)
+        guard case .available(let ms, let platforms) = result else {
+            return XCTFail("Unexpected probe result: \(result)")
+        }
+        XCTAssertGreaterThanOrEqual(ms, 0)
+        XCTAssertEqual(platforms, ["KG", "WY"])
+    }
+
+    func testProbeRejectsExceptionAfterHandshake() async {
+        let script = LxScript(id: UUID(), name: "Broken", text: """
+        lx.send('inited', {sources:{kg:{}}});
+        throw new Error('broken');
+        """, enabled: true)
+        let result = await LxScriptEngine.probe(script)
+        guard case .unavailable = result else { return XCTFail("Expected failure") }
+    }
+}
+#endif

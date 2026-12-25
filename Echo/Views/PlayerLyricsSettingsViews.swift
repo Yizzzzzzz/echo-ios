@@ -94,7 +94,7 @@ struct LyricsSettingsView: View {
     @AppStorage(EchoPlayerStorageKeys.coverLyricFontSize) private var coverFontSize: Double = 16
     @AppStorage(EchoPlayerStorageKeys.pageLyricFontSize) private var pageFontSize: Double = 20
     @AppStorage(EchoPlayerStorageKeys.translationFontSize) private var translationFontSize: Double = 14
-    @AppStorage(EchoPlayerStorageKeys.inactiveLyricBlurEnabled) private var inactiveBlurEnabled = true
+    @AppStorage(EchoPlayerStorageKeys.inactiveLyricBlurEnabled) private var inactiveBlurEnabled = false
     @AppStorage(EchoPlayerStorageKeys.inactiveLyricBlurRadius) private var inactiveBlurRadius: Double = 1.6
     @State private var defaultOffsets: [LyricOffsetSourceKey: Double] = {
         var map: [LyricOffsetSourceKey: Double] = [:]

@@ -37,9 +37,27 @@ struct PlatformQrLoginSheet: View {
         }
     }
 
+    private var scanSubtitle: String {
+        switch platform {
+        case .netease:
+            return "使用网易云音乐 App 扫码"
+        case .qq:
+            return qqChannel == .qq ? "使用手机 QQ 扫码" : "使用微信扫码"
+        case .kugou:
+            return "使用酷狗音乐 App 扫码"
+        case .bilibili:
+            return "使用哔哩哔哩 App 扫码"
+        }
+    }
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 18) {
+                PlatformQrLoginHeaderView(
+                    platform: platform,
+                    subtitle: scanSubtitle
+                )
+
                 if platform == .qq {
                     Picker("登录通道", selection: $qqChannel) {
                         ForEach(QqMusicLoginChannel.allCases) { channel in
@@ -515,14 +533,15 @@ struct PlatformQrLoginSheet: View {
             onComplete("已登录 QQ 音乐（\(displayNick)），凭据已保存至 Keychain。")
         } catch {
             guard !Task.isCancelled, generation == flowGeneration else { return }
-            if !bundle.nickname.isEmpty {
+            if !bundle.nickname.isEmpty || !bundle.avatarUrl.isEmpty {
                 let fallback = PlatformProfile(
                     userId: String(bundle.musicId),
                     nickname: bundle.nickname,
                     avatarURL: bundle.avatarUrl
                 )
                 PlatformProfileStorage.save(fallback, for: .qq)
-                onComplete("已登录 QQ 音乐（\(bundle.nickname)），但补全资料失败：\(error.localizedDescription)")
+                let label = bundle.nickname.isEmpty ? "已登录" : bundle.nickname
+                onComplete("已登录 QQ 音乐（\(label)），但补全资料失败：\(error.localizedDescription)")
             } else {
                 onComplete("已保存 QQ 音乐凭据，资料同步失败：\(error.localizedDescription)")
             }
@@ -685,14 +704,15 @@ struct PlatformQrLoginSheet: View {
             onComplete("已登录酷狗音乐（\(displayNick)），凭据已保存至 Keychain。")
         } catch {
             guard !Task.isCancelled, generation == flowGeneration else { return }
-            if !bundle.nickname.isEmpty {
+            if !bundle.nickname.isEmpty || !bundle.avatarUrl.isEmpty {
                 let fallback = PlatformProfile(
                     userId: String(bundle.userId),
                     nickname: bundle.nickname,
                     avatarURL: bundle.avatarUrl
                 )
                 PlatformProfileStorage.save(fallback, for: .kugou)
-                onComplete("已登录酷狗音乐（\(bundle.nickname)），但补全资料失败：\(error.localizedDescription)")
+                let label = bundle.nickname.isEmpty ? "已登录" : bundle.nickname
+                onComplete("已登录酷狗音乐（\(label)），但补全资料失败：\(error.localizedDescription)")
             } else {
                 onComplete("已保存酷狗音乐凭据，资料同步失败：\(error.localizedDescription)")
             }

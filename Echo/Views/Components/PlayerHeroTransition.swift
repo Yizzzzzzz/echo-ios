@@ -116,3 +116,37 @@ struct PlayerPresentation {
         coverOpacity = reduceMotion || !isTransitioning ? p : 0
     }
 }
+
+// 只供用户点播使用。播放队列同步更新后，沿用 MiniPlayer 的展开状态机。
+struct PlaySelection {
+    let expand: @MainActor () -> Void
+
+    @MainActor
+    func callAsFunction(_ player: AudioPlayerManager, song: Song, in songs: [Song]? = nil) {
+        player.play(song: song, in: songs)
+        expand()
+    }
+}
+
+private enum PlaySelectionKey: EnvironmentKey {
+    static let defaultValue = PlaySelection(expand: {})
+}
+
+extension EnvironmentValues {
+    var playSelection: PlaySelection {
+        get { self[PlaySelectionKey.self] }
+        set { self[PlaySelectionKey.self] = newValue }
+    }
+}
+
+extension View {
+    func dismissOnSelection(_ dismiss: @escaping @MainActor () -> Void) -> some View {
+        transformEnvironment(\.playSelection) { selection in
+            let expand = selection.expand
+            selection = PlaySelection {
+                dismiss()
+                expand()
+            }
+        }
+    }
+}
