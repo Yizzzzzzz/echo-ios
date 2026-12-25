@@ -1,35 +1,49 @@
 import SwiftUI
 import UIKit
 
-/// 播放器更多菜单的纯值输入，用于 Equatable 比较，避免播放态高频发布导致打开中的菜单闪烁。
-struct PlayerMoreOptionsState: Equatable {
-    let song: Song?
+struct ExportedAudioFileItem: Identifiable, Equatable {
+    let url: URL
+    var id: String { url.absoluteString }
+}
+
+/// 替代 Menu 内 ShareLink 的系统文件导出表，避免 ShareLink 在 Menu 打开期间异步刷新导致菜单回顶。
+struct EchoFileExportSheet: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+/// 播放器更多菜单的稳定纯值输入（去掉歌词加载态/来源文案/音质文案/DownloadStore 订阅等易变字段），
+/// 避免异步歌词、音质、音源或下载状态变化触发 Menu 重建与回顶。
+struct PlayerMoreOptionsState: Equatable, Sendable {
+    let songID: String?
     let isFavorite: Bool
     let isDisliked: Bool
     let hasPlaylists: Bool
     let downloadedURL: URL?
     let displayTitle: String
     let displayArtist: String
-    let shareText: String
     let publicURL: URL?
     let isShowingLyrics: Bool
-    let hasLyrics: Bool
     let lyricDisplayMode: LyricDisplayMode
-    let lyricSourceLabel: String
-    let qualityLabel: String
     let buttonSize: CGFloat
     let accessibilityLabel: String
+
+    var hasSong: Bool { songID != nil }
 }
 
-/// 播放器更多菜单的回调集合（不参与 Equatable 比较）。
+/// 播放器更多菜单的回调集合（不参与 Equatable 比较；已清理查看歌词/分享歌曲/播放队列/一起听/收起播放器/下载死回调）。
 struct PlayerMoreOptionsActions {
     var onToggleFavorite: (() -> Void)? = nil
     var onToggleDislike: (() -> Void)? = nil
     var onShowArtist: (() -> Void)? = nil
     var onEditSong: (() -> Void)? = nil
     var onAddToPlaylist: (() -> Void)? = nil
-    var onDownload: (() -> Void)? = nil
-    var onToggleLyrics: (() -> Void)? = nil
+    var onExportDownloaded: ((URL) -> Void)? = nil
     var onSelectDisplayMode: ((LyricDisplayMode) -> Void)? = nil
     var onSelectLyricSource: ((LyricSourcePreference) -> Void)? = nil
     var onShowLyricPreferences: (() -> Void)? = nil
@@ -39,63 +53,23 @@ struct PlayerMoreOptionsActions {
     var onShowQuality: (() -> Void)? = nil
     var onShowArtwork: (() -> Void)? = nil
     var onImmersive: (() -> Void)? = nil
-    var onShowQueue: (() -> Void)? = nil
     var onShowSongWiki: (() -> Void)? = nil
-    var onShowTogether: (() -> Void)? = nil
-    var onDismissPlayer: (() -> Void)? = nil
 }
 
-/// 播放器右上角「...」菜单叶视图：仅观察 DownloadStore 解析本地下载文件 URL，
-/// 不订阅 player/library/theme，再将稳定值传给 Equatable 菜单内容。
+/// 播放器右上角「...」菜单叶视图：不订阅 DownloadStore/AudioPlayerManager/LibraryStore，
+/// 仅在稳定快照变化时才重绘 Menu，防止菜单刷新回顶。
 @MainActor
-struct PlayerMoreOptionsMenuLeaf: View {
+struct PlayerMoreOptionsMenuLeaf: View, Equatable {
     let state: PlayerMoreOptionsState
     let actions: PlayerMoreOptionsActions
 
-    @EnvironmentObject private var downloads: DownloadStore
-
-    var body: some View {
-        let downloadedURL = state.song.flatMap { downloads.localFileURL(for: $0.id) }
-        let resolvedState = PlayerMoreOptionsState(
-            song: state.song,
-            isFavorite: state.isFavorite,
-            isDisliked: state.isDisliked,
-            hasPlaylists: state.hasPlaylists,
-            downloadedURL: downloadedURL,
-            displayTitle: state.displayTitle,
-            displayArtist: state.displayArtist,
-            shareText: state.shareText,
-            publicURL: state.publicURL,
-            isShowingLyrics: state.isShowingLyrics,
-            hasLyrics: state.hasLyrics,
-            lyricDisplayMode: state.lyricDisplayMode,
-            lyricSourceLabel: state.lyricSourceLabel,
-            qualityLabel: state.qualityLabel,
-            buttonSize: state.buttonSize,
-            accessibilityLabel: state.accessibilityLabel
-        )
-        var resolvedActions = actions
-        if let song = state.song, resolvedActions.onDownload == nil {
-            resolvedActions.onDownload = { downloads.enqueue(song) }
-        }
-        return PlayerMoreOptionsMenuContent(state: resolvedState, actions: resolvedActions)
-            .equatable()
-    }
-}
-
-/// 封面态与歌词态共用的统一更多菜单（Equatable 叶子，内部无 ObservableObject 订阅）。
-@MainActor
-struct PlayerMoreOptionsMenuContent: View, Equatable {
-    let state: PlayerMoreOptionsState
-    let actions: PlayerMoreOptionsActions
-
-    static func == (lhs: PlayerMoreOptionsMenuContent, rhs: PlayerMoreOptionsMenuContent) -> Bool {
+    nonisolated static func == (lhs: PlayerMoreOptionsMenuLeaf, rhs: PlayerMoreOptionsMenuLeaf) -> Bool {
         lhs.state == rhs.state
     }
 
     var body: some View {
         Menu {
-            if state.song != nil {
+            if state.hasSong {
                 songSection
             }
             lyricsSection
@@ -141,21 +115,16 @@ struct PlayerMoreOptionsMenuContent: View, Equatable {
             }
             if let onAddToPlaylist = actions.onAddToPlaylist {
                 Button(action: onAddToPlaylist) {
-                    Label("插入到歌单…", systemImage: "text.badge.plus")
+                    Label("加入到歌单…", systemImage: "text.badge.plus")
                 }
                 .disabled(!state.hasPlaylists)
             }
-            if let downloadedURL = state.downloadedURL {
-                ShareLink(item: downloadedURL) {
+            if let downloadedURL = state.downloadedURL, let onExportDownloaded = actions.onExportDownloaded {
+                Button {
+                    onExportDownloaded(downloadedURL)
+                } label: {
                     Label("导出已下载音频文件", systemImage: "square.and.arrow.up")
                 }
-            } else if let onDownload = actions.onDownload {
-                Button(action: onDownload) {
-                    Label("下载到本地", systemImage: "arrow.down.circle")
-                }
-            }
-            ShareLink(item: state.shareText) {
-                Label("分享歌曲", systemImage: "square.and.arrow.up")
             }
             if let publicURL = state.publicURL {
                 Button {
@@ -175,14 +144,6 @@ struct PlayerMoreOptionsMenuContent: View, Equatable {
     @ViewBuilder
     private var lyricsSection: some View {
         Section("歌词") {
-            if let onToggleLyrics = actions.onToggleLyrics {
-                Button(action: onToggleLyrics) {
-                    Label(
-                        state.isShowingLyrics ? "返回封面" : "查看歌词",
-                        systemImage: state.isShowingLyrics ? "chevron.left" : "quote.bubble"
-                    )
-                }
-            }
             if let onSelectDisplayMode = actions.onSelectDisplayMode {
                 Menu {
                     ForEach(LyricDisplayMode.allCases) { mode in
@@ -211,7 +172,7 @@ struct PlayerMoreOptionsMenuContent: View, Equatable {
                         .disabled(!source.isAvailable)
                     }
                 } label: {
-                    Label("切换歌词来源（\(state.lyricSourceLabel)）", systemImage: "text.magnifyingglass")
+                    Label("切换歌词来源", systemImage: "text.magnifyingglass")
                 }
             }
             if let onShowLyricPreferences = actions.onShowLyricPreferences {
@@ -223,7 +184,7 @@ struct PlayerMoreOptionsMenuContent: View, Equatable {
                 Button(action: onStartSelectingLines) {
                     Label("选行复制 / 分享卡", systemImage: "checkmark.circle")
                 }
-                .disabled(!state.isShowingLyrics || !state.hasLyrics)
+                .disabled(!state.isShowingLyrics)
             }
             if let onEditLyrics = actions.onEditLyrics {
                 Button(action: onEditLyrics) {
@@ -243,7 +204,7 @@ struct PlayerMoreOptionsMenuContent: View, Equatable {
             }
             if let onShowQuality = actions.onShowQuality {
                 Button(action: onShowQuality) {
-                    Label("音质与规格（\(state.qualityLabel)）", systemImage: "hifispeaker")
+                    Label("音质与规格", systemImage: "hifispeaker")
                 }
             }
             if let onShowArtwork = actions.onShowArtwork {
@@ -257,25 +218,99 @@ struct PlayerMoreOptionsMenuContent: View, Equatable {
                 }
                 .disabled(state.isShowingLyrics)
             }
-            if let onShowQueue = actions.onShowQueue {
-                Button(action: onShowQueue) {
-                    Label("播放队列", systemImage: "music.note.list")
-                }
-            }
             if let onShowSongWiki = actions.onShowSongWiki {
                 Button(action: onShowSongWiki) {
                     Label("歌曲百科", systemImage: "book.pages")
                 }
             }
-            if let onShowTogether = actions.onShowTogether {
-                Button(action: onShowTogether) {
-                    Label("一起听", systemImage: "person.2")
+        }
+    }
+}
+
+/// 统一的 0.5 秒歌词偏移控制组件（显式按钮组替代易受样式影响的 Stepper，
+/// 浅色/深色均清晰可读，正值=歌词延迟，负值=歌词提前）。
+@MainActor
+struct LyricOffsetControlView: View {
+    @EnvironmentObject private var player: AudioPlayerManager
+
+    private var canDecrease: Bool {
+        player.lyricOffsetSteps > AudioPlayerManager.lyricOffsetStepRange.lowerBound
+    }
+
+    private var canIncrease: Bool {
+        player.lyricOffsetSteps < AudioPlayerManager.lyricOffsetStepRange.upperBound
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("歌词延迟")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+                Spacer()
+                Text(String(format: "%+.1f 秒", player.lyricOffset))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .monospacedDigit()
+                if player.lyricOffsetSteps != 0 {
+                    Button("重置") {
+                        EchoHaptics.impact(.light)
+                        player.setLyricOffset(0)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tint)
+                    .buttonStyle(.plain)
                 }
             }
-            if let onDismissPlayer = actions.onDismissPlayer {
-                Button(action: onDismissPlayer) {
-                    Label("收起播放器", systemImage: "chevron.down")
+
+            HStack(spacing: 10) {
+                Button {
+                    EchoHaptics.impact(.light)
+                    player.adjustLyricOffset(bySteps: -AudioPlayerManager.lyricOffsetHalfSecondSteps)
+                } label: {
+                    Label("-0.5 秒", systemImage: "minus")
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(EchoSurfaceTokens.level2, in: Capsule(style: .continuous))
+                        .contentShape(Capsule(style: .continuous))
                 }
+                .buttonStyle(.plain)
+                .disabled(!canDecrease)
+                .opacity(canDecrease ? 1 : 0.4)
+                .accessibilityLabel("歌词提前 0.5 秒")
+
+                Button {
+                    EchoHaptics.impact(.light)
+                    player.adjustLyricOffset(bySteps: AudioPlayerManager.lyricOffsetHalfSecondSteps)
+                } label: {
+                    Label("+0.5 秒", systemImage: "plus")
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(EchoSurfaceTokens.level2, in: Capsule(style: .continuous))
+                        .contentShape(Capsule(style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(!canIncrease)
+                .opacity(canIncrease ? 1 : 0.4)
+                .accessibilityLabel("歌词延后 0.5 秒")
+            }
+
+            if let sourceKey = player.lyricSourceKey, abs(player.lyricDefaultOffset) > 0.001 {
+                Text(String(
+                    format: "来源默认（%@）%+.1f 秒 · 单曲微调 %+.1f 秒",
+                    sourceKey.displayName,
+                    player.lyricDefaultOffset,
+                    Double(player.lyricOffsetSteps) / 10.0
+                ))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
             }
         }
     }
@@ -318,35 +353,15 @@ struct LyricQuickPreferencesPopover: View {
 
             Divider()
 
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("歌词偏移")
-                        .font(.subheadline.weight(.medium))
-                    Spacer()
-                    Text(String(format: "%+.1f 秒", player.lyricOffset))
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                    if player.lyricOffsetSteps != 0 {
-                        Button("重置") {
-                            player.setLyricOffset(0)
-                        }
-                        .font(.caption.weight(.medium))
-                    }
-                }
-                Stepper(
-                    "微调 0.5 秒",
-                    value: Binding(
-                        get: { player.lyricOffsetSteps },
-                        set: { player.setLyricOffset($0) }
-                    ),
-                    in: -600...600,
-                    step: 5
-                )
-                .font(.subheadline)
+            VStack(alignment: .leading, spacing: 6) {
+                LyricOffsetControlView()
+                Text("正值延后显示，负值提前显示（每次 ±0.5 秒）")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
         }
         .padding(16)
-        .frame(width: 280)
+        .frame(width: 292)
+        .echoPresentedSemanticReset()
     }
 }

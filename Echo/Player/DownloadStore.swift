@@ -207,59 +207,6 @@ final class DownloadStore: ObservableObject {
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
-    func enqueue(_ song: Song, quality: AudioQuality = QualitySettings.downloadQuality) {
-        if UserDefaults.standard.bool(forKey: Self.notifyEnabledKey) {
-            Self.requestNotificationPermissionIfNeeded()
-        }
-        if let existing = items.first(where: { $0.id == song.id }) {
-            if existing.status == .failed || existing.status == .paused {
-                resume(songId: song.id)
-            }
-            return
-        }
-        let item = DownloadItem(
-            song: song,
-            status: .queued,
-            progress: 0,
-            fileSize: 0,
-            filename: nil,
-            quality: quality.rawValue,
-            errorMessage: nil,
-            addedAt: Date(),
-            completedAt: nil
-        )
-        items.insert(item, at: 0)
-        persist()
-        pumpQueue()
-    }
-
-    func enqueueBatch(_ songs: [Song], quality: AudioQuality = QualitySettings.downloadQuality) {
-        if UserDefaults.standard.bool(forKey: Self.notifyEnabledKey) {
-            Self.requestNotificationPermissionIfNeeded()
-        }
-        var added = false
-        for song in songs {
-            if items.contains(where: { $0.id == song.id }) { continue }
-            let item = DownloadItem(
-                song: song,
-                status: .queued,
-                progress: 0,
-                fileSize: 0,
-                filename: nil,
-                quality: quality.rawValue,
-                errorMessage: nil,
-                addedAt: Date(),
-                completedAt: nil
-            )
-            items.append(item)
-            added = true
-        }
-        if added {
-            persist()
-            pumpQueue()
-        }
-    }
-
     func pause(songId: String) {
         guard let idx = items.firstIndex(where: { $0.id == songId }) else { return }
         resolveTasks[songId]?.cancel()
@@ -283,21 +230,6 @@ final class DownloadStore: ObservableObject {
             persist()
             pumpQueue()
         }
-    }
-
-    func resume(songId: String) {
-        guard let idx = items.firstIndex(where: { $0.id == songId }) else { return }
-        guard items[idx].status == .paused || items[idx].status == .failed else { return }
-        items[idx].status = .queued
-        items[idx].errorMessage = nil
-        persist()
-        pumpQueue()
-    }
-
-    func retry(songId: String) {
-        autoRetryCount.removeValue(forKey: songId)
-        try? FileManager.default.removeItem(at: resumeURL(for: songId))
-        resume(songId: songId)
     }
 
     func cancel(songId: String) {

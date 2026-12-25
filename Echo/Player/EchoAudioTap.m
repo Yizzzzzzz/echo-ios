@@ -13,6 +13,7 @@
 @public
     EchoEnvelope envelope;
     BOOL floatPCM;
+    _Atomic(bool) samplingEnabled;
     _Atomic(bool) failed;
     _Atomic(uint64_t) sampleCount;
     _Atomic(float) level, beat;
@@ -77,6 +78,10 @@ static void meterProcess(MTAudioProcessingTapRef tap, CMItemCount frames, MTAudi
         return;
     }
     if (!state || !produced || *produced <= 0 || !buffers || atomic_load(&state->failed)) return;
+    // 门控静默态：只透传源音频缓冲，跳过包络采样计算，避免页面切换重建 audioMix。
+    if (!atomic_load_explicit(&state->samplingEnabled, memory_order_relaxed)) {
+        return;
+    }
     EchoRMS rms = {0};
     size_t sampleBytes = state->floatPCM ? sizeof(float) : sizeof(int16_t);
     for (UInt32 i = 0; i < buffers->mNumberBuffers; ++i) {
@@ -121,6 +126,7 @@ static void meterProcess(MTAudioProcessingTapRef tap, CMItemCount frames, MTAudi
         }
         if (!track) return nil;
         _state = [EchoMeterState new];
+        atomic_init(&_state->samplingEnabled, false);
         atomic_init(&_state->failed, false);
         atomic_init(&_state->sampleCount, 0);
         atomic_init(&_state->level, 0.0f);
@@ -158,6 +164,19 @@ static void meterProcess(MTAudioProcessingTapRef tap, CMItemCount frames, MTAudi
 
 - (BOOL)isAttachedToItem:(AVPlayerItem *)item {
     return _tap != NULL && _item == item;
+}
+
+- (BOOL)samplingEnabled {
+    return _state ? atomic_load_explicit(&_state->samplingEnabled, memory_order_relaxed) : NO;
+}
+
+- (void)setSamplingEnabled:(BOOL)enabled {
+    if (!_state) return;
+    atomic_store_explicit(&_state->samplingEnabled, (bool)enabled, memory_order_relaxed);
+    if (!enabled) {
+        atomic_store_explicit(&_state->level, 0.0f, memory_order_relaxed);
+        atomic_store_explicit(&_state->beat, 0.0f, memory_order_relaxed);
+    }
 }
 
 - (BOOL)failed { return atomic_load(&_state->failed); }

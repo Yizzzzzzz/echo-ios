@@ -264,12 +264,86 @@ enum ThemeColorHelper {
         })
     }
 
+    static func relativeLuminance(r: Double, g: Double, b: Double) -> Double {
+        func linear(_ c: Double) -> Double {
+            let clamped = max(0, min(1, c))
+            return clamped <= 0.03928 ? clamped / 12.92 : pow((clamped + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    }
+
+    static func contrastRatio(l1: Double, l2: Double) -> Double {
+        let hi = max(l1, l2)
+        let lo = min(l1, l2)
+        return (hi + 0.05) / (lo + 0.05)
+    }
+
+    /// 语义 onAccent 前景色：按解析后的背景亮度自动选深色墨字或纯白，避免白底白字/浅底白字。
+    static func contrastingOnAccent(for background: Color) -> Color {
+        Color(uiColor: UIColor { traits in
+            let resolved = UIColor(background).resolvedColor(with: traits)
+            var r: CGFloat = 0
+            var g: CGFloat = 0
+            var b: CGFloat = 0
+            var a: CGFloat = 0
+            guard resolved.getRed(&r, green: &g, blue: &b, alpha: &a) else {
+                return .white
+            }
+            let lum = relativeLuminance(r: Double(r), g: Double(g), b: Double(b))
+            let whiteContrast = contrastRatio(l1: 1.0, l2: lum)
+            let darkInk = UIColor(red: 0.08, green: 0.09, blue: 0.11, alpha: 1)
+            let darkLum = relativeLuminance(r: 0.08, g: 0.09, b: 0.11)
+            let darkContrast = contrastRatio(l1: lum, l2: darkLum)
+            return whiteContrast >= 4.5 || whiteContrast >= darkContrast ? .white : darkInk
+        })
+    }
+
+    /// 播放全部按钮显式深底色：保持主题色相倾向但严格压低亮度，保证纯白图标与白字在浅色/深色/各主题/封面取色下均高对比可读。
+    static func darkPlayAllBackground(accent: Color) -> Color {
+        Color(uiColor: UIColor { traits in
+            let isDark = traits.userInterfaceStyle == .dark
+            let resolved = UIColor(accent).resolvedColor(with: traits)
+            var h: CGFloat = 0
+            var s: CGFloat = 0
+            var v: CGFloat = 0
+            var a: CGFloat = 0
+            guard resolved.getHue(&h, saturation: &s, brightness: &v, alpha: &a) else {
+                return isDark
+                    ? UIColor(red: 0.18, green: 0.20, blue: 0.24, alpha: 1)
+                    : UIColor(red: 0.12, green: 0.14, blue: 0.17, alpha: 1)
+            }
+            // 近无彩色主题（如深邃黑深色态 #E8EAED 或灰阶封面）使用显式深炭底，避免变成浅灰/近白。
+            if s < 0.14 {
+                return isDark
+                    ? UIColor(red: 0.19, green: 0.21, blue: 0.25, alpha: 1)
+                    : UIColor(red: 0.13, green: 0.15, blue: 0.18, alpha: 1)
+            }
+            let clampedS = min(0.82, max(0.42, s))
+            var candidateV = min(0.46, max(isDark ? 0.34 : 0.28, v * 0.65))
+            // 若亮度仍过高（如高明度黄/青绿），逐步压暗直至相对白字对比度 >= 5.5:1。
+            for _ in 0..<8 {
+                let color = UIColor(hue: h, saturation: clampedS, brightness: candidateV, alpha: 1)
+                var r: CGFloat = 0
+                var g: CGFloat = 0
+                var b: CGFloat = 0
+                if color.getRed(&r, green: &g, blue: &b, alpha: nil) {
+                    let lum = relativeLuminance(r: Double(r), g: Double(g), b: Double(b))
+                    if contrastRatio(l1: 1.0, l2: lum) >= 5.5 {
+                        return color
+                    }
+                }
+                candidateV = max(0.18, candidateV * 0.82)
+            }
+            return UIColor(hue: h, saturation: clampedS, brightness: candidateV, alpha: 1)
+        })
+    }
+
     static func derivedPalette(fromHex hex: String, fallback: PlatformPalette) -> PlatformPalette {
         guard let rgb = parseHexRGB(hex) else { return fallback }
         let seed = Color(red: rgb.r, green: rgb.g, blue: rgb.b)
         return PlatformPalette(
             primary: seed,
-            onPrimary: .white,
+            onPrimary: contrastingOnAccent(for: seed),
             background: fallback.background,
             onSurface: fallback.onSurface,
             onSurfaceVariant: fallback.onSurfaceVariant,
@@ -291,7 +365,7 @@ enum ThemeColorHelper {
         let secondary = cover.secondary
         return PlatformPalette(
             primary: primary,
-            onPrimary: .white,
+            onPrimary: contrastingOnAccent(for: primary),
             background: fallback.background,
             onSurface: fallback.onSurface,
             onSurfaceVariant: fallback.onSurfaceVariant,
@@ -362,6 +436,11 @@ final class ThemeManager: ObservableObject {
             return custom
         }
         return current.accentColor
+    }
+
+    /// 强调色主 CTA 上的安全前景色（深浅色/全主题/封面取色下均满足对比度）。
+    var onAccentColor: Color {
+        ThemeColorHelper.contrastingOnAccent(for: accentColor)
     }
 
     var activePalette: PlatformPalette {

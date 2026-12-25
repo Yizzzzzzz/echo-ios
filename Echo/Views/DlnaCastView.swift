@@ -73,6 +73,7 @@ struct DlnaCastView: View {
                 if let newValue, !isAdjustingVolume { volumeValue = Double(newValue) }
             }
         }
+        .echoPresentedSemanticReset()
         .presentationDetents([.medium, .large])
     }
 
@@ -243,6 +244,7 @@ struct DlnaCastView: View {
             HStack(spacing: 12) {
                 Image(systemName: isActive ? "tv.fill" : "tv")
                     .font(.title3)
+                    .foregroundStyle(.primary)
                     .frame(width: 28)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(device.name)

@@ -89,10 +89,51 @@ final class LibraryStore: ObservableObject {
     func isFavorite(_ song: Song) -> Bool { favorites.contains { $0.id == song.id } }
 
     func toggleFavorite(_ song: Song) {
-        if isFavorite(song) { favorites.removeAll { $0.id == song.id } }
-        else { favorites.insert(song, at: 0) }
-        EchoHaptics.impact(.medium)
-        save()
+        var updated = favorites
+        if isFavorite(song) { updated.removeAll { $0.id == song.id } }
+        else { updated.insert(song, at: 0) }
+        if commitFavorites(updated) { EchoHaptics.impact(.medium) }
+    }
+
+    // 与批量添加走同一归档和串行写入路径。保存成功后才通知界面和同步订阅者。
+    @discardableResult
+    private func commitFavorites(_ updated: [Song]) -> Bool {
+        guard updated != favorites else { return false }
+        var next = payload
+        next.favorites = updated
+        do {
+            try write(next)
+            favorites = updated
+            return true
+        } catch {
+            saveError = error.localizedDescription
+            return false
+        }
+    }
+
+    func removeFavorites(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        commitFavorites(favorites.filter { !ids.contains($0.id) })
+    }
+
+    func reorderFavorites(from offsets: IndexSet, to destination: Int) {
+        guard !offsets.isEmpty, offsets.allSatisfy(favorites.indices.contains),
+              (0...favorites.count).contains(destination) else { return }
+        var updated = favorites
+        updated.move(fromOffsets: offsets, toOffset: destination)
+        commitFavorites(updated)
+    }
+
+    /// 将「我喜欢」中的多首歌曲加入目标自建歌单（原子落盘）。
+    func copyFavorites(_ ids: Set<String>, to targetPlaylistId: UUID) {
+        guard !ids.isEmpty else { return }
+        let items = favorites.filter { ids.contains($0.id) }
+        guard !items.isEmpty else { return }
+        do {
+            _ = try addSongs(items, to: .playlist(targetPlaylistId))
+        } catch {
+            saveError = error.localizedDescription
+        }
     }
 
     func isDisliked(_ song: Song) -> Bool { dislikes.contains { $0.id == song.id } }

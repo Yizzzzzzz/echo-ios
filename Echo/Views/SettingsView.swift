@@ -41,9 +41,14 @@ private struct SettingsSectionSpec: Identifiable {
 
 @MainActor
 struct SettingsView: View {
+    /// 每次从「我的」重新打开设置 sheet 时刷新 token，用于回顶与清空搜索；
+    /// 从子页返回设置根页时 token 不变，保留当前滚动位置。
+    var presentationToken: UUID = UUID()
+
     @EnvironmentObject private var theme: ThemeManager
     @AppStorage(CrashAndSafeModeManager.developerModeKey) private var developerMode = false
     @State private var query = ""
+    @State private var lastScrolledToken: UUID?
 
     private var sections: [SettingsSectionSpec] {
         var list: [SettingsSectionSpec] = [
@@ -93,31 +98,61 @@ struct SettingsView: View {
             let visible = section.items.filter { $0.matches(query) }
             return visible.isEmpty ? nil : (section, visible)
         }
-        List {
-            if filteredSections.isEmpty {
-                ContentUnavailableView.search(text: query)
-            } else {
-                ForEach(filteredSections, id: \.0.id) { section, visible in
-                    if let title = section.title {
-                        Section(title) {
-                            ForEach(visible) { item in
-                                entry(item)
+        let topAnchorId = sections.first?.items.first?.id
+        ScrollViewReader { proxy in
+            List {
+                if filteredSections.isEmpty {
+                    ContentUnavailableView.search(text: query)
+                } else {
+                    ForEach(filteredSections, id: \.0.id) { section, visible in
+                        if let title = section.title {
+                            Section(title) {
+                                ForEach(visible) { item in
+                                    entry(item)
+                                        .id(item.id)
+                                }
                             }
-                        }
-                    } else {
-                        Section {
-                            ForEach(visible) { item in
-                                entry(item)
+                        } else {
+                            Section {
+                                ForEach(visible) { item in
+                                    entry(item)
+                                        .id(item.id)
+                                }
                             }
                         }
                     }
                 }
             }
+            .listStyle(.insetGrouped)
+            .navigationTitle("设置")
+            .navigationBarTitleDisplayMode(.large)
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索设置或关键词")
+            .onAppear {
+                resetToTopIfNewPresentation(proxy: proxy, topAnchorId: topAnchorId)
+            }
+            .onChange(of: presentationToken) { _, _ in
+                resetToTopIfNewPresentation(proxy: proxy, topAnchorId: topAnchorId)
+            }
         }
-        .listStyle(.insetGrouped)
-        .navigationTitle("设置")
-        .navigationBarTitleDisplayMode(.large)
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索设置或关键词")
+    }
+
+    private func resetToTopIfNewPresentation(proxy: ScrollViewProxy, topAnchorId: String?) {
+        guard lastScrolledToken != presentationToken else { return }
+        lastScrolledToken = presentationToken
+        query = ""
+        guard let topAnchorId else { return }
+        scrollToTopWithoutAnimation(proxy: proxy, id: topAnchorId)
+        DispatchQueue.main.async {
+            scrollToTopWithoutAnimation(proxy: proxy, id: topAnchorId)
+        }
+    }
+
+    private func scrollToTopWithoutAnimation(proxy: ScrollViewProxy, id: String) {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            proxy.scrollTo(id, anchor: .top)
+        }
     }
 
     @ViewBuilder

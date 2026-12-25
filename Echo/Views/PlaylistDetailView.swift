@@ -19,14 +19,60 @@ struct PlaylistArtwork: View {
 }
 
 @MainActor
+private struct FavoritesPlaylistArtwork: View {
+    let firstSong: Song?
+    var size: CGFloat = 200
+    var cornerRadius: CGFloat = 16
+    @EnvironmentObject private var library: LibraryStore
+
+    private var coverURL: URL? {
+        firstSong.flatMap { library.displaySong($0).coverURL }
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            if let coverURL {
+                SongArtworkView(url: coverURL, size: size, cornerRadius: cornerRadius)
+            } else {
+                ZStack {
+                    LinearGradient(
+                        colors: [Color.pink.opacity(0.85), Color.red.opacity(0.68)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    Image(systemName: "heart.fill")
+                        .font(.system(size: size * 0.34, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                .frame(width: size, height: size)
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            }
+
+            if coverURL != nil {
+                Image(systemName: "heart.fill")
+                    .font(.system(size: max(14, size * 0.11), weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(max(7, size * 0.045))
+                    .background(Color.pink.opacity(0.92), in: Circle())
+                    .padding(max(8, size * 0.055))
+            }
+        }
+    }
+}
+
+@MainActor
 struct PlaylistDetailView: View {
-    let playlistId: UUID
+    private enum Source {
+        case playlist(UUID)
+        case favorites
+    }
+
+    private let source: Source
     @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @EnvironmentObject private var library: LibraryStore
     @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
-    @EnvironmentObject private var downloads: DownloadStore
     @State private var query = ""
     @State private var sort = PlaylistSort.manual
     @State private var mode = EditMode.inactive
@@ -37,17 +83,92 @@ struct PlaylistDetailView: View {
     @State private var history = false
     @State private var cover = false
 
-    private var playlist: UserPlaylist? { library.playlists.first { $0.id == playlistId } }
+    init(playlistId: UUID) {
+        self.source = .playlist(playlistId)
+    }
+
+    private init(source: Source) {
+        self.source = source
+    }
+
+    static func favorites() -> PlaylistDetailView {
+        PlaylistDetailView(source: .favorites)
+    }
+
+    private var playlistId: UUID? {
+        if case .playlist(let id) = source { return id }
+        return nil
+    }
+
+    private var isFavorites: Bool {
+        if case .favorites = source { return true }
+        return false
+    }
+
+    private var playlist: UserPlaylist? {
+        guard let playlistId else { return nil }
+        return library.playlists.first { $0.id == playlistId }
+    }
+
+    private var allSongs: [Song] {
+        switch source {
+        case .playlist:
+            return playlist?.songs ?? []
+        case .favorites:
+            return library.favorites
+        }
+    }
+
+    private var visibleSongs: [Song] {
+        switch source {
+        case .playlist:
+            return playlist?.visibleSongs(sort: sort, query: query, overrides: library.overrides) ?? []
+        case .favorites:
+            return UserPlaylist.visibleSongs(
+                from: library.favorites,
+                sort: sort,
+                query: query,
+                overrides: library.overrides
+            )
+        }
+    }
+
+    private var availableSorts: [PlaylistSort] {
+        isFavorites ? [.manual, .title, .artist] : PlaylistSort.allCases
+    }
+
+    private var titleText: String {
+        switch source {
+        case .playlist:
+            return playlist?.name ?? "歌单"
+        case .favorites:
+            return "我喜欢的音乐"
+        }
+    }
+
+    private var navTitleText: String {
+        switch source {
+        case .playlist:
+            return playlist?.name ?? "歌单"
+        case .favorites:
+            return "我喜欢"
+        }
+    }
+
+    private var hasBackingCollection: Bool {
+        isFavorites || playlist != nil
+    }
+
     private var canMove: Bool { sort == .manual && query.isEmpty }
 
     var body: some View {
-        let songs = playlist?.visibleSongs(sort: sort, query: query, overrides: library.overrides) ?? []
+        let songs = visibleSongs
         GeometryReader { geometry in
             let isWide = horizontalSizeClass == .regular || geometry.size.width > 700
-            if isWide, let playlist {
+            if isWide && hasBackingCollection {
                 HStack(spacing: 0) {
                     ScrollView {
-                        headerView(playlist: playlist, songs: songs)
+                        headerView(songs: songs)
                             .padding(.horizontal, 20)
                             .padding(.vertical, 16)
                     }
@@ -65,9 +186,9 @@ struct PlaylistDetailView: View {
         .environment(\.editMode, $mode)
         .searchable(text: $query, prompt: "搜索歌曲、歌手或专辑")
         .onChange(of: query) { _, _ in selected.removeAll() }
-        .navigationTitle(playlist?.name ?? "歌单")
-        .playlistActions(playlist?.name ?? "歌单", localID: playlistId, visible: !mode.isEditing) {
-            playlist?.songs ?? []
+        .navigationTitle(navTitleText)
+        .playlistActions(navTitleText, localID: playlistId, isLiked: isFavorites, visible: !mode.isEditing) {
+            allSongs
         }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -85,16 +206,22 @@ struct PlaylistDetailView: View {
         .alert("重命名歌单", isPresented: $renaming) {
             TextField("歌单名称", text: $name)
             Button("取消", role: .cancel) {}
-            Button("保存") { library.rename(playlistId, to: name) }
-                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button("保存") {
+                if let playlistId { library.rename(playlistId, to: name) }
+            }
+            .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .confirmationDialog("删除歌单？", isPresented: $deleting) {
             Button("删除歌单", role: .destructive) {
-                library.deletePlaylist(id: playlistId)
+                if let playlistId {
+                    library.deletePlaylist(id: playlistId)
+                }
                 dismiss()
             }
         }
-        .sheet(isPresented: $history) { historySheet }
+        .sheet(isPresented: $history) {
+            if let playlistId { historySheet(for: playlistId) }
+        }
         .sheet(isPresented: $cover) {
             if let playlist { CoverPicker(list: playlist) }
         }
@@ -102,75 +229,71 @@ struct PlaylistDetailView: View {
 
     private func songsList(songs: [Song], includeHeader: Bool) -> some View {
         List(selection: mode.isEditing ? $selected : nil) {
-            if includeHeader, let playlist {
+            if includeHeader && hasBackingCollection {
                 Section {
-                    headerView(playlist: playlist, songs: songs)
+                    headerView(songs: songs)
                         .listRowBackground(Color.clear)
                         .listRowInsets(EdgeInsets(top: 8, leading: 0, bottom: 8, trailing: 0))
                         .selectionDisabled(true)
                 }
             }
             Section {
-                if songs.isEmpty { Text(query.isEmpty ? "歌单内暂无歌曲" : "没有匹配的歌曲") }
+                if songs.isEmpty {
+                    Text(query.isEmpty ? (isFavorites ? "暂无喜欢的歌曲" : "歌单内暂无歌曲") : "没有匹配的歌曲")
+                        .foregroundStyle(.secondary)
+                }
                 ForEach(songs) { song in
                     row(song, songs: songs)
                         .tag(song.id)
                         .moveDisabled(!canMove)
                 }
                 .onMove { offsets, target in
-                    if canMove { library.reorder(playlistId, from: offsets, to: target) }
+                    // 编辑期间同步可能插入新歌，旧行号不能直接作用于新列表。
+                    guard canMove, songs.map(\.id) == allSongs.map(\.id) else { return }
+                    switch source {
+                    case .playlist(let id):
+                        library.reorder(id, from: offsets, to: target)
+                    case .favorites:
+                        library.reorderFavorites(from: offsets, to: target)
+                    }
                 }
                 .onDelete { offsets in
-                    library.removeSongs(Set(offsets.map { songs[$0].id }), from: playlistId)
-                    selected.subtract(offsets.map { songs[$0].id })
+                    guard offsets.allSatisfy(songs.indices.contains) else { return }
+                    let ids = Set(offsets.map { songs[$0].id })
+                    switch source {
+                    case .playlist(let id):
+                        library.removeSongs(ids, from: id)
+                    case .favorites:
+                        library.removeFavorites(ids)
+                    }
+                    selected.subtract(ids)
                 }
             }
         }
         .listStyle(.insetGrouped)
     }
 
-    private func headerView(playlist: UserPlaylist, songs: [Song]) -> some View {
+    private func headerView(songs: [Song]) -> some View {
         VStack(spacing: 14) {
-            PlaylistArtwork(list: playlist, size: 200, cornerRadius: 16)
-                .shadow(color: .black.opacity(0.16), radius: 14, y: 6)
+            Group {
+                if let playlist {
+                    PlaylistArtwork(list: playlist, size: 200, cornerRadius: 16)
+                } else {
+                    FavoritesPlaylistArtwork(firstSong: allSongs.first, size: 200, cornerRadius: 16)
+                }
+            }
+            .shadow(color: .black.opacity(0.16), radius: 14, y: 6)
 
             VStack(spacing: 4) {
-                Text(playlist.name)
+                Text(titleText)
                     .font(.title2.bold())
                     .multilineTextAlignment(.center)
-                Text("\(playlist.songs.count) 首歌曲")
+                Text("\(allSongs.count) 首歌曲")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
 
-            HStack(spacing: 12) {
-                Button {
-                    if let first = songs.first {
-                        playSelection(player, song: first, in: songs)
-                    }
-                } label: {
-                    Label("播放全部", systemImage: "play.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .disabled(songs.isEmpty)
-
-                Button {
-                    player.playMode = .shuffle
-                    if let pick = songs.randomElement() {
-                        playSelection(player, song: pick, in: songs)
-                    }
-                } label: {
-                    Label("随机播放", systemImage: "shuffle")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.echoBorderlessCapsule)
-                .controlSize(.large)
-                .disabled(songs.isEmpty)
-            }
+            PlaylistPlaybackActionBar(songs: songs)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 8)
@@ -194,18 +317,16 @@ struct PlaylistDetailView: View {
     private var actions: some View {
         Menu {
             Button(canMove ? "选择或调整顺序" : "选择歌曲") { mode = .active }
+                .disabled(allSongs.isEmpty)
             Picker("排序", selection: $sort) {
-                ForEach(PlaylistSort.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                ForEach(availableSorts, id: \.self) { Text($0.rawValue).tag($0) }
             }.pickerStyle(.menu)
-            Button("重命名") { name = playlist?.name ?? ""; renaming = true }
-            Button("更换封面") { cover = true }
-            Button("批量下载歌单") {
-                if let songs = playlist?.songs, !songs.isEmpty {
-                    downloads.enqueueBatch(songs)
-                }
-            }.disabled(playlist?.songs.isEmpty ?? true)
-            Button("历史记录") { history = true }
-            Button("删除歌单", role: .destructive) { deleting = true }
+            if !isFavorites {
+                Button("重命名") { name = playlist?.name ?? ""; renaming = true }
+                Button("更换封面") { cover = true }
+                Button("历史记录") { history = true }
+                Button("删除歌单", role: .destructive) { deleting = true }
+            }
         } label: {
             Label("歌单操作", systemImage: "ellipsis.circle")
         }
@@ -221,10 +342,15 @@ struct PlaylistDetailView: View {
         return HStack {
             Text("已选 \(selected.count)")
             Spacer()
-            Menu("移到") {
+            Menu(isFavorites ? "加入歌单" : "移到") {
                 ForEach(targets) { list in
                     Button(list.name) {
-                        library.moveSongs(selected, from: playlistId, to: list.id)
+                        switch source {
+                        case .playlist(let id):
+                            library.moveSongs(selected, from: id, to: list.id)
+                        case .favorites:
+                            library.copyFavorites(selected, to: list.id)
+                        }
                         finish()
                     }
                 }
@@ -236,14 +362,19 @@ struct PlaylistDetailView: View {
             }.disabled(selected.isEmpty)
             Spacer()
             Button("移除", role: .destructive) {
-                library.removeSongs(selected, from: playlistId)
+                switch source {
+                case .playlist(let id):
+                    library.removeSongs(selected, from: id)
+                case .favorites:
+                    library.removeFavorites(selected)
+                }
                 finish()
             }.disabled(selected.isEmpty)
         }.padding().background(.bar)
     }
 
-    private var historySheet: some View {
-        let entries = library.history[playlistId] ?? []
+    private func historySheet(for id: UUID) -> some View {
+        let entries = library.history[id] ?? []
         return NavigationStack {
             List {
                 if entries.isEmpty {

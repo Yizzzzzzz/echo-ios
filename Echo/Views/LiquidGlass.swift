@@ -392,4 +392,12 @@ extension View {
     func echoCardSurface(cornerRadius: CGFloat = 14, coverActive: Bool) -> some View {
         modifier(EchoCardSurfaceModifier(cornerRadius: cornerRadius, coverActive: coverActive))
     }
+
+    /// 重置播放器根视图 `.foregroundStyle(.white)` 与 `.buttonStyle(.plain)` 对 sheet/popover 的透传，
+    /// 保证浅色/深色模式下文本、图标与控件均使用系统语义色。
+    func echoPresentedSemanticReset() -> some View {
+        foregroundStyle(Color.primary)
+            .buttonStyle(.automatic)
+            .presentationBackground(Color(uiColor: .systemBackground))
+    }
 }

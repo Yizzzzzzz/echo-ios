@@ -94,7 +94,6 @@ struct RemotePlaylistMirrorDetailView: View {
     let mirror: RemotePlaylistMirror
     @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
-    @EnvironmentObject private var downloads: DownloadStore
 
     var body: some View {
         List {
@@ -113,13 +112,13 @@ struct RemotePlaylistMirrorDetailView: View {
                     }
                 }
                 .padding(.vertical, 4)
+            }
 
-                if let first = mirror.songs.first {
-                    Button {
-                        playSelection(player, song: first, in: mirror.songs)
-                    } label: {
-                        Label("播放全部", systemImage: "play.fill")
-                    }
+            if !mirror.songs.isEmpty {
+                Section {
+                    PlaylistPlaybackActionBar(songs: mirror.songs)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                 }
             }
 
@@ -137,12 +136,5 @@ struct RemotePlaylistMirrorDetailView: View {
             mirror.songs
         }
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            if !mirror.songs.isEmpty {
-                Button("批量下载") {
-                    downloads.enqueueBatch(mirror.songs)
-                }
-            }
-        }
     }
 }

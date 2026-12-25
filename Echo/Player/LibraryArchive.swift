@@ -43,6 +43,24 @@ struct UserPlaylist: Identifiable, Codable, Equatable {
     var favoriteSource: String?
 
     func visibleSongs(sort: PlaylistSort, query: String, overrides: [String: TrackOverride]) -> [Song] {
+        Self.visibleSongs(
+            from: songs,
+            sort: sort,
+            query: query,
+            overrides: overrides,
+            addedAt: addedAt,
+            createdAt: createdAt
+        )
+    }
+
+    static func visibleSongs(
+        from songs: [Song],
+        sort: PlaylistSort,
+        query: String,
+        overrides: [String: TrackOverride],
+        addedAt: [String: Date]? = nil,
+        createdAt: Date = .distantPast
+    ) -> [Song] {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         func display(_ song: Song) -> Song { overrides[song.id]?.applying(to: song) ?? song }
         // Return originals so playback, persistence and restore never consume edited metadata.
@@ -55,6 +73,7 @@ struct UserPlaylist: Identifiable, Codable, Equatable {
         switch sort {
         case .manual: return matches
         case .added:
+            guard addedAt != nil else { return matches }
             return matches.sorted { (addedAt?[$0.id] ?? createdAt) > (addedAt?[$1.id] ?? createdAt) }
         case .title, .artist:
             return matches.sorted {

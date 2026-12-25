@@ -61,9 +61,11 @@ struct EchoApp: App {
                 }
                 coverColor.update(coverURL: currentCoverURL)
                 themeManager.coverPalette = coverColor.palette
+                prewarmPlayerBackdrop(for: currentCoverURL)
             }
             .onChange(of: currentCoverURL) { _, newURL in
                 coverColor.update(coverURL: newURL)
+                prewarmPlayerBackdrop(for: newURL)
             }
             .onChange(of: coverColor.palette) { _, newPalette in
                 withAnimation(.easeInOut(duration: 0.6)) {
@@ -114,6 +116,23 @@ struct EchoApp: App {
                 }
             } message: { info in
                 Text("v\(info.version)\n\(info.notes)")
+            }
+        }
+    }
+
+    /// 预热当前封面原图、调色板与模糊背景图，打开/关闭播放器时零同步重渲染。
+    private func prewarmPlayerBackdrop(for url: URL?) {
+        guard let url else { return }
+        let bg = BackgroundSettingsStore.shared
+        if bg.backdrop.blurEnabled {
+            PlayerBackdropImageCache.shared.prewarm(
+                url: url,
+                blurAmount: bg.coverBlurAmount,
+                darken: bg.coverBlurDarken
+            )
+        } else {
+            Task.detached(priority: .utility) {
+                _ = await CoverImageCache.shared.image(for: url)
             }
         }
     }
@@ -170,7 +189,6 @@ private struct MainTabView: View {
     @State private var heroFrom: HeroCoverFrame?
     @State private var heroTo: HeroCoverFrame?
     @State private var useHeroCover = false
-
     private var transitioning: Bool { phase == .expanding || phase == .collapsing || phase == .restoring }
     private var heroActive: Bool { phase != .collapsed && phase != .expanded }
 
@@ -290,7 +308,6 @@ private struct MainTabView: View {
 
     private var playerLayer: some View {
         AnimatableProgressReader(progress: progress) { p in
-            let awaitingExpandAnchor = phase == .expanding && heroTo == nil && useHeroCover
             let currentPresentation: PlayerPresentation = heroActive
                 ? PlayerPresentation(
                     progress: p,
@@ -298,7 +315,9 @@ private struct MainTabView: View {
                     useHeroCover: useHeroCover,
                     isTransitioning: transitioning,
                     isInteractiveDismiss: phase == .draggingCollapse,
-                    suppressSurfaceTransform: awaitingExpandAnchor
+                    // 展开时保持整屏满铺（覆盖顶部安全区，无上方空缺），由背景淡入与封面 Hero 驱动连续过渡；
+                    // 收起/跟手退出保留向下缩小收进迷你播放器动画。
+                    suppressSurfaceTransform: phase == .expanding
                 )
                 : .settled
             ZStack {
@@ -321,7 +340,7 @@ private struct MainTabView: View {
             }
         }
         .onPreferenceChange(HeroAnchorKey.self) { anchors in
-            if phase == .expanded || (phase == .expanding && heroTo == nil) {
+            if phase == .expanded || phase == .expanding {
                 playerAnchors = anchors
             }
             if phase == .expanding, heroTo == nil, useHeroCover, let large = anchors[.large] {
@@ -329,7 +348,9 @@ private struct MainTabView: View {
             }
         }
         .onAppear {
-            if !useHeroCover { startExpansion(destination: nil) }
+            if !useHeroCover {
+                startExpansion(destination: nil)
+            }
         }
     }
 
@@ -338,13 +359,14 @@ private struct MainTabView: View {
         token += 1
         let request = token
         heroFrom = miniAnchor
-        heroTo = nil
         collapseAnchor = .large
         useHeroCover = !reduceMotion && heroFrom != nil
+        heroTo = nil
         phase = .expanding
 
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 350_000_000)
+            // 每次使用当前布局的首帧锚点，避免复用沉浸模式、旋转或字体变化前的坐标。
+            try? await Task.sleep(for: .milliseconds(50))
             guard token == request else { return }
             startExpansion(destination: nil)
         }

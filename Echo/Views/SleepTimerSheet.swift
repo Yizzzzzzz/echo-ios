@@ -11,11 +11,19 @@ struct SleepTimerLabel: View {
                 let remaining = max(0, Int(ceil(end.timeIntervalSince(context.date))))
                 Text(String(format: "%02d:%02d", remaining / 60, remaining % 60))
                     .font(.subheadline.monospacedDigit())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.72)
             }
         case .tracks(let count):
-            Text(count == 1 ? "播完本首" : "剩 \(count) 首").font(.subheadline)
+            Text(count == 1 ? "播完本首" : "剩 \(count) 首")
+                .font(.subheadline)
+                .lineLimit(1)
+                .minimumScaleFactor(0.72)
         case .endOfQueue:
-            Text("列表末").font(.subheadline)
+            Text("列表末")
+                .font(.subheadline)
+                .lineLimit(1)
+                .minimumScaleFactor(0.72)
         case nil:
             Image(systemName: "timer").accessibilityLabel("睡眠定时器")
         }
@@ -72,6 +80,7 @@ struct SleepTimerSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("完成") { dismiss() } }
         }
+        .echoPresentedSemanticReset()
     }
 
     private func start(_ value: Int) {

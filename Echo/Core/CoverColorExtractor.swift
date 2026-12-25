@@ -275,18 +275,23 @@ final class CoverColorStore: ObservableObject {
         }
     }
 
+    func cachedPalette(for url: URL?) -> CoverColorPalette? {
+        guard let url else { return nil }
+        return cache[url]
+    }
+
     func update(coverURL: URL?) {
         latestURL = coverURL
         activeTask?.cancel()
         activeTask = nil
 
-        guard isEnabled, let url = coverURL else {
+        guard let url = coverURL else {
             palette = nil
             return
         }
 
         if let cached = cache[url] {
-            palette = cached
+            palette = isEnabled ? cached : nil
             return
         }
 
@@ -295,7 +300,7 @@ final class CoverColorStore: ObservableObject {
             guard !Task.isCancelled, let self, self.latestURL == url else { return }
             if let extracted {
                 self.storeInCache(extracted, for: url)
-                self.palette = extracted
+                self.palette = self.isEnabled ? extracted : nil
             } else {
                 self.palette = nil
             }

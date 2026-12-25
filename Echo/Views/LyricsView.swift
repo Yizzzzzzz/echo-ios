@@ -3,6 +3,14 @@ import QuartzCore
 import SwiftUI
 import UIKit
 
+private struct LyricsScrollTopOffsetKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
 @MainActor
 struct LyricsView: View {
     var embedded: Bool = false
@@ -29,7 +37,6 @@ struct LyricsView: View {
     var onShowQuality: (() -> Void)? = nil
     var onShowArtist: (() -> Void)? = nil
     var onShowSongWiki: (() -> Void)? = nil
-    var onShowTogether: (() -> Void)? = nil
     var onShowArtwork: (() -> Void)? = nil
     var onEditSong: (() -> Void)? = nil
     var onShowSourceSwitch: (() -> Void)? = nil
@@ -46,7 +53,6 @@ struct LyricsView: View {
     @AppStorage(EchoPlayerStorageKeys.inactiveLyricBlurEnabled) private var inactiveBlurEnabled = false
     @AppStorage(EchoPlayerStorageKeys.inactiveLyricBlurRadius) private var inactiveBlurRadius: Double = 1.6
     @AppStorage(EchoPlayerStorageKeys.lyricsHapticsEnabled) private var hapticsEnabled = true
-    @AppStorage(QualitySettings.playQualityKey) private var playQualityRaw = AudioQuality.high.rawValue
 
     private enum DragDirection { case undecided, returning, ignored }
     @GestureState private var dragActive = false
@@ -56,6 +62,8 @@ struct LyricsView: View {
     @State private var velocityX: CGFloat = 0
     @State private var isManualDragging = false
     @State private var isManualScrolling = false
+    @State private var isScrolledToTop = true
+    @State private var verticalDragStartedAtTop = false
     @State private var manualHoldIndex: Int?
     @State private var manualScrollGraceTask: Task<Void, Never>?
     @State private var suppressLineTapUntil = Date.distantPast
@@ -67,6 +75,7 @@ struct LyricsView: View {
     @State private var showLocalTimerSheet = false
     @State private var showLocalQueueSheet = false
     @State private var localAddingToPlaylist: Song?
+    @State private var exportingAudioFile: ExportedAudioFileItem?
 
     private var displayMode: LyricDisplayMode {
         LyricDisplayMode(rawValue: displayModeRaw) ?? .bilingual
@@ -194,7 +203,14 @@ struct LyricsView: View {
             }
         }
         .onChange(of: player.currentSong?.id) { _, _ in
+            isSelectingLines = false
+            selectedLineIds.removeAll()
             clearManualScrollState()
+        }
+        .onChange(of: player.lyrics) { _, _ in
+            // 换源后行号会复用，不能把旧选择应用到新歌词。
+            isSelectingLines = false
+            selectedLineIds.removeAll()
         }
         .onChange(of: selectLinesRequest) { _, _ in
             guard isActive, !player.lyrics.isEmpty else { return }
@@ -217,6 +233,9 @@ struct LyricsView: View {
         .sheet(isPresented: $showLocalTimerSheet) { SleepTimerSheet() }
         .sheet(isPresented: $showLocalQueueSheet) { PlayQueueSheet() }
         .sheet(item: $localAddingToPlaylist) { PlaylistInsertPreviewSheet(song: $0) }
+        .sheet(item: $exportingAudioFile) { item in
+            EchoFileExportSheet(url: item.url)
+        }
         .sheet(isPresented: $showShareSheet) {
             if let song = player.currentSong {
                 let display = library.displaySong(song)
@@ -236,7 +255,7 @@ struct LyricsView: View {
         DragGesture(minimumDistance: 12, coordinateSpace: .global)
             .updating($dragActive) { _, active, _ in active = true }
             .onChanged { value in
-                guard !isSelectingLines, isActive, direction != .ignored else { return }
+                guard showsHeader, !isSelectingLines, isActive, direction != .ignored else { return }
                 let dx = value.translation.width
                 let dy = abs(value.translation.height)
                 if direction == .undecided {
@@ -314,11 +333,21 @@ struct LyricsView: View {
                 if !isManualDragging {
                     isManualDragging = true
                     isManualScrolling = true
+                    verticalDragStartedAtTop = isScrolledToTop
                     manualHoldIndex = player.currentLyricIndex ?? -1
                 }
             }
-            .onEnded { _ in
+            .onEnded { value in
+                let startedAtTop = verticalDragStartedAtTop
+                verticalDragStartedAtTop = false
                 endManualDragIfNeeded()
+                // 仅当起手时歌词已滚动到顶部且明确大幅下滑，才移交给收起播放器，不与歌词回滚冲突。
+                let dx = abs(value.translation.width)
+                let dy = value.translation.height
+                if showsHeader, startedAtTop, !isSelectingLines, direction != .returning,
+                   dy > 90, dy > dx * 1.5 {
+                    handleDismissPlayer()
+                }
             }
     }
 
@@ -339,6 +368,7 @@ struct LyricsView: View {
         manualScrollGraceTask = nil
         isManualDragging = false
         isManualScrolling = false
+        verticalDragStartedAtTop = false
         manualHoldIndex = nil
     }
 
@@ -499,11 +529,11 @@ struct LyricsView: View {
                                         HStack(spacing: 3) {
                                             Text(display.artist)
                                                 .font(isCompact ? .caption : .subheadline)
-                                                .foregroundStyle(Color.white.opacity(0.66))
+                                                .foregroundStyle(Color.white.opacity(0.78))
                                                 .lineLimit(1)
                                             Image(systemName: "chevron.right")
                                                 .font(.caption2.weight(.semibold))
-                                                .foregroundStyle(Color.white.opacity(0.54))
+                                                .foregroundStyle(Color.white.opacity(0.68))
                                         }
                                         .contentShape(Rectangle())
                                     }
@@ -512,7 +542,7 @@ struct LyricsView: View {
                                 } else {
                                     Text(display.artist)
                                         .font(isCompact ? .caption : .subheadline)
-                                        .foregroundStyle(Color.white.opacity(0.66))
+                                        .foregroundStyle(Color.white.opacity(0.78))
                                         .lineLimit(1)
                                 }
                             }
@@ -568,22 +598,16 @@ struct LyricsView: View {
         let displayTitle = display?.title ?? ""
         let displayArtist = display?.artist ?? ""
         let state = PlayerMoreOptionsState(
-            song: song,
+            songID: song?.id,
             isFavorite: song.map { library.isFavorite($0) } ?? false,
             isDisliked: song.map { library.isDisliked($0) } ?? false,
             hasPlaylists: !library.playlists.isEmpty,
-            downloadedURL: nil,
+            downloadedURL: song.flatMap { player.downloadedFileURL(for: $0.id) },
             displayTitle: displayTitle,
             displayArtist: displayArtist,
-            shareText: song.map {
-                SongShareHelper.shareText(for: $0, displayTitle: displayTitle, displayArtist: displayArtist)
-            } ?? "",
             publicURL: song.flatMap { SongShareHelper.publicURL(for: $0) },
             isShowingLyrics: true,
-            hasLyrics: !player.lyrics.isEmpty,
             lyricDisplayMode: displayMode,
-            lyricSourceLabel: player.lyricSourceLabel,
-            qualityLabel: AudioQuality.from(raw: playQualityRaw).rawValue.uppercased(),
             buttonSize: 36,
             accessibilityLabel: "更多选项"
         )
@@ -593,11 +617,15 @@ struct LyricsView: View {
             onShowArtist: onShowArtist,
             onEditSong: onEditSong,
             onAddToPlaylist: song != nil ? { openAddToPlaylist() } : nil,
-            onToggleLyrics: onBackToCover != nil ? { handleBack() } : nil,
+            onExportDownloaded: { exportingAudioFile = ExportedAudioFileItem(url: $0) },
             onSelectDisplayMode: { displayModeRaw = $0.rawValue },
             onSelectLyricSource: { player.reloadLyrics(sourceOverride: $0) },
             onShowLyricPreferences: { showQuickPreferences = true },
             onStartSelectingLines: {
+                guard !player.lyrics.isEmpty else {
+                    showEditorSheet = true
+                    return
+                }
                 isSelectingLines = true
                 if let idx = player.currentLyricIndex {
                     selectedLineIds = [idx]
@@ -608,12 +636,10 @@ struct LyricsView: View {
             onShowQuality: onShowQuality,
             onShowArtwork: onShowArtwork,
             onImmersive: onImmersive,
-            onShowQueue: { openQueue() },
-            onShowSongWiki: onShowSongWiki,
-            onShowTogether: onShowTogether,
-            onDismissPlayer: onDismissPlayer != nil ? { handleDismissPlayer() } : nil
+            onShowSongWiki: onShowSongWiki
         )
         return PlayerMoreOptionsMenuLeaf(state: state, actions: actions)
+            .equatable()
     }
 
     // MARK: - Empty State
@@ -632,13 +658,13 @@ struct LyricsView: View {
             Spacer()
             Image(systemName: "text.bubble")
                 .font(.system(size: 36))
-                .foregroundStyle(Color.white.opacity(0.45))
+                .foregroundStyle(Color.white.opacity(0.65))
             Text("暂无歌词")
                 .font(.title3.weight(.semibold))
-                .foregroundStyle(Color.white.opacity(0.85))
+                .foregroundStyle(Color.white.opacity(0.90))
             Text(showsHeader ? "可点击右上角编辑或重新匹配歌词" : "可编辑或重新匹配歌词")
                 .font(.subheadline)
-                .foregroundStyle(Color.white.opacity(0.55))
+                .foregroundStyle(Color.white.opacity(0.72))
             Button("编辑与匹配歌词") { showEditorSheet = true }
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.white)
@@ -684,6 +710,22 @@ struct LyricsView: View {
                         }
                     }
                     .padding(.vertical, centerPadding)
+                    .background(alignment: .top) {
+                        GeometryReader { contentGeo in
+                            Color.clear.preference(
+                                key: LyricsScrollTopOffsetKey.self,
+                                value: contentGeo.frame(in: .named("LyricsScrollView")).minY
+                            )
+                        }
+                        .frame(height: 0)
+                    }
+                }
+                .coordinateSpace(name: "LyricsScrollView")
+                .onPreferenceChange(LyricsScrollTopOffsetKey.self) { minY in
+                    let atTop = minY >= -2
+                    if isScrolledToTop != atTop {
+                        isScrolledToTop = atTop
+                    }
                 }
                 .frame(width: listGeo.size.width, height: viewportHeight)
                 .simultaneousGesture(manualScrollGesture)
@@ -730,7 +772,9 @@ struct LyricsView: View {
                 } label: {
                     SleepTimerLabel()
                         .font(.system(size: iconFontSize, weight: .regular))
-                        .frame(width: iconFrame, height: iconFrame)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.72)
+                        .frame(minWidth: iconFrame, minHeight: iconFrame)
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel("定时关闭")
@@ -763,17 +807,16 @@ struct LyricsView: View {
                 .accessibilityLabel("切换歌词显示模式，当前\(displayMode.displayName)")
 
                 Button {
-                    openAddToPlaylist()
+                    openQueue()
                 } label: {
-                    Image(systemName: "text.badge.plus")
+                    Image(systemName: "music.note.list")
                         .font(.system(size: iconFontSize, weight: .regular))
                         .frame(width: iconFrame, height: iconFrame)
                         .contentShape(Rectangle())
                 }
-                .disabled(player.currentSong == nil)
-                .accessibilityLabel("添加到歌单")
+                .accessibilityLabel("播放列表")
             }
-            .foregroundStyle(Color.white.opacity(0.86))
+            .foregroundStyle(Color.white.opacity(0.90))
             .buttonStyle(.plain)
 
             Spacer(minLength: 12)
@@ -814,11 +857,15 @@ struct LyricsView: View {
     }
 
     private var selectionBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Text("已选 \(selectedLineIds.count) 行")
                 .font(.subheadline.weight(.medium))
-                .foregroundStyle(Color.white.opacity(0.78))
-            Spacer()
+                .foregroundStyle(Color.white.opacity(0.86))
+                .lineLimit(1)
+                .minimumScaleFactor(0.78)
+                .truncationMode(.tail)
+                .layoutPriority(0)
+            Spacer(minLength: 4)
             if !showsHeader {
                 Button {
                     isSelectingLines = false
@@ -826,12 +873,15 @@ struct LyricsView: View {
                 } label: {
                     Text("取消")
                         .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
+                        .padding(.horizontal, 12)
                         .padding(.vertical, 8)
                         .background(Color.white.opacity(0.16), in: Capsule(style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .layoutPriority(1)
             }
             Button {
                 let text = selectedLines.map(\.text).joined(separator: "\n")
@@ -841,13 +891,16 @@ struct LyricsView: View {
             } label: {
                 Label("复制", systemImage: "doc.on.doc")
                     .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     .background(Color.white.opacity(0.16), in: Capsule(style: .continuous))
                     .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
             }
             .buttonStyle(.plain)
+            .layoutPriority(2)
             .opacity(selectedLineIds.isEmpty ? 0.45 : 1.0)
             .disabled(selectedLineIds.isEmpty)
 
@@ -856,17 +909,20 @@ struct LyricsView: View {
             } label: {
                 Label("分享卡", systemImage: "square.and.arrow.up")
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 14)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .foregroundStyle(theme.onAccentColor)
+                    .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     .background(theme.accentColor, in: Capsule(style: .continuous))
                     .shadow(color: theme.accentColor.opacity(0.36), radius: 8, y: 3)
             }
             .buttonStyle(.plain)
+            .layoutPriority(2)
             .opacity(selectedLineIds.isEmpty ? 0.45 : 1.0)
             .disabled(selectedLineIds.isEmpty)
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .playerDarkLiquidGlassCapsule(interactive: false)
     }
@@ -1025,7 +1081,7 @@ private struct LyricLineRow: View, Equatable {
             HStack(alignment: .top, spacing: 12) {
                 if isSelectingLines {
                     Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                        .foregroundStyle(selected ? .white : Color.white.opacity(0.45))
+                        .foregroundStyle(selected ? .white : Color.white.opacity(0.65))
                         .font(.title3)
                         .padding(.top, 2)
                 }
@@ -1193,34 +1249,36 @@ private struct SweepingLyricLineView: View {
             )
         }
         .onAppear {
-            reanchor()
+            reanchor(to: reportedTime)
         }
         .onChange(of: reportedTime) { _, newTime in
             if !isPlaying {
-                reanchor()
+                reanchor(to: newTime)
                 return
             }
             let predicted = anchorPlayerTime + (CACurrentMediaTime() - anchorWallTime) * anchorRate
             if abs(predicted - newTime) > 0.22 {
-                reanchor()
+                reanchor(to: newTime)
             }
         }
         .onChange(of: isPlaying) { _, _ in
-            reanchor()
+            reanchor(to: reportedTime)
         }
         .onChange(of: playbackRate) { _, _ in
-            reanchor()
+            reanchor(to: reportedTime)
         }
         .onChange(of: songID) { _, _ in
-            reanchor()
+            reanchor(to: reportedTime)
         }
         .onChange(of: lyricOffset) { _, _ in
-            reanchor()
+            // setLyricOffset / refreshLyricOffset 已同步将 reportedTime 刷到实时播放时间，
+            // 直接使用新时间 reanchor，避免回跳到陈旧 2Hz 时间。
+            reanchor(to: reportedTime)
         }
     }
 
-    private func reanchor() {
-        anchorPlayerTime = reportedTime
+    private func reanchor(to time: Double) {
+        anchorPlayerTime = time
         anchorWallTime = CACurrentMediaTime()
         anchorRate = playbackRate
     }
@@ -1233,13 +1291,36 @@ private struct SweepingLyricLineView: View {
         } else {
             t = reportedTime
         }
-        t = max(0, t)
-        if duration > 0 {
+        return LyricSweepCalculator.revealedUTF16Units(
+            line: line,
+            nextLineTime: nextLineTime,
+            displayText: displayText,
+            useWordTimings: useWordTimings,
+            playbackTime: t,
+            duration: duration,
+            lyricOffset: lyricOffset
+        )
+    }
+}
+
+/// 纯函数逐字/逐行扫光进度计算（与 LyricLine.activeIndex 统一采用正值=歌词延迟语义）。
+enum LyricSweepCalculator {
+    static func revealedUTF16Units(
+        line: LyricLine,
+        nextLineTime: Double?,
+        displayText: String,
+        useWordTimings: Bool,
+        playbackTime: Double,
+        duration: Double,
+        lyricOffset: Double
+    ) -> Double {
+        var t = max(0, playbackTime.isFinite ? playbackTime : 0)
+        if duration.isFinite, duration > 0 {
             t = min(t, duration)
         }
 
         let lyricTime = t - lyricOffset
-        if useWordTimings {
+        if useWordTimings && !line.words.isEmpty {
             var revealed: Double = 0
             for word in line.words {
                 let len = Double((word.text as NSString).length)

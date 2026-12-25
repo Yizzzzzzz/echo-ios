@@ -54,20 +54,14 @@ struct RemotePlatformPlaylistView: View {
         List {
             if !songs.isEmpty {
                 Section {
-                    Button {
-                        if let first = songs.first {
-                            playSelection(player, song: first, in: songs)
-                        }
-                    } label: {
-                        HStack {
-                            Label("播放全部", systemImage: "play.fill")
-                                .font(.subheadline.weight(.semibold))
-                            Spacer()
-                            Text(progressText)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+                    PlaylistPlaybackActionBar(
+                        songs: songs,
+                        totalCount: expectedTotal,
+                        isComplete: isComplete,
+                        isLoading: isLoading
+                    )
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                 }
             }
 
@@ -89,7 +83,7 @@ struct RemotePlatformPlaylistView: View {
                         Button("重试") {
                             startLoad(reset: true)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.echoBorderlessCapsule)
                     }
                     .padding(.vertical, 4)
                 }

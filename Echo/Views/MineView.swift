@@ -23,7 +23,6 @@ struct MineView: View {
     @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var localMusic: LocalMusicStore
-    @EnvironmentObject private var downloads: DownloadStore
     @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var theme: ThemeManager
@@ -46,6 +45,7 @@ struct MineView: View {
 
     @State private var route: MineRoute?
     @State private var showSettings = false
+    @State private var settingsSessionID = UUID()
     @State private var category = "本地"
     @State private var localSubTab = "歌单"
     @State private var localSearchQuery = ""
@@ -232,10 +232,12 @@ struct MineView: View {
                         }
                         .accessibilityLabel("播放统计")
                     }
-                    .sharedBackgroundVisibility(.hidden)
+
+                    ToolbarSpacer(.fixed, placement: .topBarTrailing)
 
                     ToolbarItem(placement: .topBarTrailing) {
                         Button {
+                            settingsSessionID = UUID()
                             showSettings = true
                         } label: {
                             Image(systemName: "gearshape")
@@ -243,7 +245,6 @@ struct MineView: View {
                         }
                         .accessibilityLabel("设置")
                     }
-                    .sharedBackgroundVisibility(.hidden)
                 } else {
                     legacyToolbarItems
                 }
@@ -259,13 +260,14 @@ struct MineView: View {
             }
             .sheet(isPresented: $showSettings) {
                 NavigationStack {
-                    SettingsView()
+                    SettingsView(presentationToken: settingsSessionID)
                         .toolbar {
                             ToolbarItem(placement: .topBarTrailing) {
                                 Button("完成") { showSettings = false }
                             }
                         }
                 }
+                .id(settingsSessionID)
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
             }
@@ -395,18 +397,27 @@ struct MineView: View {
                 route = .stats
             } label: {
                 Image(systemName: "chart.bar")
+                    .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(.primary)
+                    .frame(width: 34, height: 34)
+                    .echoGlassCapsule()
             }
+            .buttonStyle(.plain)
             .accessibilityLabel("播放统计")
         }
 
         ToolbarItem(placement: .topBarTrailing) {
             Button {
+                settingsSessionID = UUID()
                 showSettings = true
             } label: {
                 Image(systemName: "gearshape")
+                    .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(.primary)
+                    .frame(width: 34, height: 34)
+                    .echoGlassCapsule()
             }
+            .buttonStyle(.plain)
             .accessibilityLabel("设置")
         }
     }
@@ -429,7 +440,7 @@ struct MineView: View {
         case .artistDetail(let group):
             ArtistDetailView(group: group)
         case .dislikes:
-            LibrarySongs(recent: false, disliked: true)
+            LibrarySongs(recent: false)
         case .backup:
             BackupView()
         case .mirrors:
@@ -613,7 +624,7 @@ struct MineView: View {
     private func shortcutDestination(for shortcut: MineShortcut) -> some View {
         switch shortcut {
         case .favorites:
-            LibrarySongs(recent: false)
+            PlaylistDetailView.favorites()
         case .downloads:
             DownloadsView()
         case .local:
@@ -625,7 +636,7 @@ struct MineView: View {
         case .artists:
             ArtistListView(title: "收藏歌手", songs: library.favorites)
         case .dislikes:
-            LibrarySongs(recent: false, disliked: true)
+            LibrarySongs(recent: false)
         case .backup:
             BackupView()
         }
@@ -905,24 +916,12 @@ struct MineView: View {
             }
             .buttonStyle(.plain)
 
-            PlayAllButton(
-                songs: library.favorites,
-                style: .icon,
-                accessibilityLabelText: "播放全部我喜欢的音乐"
-            )
-
             Menu {
                 Button {
                     route = .shortcut(.favorites)
                 } label: {
                     Label("打开", systemImage: "music.note.list")
                 }
-                Button {
-                    downloads.enqueueBatch(library.favorites)
-                } label: {
-                    Label("批量下载", systemImage: "arrow.down.circle")
-                }
-                .disabled(library.favorites.isEmpty)
             } label: {
                 Image(systemName: "ellipsis")
                     .rotationEffect(.degrees(90))
@@ -961,24 +960,12 @@ struct MineView: View {
             }
             .buttonStyle(.plain)
 
-            PlayAllButton(
-                songs: list.songs,
-                style: .icon,
-                accessibilityLabelText: "播放全部\(list.name)"
-            )
-
             Menu {
                 Button {
                     route = .playlist(list.id)
                 } label: {
                     Label("打开歌单", systemImage: "music.note.list")
                 }
-                Button {
-                    downloads.enqueueBatch(list.songs)
-                } label: {
-                    Label("批量下载", systemImage: "arrow.down.circle")
-                }
-                .disabled(list.songs.isEmpty)
                 Button(role: .destructive) {
                     library.deletePlaylist(id: list.id)
                 } label: {
@@ -1029,12 +1016,6 @@ struct MineView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-
-            PlayAllButton(
-                songs: localMusic.songs,
-                style: .icon,
-                accessibilityLabelText: "播放全部本地文件"
-            )
 
             Menu {
                 Button {
@@ -1757,32 +1738,39 @@ struct SongStrip: View {
 @MainActor
 private struct LibrarySongs: View {
     let recent: Bool
-    var disliked = false
     @State private var clearing = false
     @EnvironmentObject private var library: LibraryStore
     @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
-    @EnvironmentObject private var downloads: DownloadStore
 
     var body: some View {
-        let songs: [Song] = recent ? library.recentlyPlayed : (disliked ? library.dislikes : library.favorites)
-        let title: String = recent ? "最近播放" : (disliked ? "不喜欢" : "我喜欢")
+        let songs: [Song] = recent ? library.recentlyPlayed : library.dislikes
+        let title: String = recent ? "最近播放" : "不喜欢"
         List {
             if songs.isEmpty {
                 ContentUnavailableView(
                     "暂无歌曲",
-                    systemImage: recent ? "clock" : (disliked ? "hand.thumbsdown" : "heart"),
+                    systemImage: recent ? "clock" : "hand.thumbsdown",
                     description: Text(recent ? "播放歌曲后将显示在这里" : "暂无相关曲目")
                 )
             } else {
-                ForEach(songs) { song in
-                    SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions.playback(song, player: player, selection: playSelection)) {
-                        playSelection(player, song: song, in: songs)
+                if recent {
+                    Section {
+                        PlaylistPlaybackActionBar(songs: songs)
+                            .listRowBackground(Color.clear)
+                            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                     }
-                    .echoRowBackground()
-                    .swipeActions {
-                        if disliked {
-                            Button("移除", role: .destructive) { library.toggleDislike(song) }
+                }
+                Section {
+                    ForEach(songs) { song in
+                        SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions.playback(song, player: player, selection: playSelection)) {
+                            playSelection(player, song: song, in: songs)
+                        }
+                        .echoRowBackground()
+                        .swipeActions {
+                            if !recent {
+                                Button("移除", role: .destructive) { library.toggleDislike(song) }
+                            }
                         }
                     }
                 }
@@ -1791,13 +1779,11 @@ private struct LibrarySongs: View {
         .listStyle(.insetGrouped)
         .echoListBackground()
         .navigationTitle(title)
-        .playlistActions(title, isLiked: !recent && !disliked) { songs }
+        .playlistActions(title) { songs }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if recent && !songs.isEmpty {
                 Button("清空") { clearing = true }
-            } else if !recent && !disliked && !songs.isEmpty {
-                Button("批量下载") { downloads.enqueueBatch(songs) }
             }
         }
         .confirmationDialog("清空最近播放？", isPresented: $clearing) {
@@ -1850,28 +1836,41 @@ private struct BiliFavSongsView: View {
                     description: Text("该列表中没有可播放的视频")
                 )
             } else {
-                ForEach(songs) { song in
-                    SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions.playback(song, player: player, selection: playSelection)) {
-                        playSelection(player, song: song, in: songs)
-                    }
-                    .echoRowBackground()
+                Section {
+                    PlaylistPlaybackActionBar(
+                        songs: songs,
+                        totalCount: totalCount,
+                        isComplete: !hasMore,
+                        isLoading: isLoadingMore
+                    )
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                 }
 
-                if mediaId != nil && hasMore {
-                    HStack {
-                        Spacer()
-                        if isLoadingMore {
-                            ProgressView()
-                        } else {
-                            Button("加载更多") {
-                                Task { await loadMore() }
-                            }
-                            .font(.subheadline.weight(.medium))
+                Section {
+                    ForEach(songs) { song in
+                        SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions.playback(song, player: player, selection: playSelection)) {
+                            playSelection(player, song: song, in: songs)
                         }
-                        Spacer()
+                        .echoRowBackground()
                     }
-                    .padding(.vertical, 8)
-                    .echoRowBackground()
+
+                    if mediaId != nil && hasMore {
+                        HStack {
+                            Spacer()
+                            if isLoadingMore {
+                                ProgressView()
+                            } else {
+                                Button("加载更多") {
+                                    Task { await loadMore() }
+                                }
+                                .font(.subheadline.weight(.medium))
+                            }
+                            Spacer()
+                        }
+                        .padding(.vertical, 8)
+                        .echoRowBackground()
+                    }
                 }
             }
         }

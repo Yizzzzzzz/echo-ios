@@ -1,4 +1,5 @@
 import Combine
+import CoreImage
 import Foundation
 import SwiftUI
 import UIKit
@@ -128,5 +129,143 @@ final class BackgroundSettingsStore: ObservableObject {
         return renderer.image { _ in
             image.draw(in: CGRect(origin: .zero, size: targetSize))
         }
+    }
+}
+
+/// 播放页模糊背景离线预渲染缓存：在后台线程完成降采样 + CoreImage 高斯模糊 + 压暗，
+/// 播放器展开/收起过渡及静止态直接单次贴图，消除实时大半径 `.blur` GPU 卡顿。
+final class PlayerBackdropImageCache: @unchecked Sendable {
+    static let shared = PlayerBackdropImageCache()
+
+    private let memory = NSCache<NSString, UIImage>()
+    private let renderQueue = DispatchQueue(label: "echo.player.backdrop.render", qos: .userInitiated)
+    // 仅在串行 renderQueue 首次渲染时创建，避免主线程初始化 GPU 上下文。
+    private lazy var ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private let inflightLock = NSLock()
+    private var inflight: [String: Task<UIImage?, Never>] = [:]
+
+    private init() {
+        memory.countLimit = 24
+        memory.totalCostLimit = 24 * 1024 * 1024
+    }
+
+    private func cacheKey(url: URL, blurAmount: Double, darken: Double) -> String {
+        let effectiveBlur = url.isFileURL ? min(64, blurAmount) : blurAmount
+        let blurBucket = Int((effectiveBlur / 5).rounded()) * 5
+        let darkenBucket = Int((darken * 20).rounded()) * 5
+        return "\(url.absoluteString)|b\(blurBucket)|d\(darkenBucket)"
+    }
+
+    func memoryImage(for url: URL, blurAmount: Double, darken: Double) -> UIImage? {
+        let key = cacheKey(url: url, blurAmount: blurAmount, darken: darken) as NSString
+        return memory.object(forKey: key)
+    }
+
+    func prewarm(url: URL?, blurAmount: Double, darken: Double) {
+        guard let url else { return }
+        if memoryImage(for: url, blurAmount: blurAmount, darken: darken) != nil { return }
+        Task.detached(priority: .utility) {
+            _ = await self.blurredImage(for: url, blurAmount: blurAmount, darken: darken)
+        }
+    }
+
+    func blurredImage(for url: URL, blurAmount: Double, darken: Double) async -> UIImage? {
+        let key = cacheKey(url: url, blurAmount: blurAmount, darken: darken)
+        if let hit = memory.object(forKey: key as NSString) {
+            return hit
+        }
+
+        let task: Task<UIImage?, Never> = inflightLock.withLock {
+            if let existing = inflight[key] {
+                return existing
+            }
+            let created = Task<UIImage?, Never> { [weak self] in
+                guard let self else { return nil }
+                defer {
+                    _ = self.inflightLock.withLock {
+                        self.inflight.removeValue(forKey: key)
+                    }
+                }
+                guard let source = await CoverImageCache.shared.image(for: url), !Task.isCancelled else {
+                    return nil
+                }
+                let rendered: UIImage? = await withCheckedContinuation { continuation in
+                    self.renderQueue.async {
+                        let image = self.renderBlurredBackdrop(
+                            source: source,
+                            isLocal: url.isFileURL,
+                            blurAmount: blurAmount,
+                            darken: darken
+                        )
+                        continuation.resume(returning: image)
+                    }
+                }
+                if let rendered {
+                    let cost = Int(rendered.size.width * rendered.size.height * rendered.scale * rendered.scale * 4)
+                    self.memory.setObject(rendered, forKey: key as NSString, cost: max(1, cost))
+                }
+                return rendered
+            }
+            inflight[key] = created
+            return created
+        }
+        return await task.value
+    }
+
+    private func renderBlurredBackdrop(
+        source: UIImage,
+        isLocal: Bool,
+        blurAmount: Double,
+        darken: Double
+    ) -> UIImage? {
+        let maxSide: CGFloat = 220
+        let size = source.size
+        guard size.width > 0, size.height > 0 else { return nil }
+        let scale = min(1, maxSide / max(size.width, size.height))
+        let targetSize = CGSize(
+            width: max(32, (size.width * scale).rounded()),
+            height: max(32, (size.height * scale).rounded())
+        )
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let downsampled = UIGraphicsImageRenderer(size: targetSize, format: format).image { _ in
+            source.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+        guard let cgSource = downsampled.cgImage else { return downsampled }
+        let inputImage = CIImage(cgImage: cgSource)
+        let effectiveStrength = isLocal ? min(64, blurAmount) : blurAmount
+        // 映射到小图空间（~220px）的合理高斯模糊半径，视觉与原全屏模糊一致且开销极低。
+        let radius = max(0, min(28, CGFloat(effectiveStrength) * 0.14))
+
+        let outputCI: CIImage
+        if radius > 0.5,
+           let clampFilter = CIFilter(name: "CIAffineClamp"),
+           let blurFilter = CIFilter(name: "CIGaussianBlur") {
+            clampFilter.setValue(inputImage, forKey: kCIInputImageKey)
+            clampFilter.setValue(NSValue(cgAffineTransform: .identity), forKey: kCIInputTransformKey)
+            blurFilter.setValue(clampFilter.outputImage ?? inputImage, forKey: kCIInputImageKey)
+            blurFilter.setValue(radius, forKey: kCIInputRadiusKey)
+            outputCI = (blurFilter.outputImage ?? inputImage).cropped(to: inputImage.extent)
+        } else {
+            outputCI = inputImage
+        }
+
+        guard let blurredCG = ciContext.createCGImage(outputCI, from: inputImage.extent) else {
+            return downsampled
+        }
+        let blurredUI = UIImage(cgImage: blurredCG, scale: 1, orientation: .up)
+        let clampedDarken = max(0, min(0.85, darken))
+        let finalImage: UIImage
+        if clampedDarken > 0.001 {
+            finalImage = UIGraphicsImageRenderer(size: targetSize, format: format).image { ctx in
+                blurredUI.draw(in: CGRect(origin: .zero, size: targetSize))
+                UIColor.black.withAlphaComponent(clampedDarken).setFill()
+                ctx.fill(CGRect(origin: .zero, size: targetSize))
+            }
+        } else {
+            finalImage = blurredUI
+        }
+        return finalImage.preparingForDisplay() ?? finalImage
     }
 }

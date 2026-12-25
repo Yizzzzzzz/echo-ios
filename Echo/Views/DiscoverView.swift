@@ -384,8 +384,20 @@ private struct HomeSongs: View {
     }
 
     private var allSongs: some View {
-        List(songs ?? []) { song in
-            row(song)
+        let items = songs ?? []
+        return List {
+            if !items.isEmpty {
+                Section {
+                    PlaylistPlaybackActionBar(songs: items)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                }
+            }
+            Section {
+                ForEach(items) { song in
+                    row(song)
+                }
+            }
         }
         .listStyle(.insetGrouped)
         .echoListBackground()
@@ -459,15 +471,9 @@ private struct NeteaseDailyRecommendView: View {
                     ContentUnavailableView("暂无每日推荐", systemImage: "calendar", description: Text("请确认网易云登录状态有效"))
                 } else {
                     Section {
-                        Button {
-                            if let first = songs.first {
-                                playSelection(player, song: first, in: songs)
-                            }
-                        } label: {
-                            Label("播放全部（\(songs.count) 首）", systemImage: "play.fill")
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        .echoRowBackground()
+                        PlaylistPlaybackActionBar(songs: songs)
+                            .listRowBackground(Color.clear)
+                            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                     }
                     Section {
                         ForEach(songs) { song in

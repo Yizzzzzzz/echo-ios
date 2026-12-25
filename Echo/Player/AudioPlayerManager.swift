@@ -142,26 +142,79 @@ final class AudioPlayerManager: ObservableObject {
     private var itemPlaybackEpoch: UInt64 = 0
     private var itemInitialObservedTime: TimeInterval?
 
-    private var wantsReactiveBackground = false
+    private var reactiveSettingEnabled: Bool = BackgroundSettingsStore.shared.backdrop.reactiveEnabled
+    private var wantsReactiveSampling = false
     private var audioTap: EchoAudioTap?
-    private var tapDisabledForSong = false
-    private var itemUsedTap = false
+    private var tapCircuit = AudioTapCircuitState()
+    private var deferPlayUntilReadyForTap = false
     private var tapMonitor: Task<Void, Never>?
     @Published private(set) var backgroundMotionReady = false
 
+    private var effectiveReactiveSampling: Bool {
+        AudioTapLifecyclePolicy.shouldEnableSampling(
+            reactiveSettingEnabled: reactiveSettingEnabled,
+            uiSamplingWanted: wantsReactiveSampling,
+            isPlaying: isPlaying,
+            isDisabledForSong: tapCircuit.isDisabledForSong,
+            isCasting: isCastDisplayActive || DlnaCastManager.shared.isCasting
+        )
+    }
+
+    /// 播放页出现/消失仅门控采样布尔，绝不挂载/卸载 audioTap 或重建 audioMix。
     func setReactiveBackgroundActive(_ active: Bool) {
-        wantsReactiveBackground = active
-        syncAudioTap()
+        wantsReactiveSampling = active
+        audioTap?.samplingEnabled = effectiveReactiveSampling
+    }
+
+    private func handleBackdropModeChange(_ mode: PlayerBackdrop) {
+        let wasEnabled = reactiveSettingEnabled
+        reactiveSettingEnabled = mode.reactiveEnabled
+        if !mode.reactiveEnabled {
+            // 关闭律动设置时仅停采样，延迟卸载至切歌/停止，避免开关瞬间卡顿。
+            audioTap?.samplingEnabled = false
+            return
+        }
+        if let tap = audioTap {
+            tap.samplingEnabled = effectiveReactiveSampling
+            if canMonitorMix && player.timeControlStatus == .playing {
+                startTapWatchdogIfNeeded()
+            }
+            return
+        }
+        // 用户在播放中途从关切换为开：若当前项已就绪，仅此次挂载一次常驻 Tap。
+        if !wasEnabled,
+           canMonitorMix,
+           let item = player.currentItem,
+           item.status == .readyToPlay,
+           itemReadyPreviewChecked,
+           pendingPosition == nil,
+           shouldPreattachTap(for: playingAudio) {
+            attachAudioTapIfNeeded(to: item)
+            if player.timeControlStatus == .playing {
+                startTapWatchdogIfNeeded()
+            }
+        }
     }
 
     private var canMonitorMix: Bool {
         wantsPlayback && !interrupted && !isCastDisplayActive && !DlnaCastManager.shared.isCasting
     }
 
+    private func shouldPreattachTap(for audio: ResolvedAudio?) -> Bool {
+        guard let url = audio?.url else { return false }
+        return AudioTapLifecyclePolicy.shouldPreattachTap(
+            reactiveSettingEnabled: reactiveSettingEnabled,
+            isDisabledForSong: tapCircuit.isDisabledForSong,
+            isCasting: isCastDisplayActive || DlnaCastManager.shared.isCasting,
+            isPlaylistURL: url.isAudioPlaylist
+        )
+    }
+
     private func removeAudioTap(preserveRate: Bool = false) {
         tapMonitor?.cancel()
         tapMonitor = nil
         guard let tap = audioTap else { return }
+        tap.samplingEnabled = false
         audioTap = nil
         tap.detach()
         if preserveRate { restorePlaybackRateAfterAudioMixChange() }
@@ -175,50 +228,86 @@ final class AudioPlayerManager: ObservableObject {
         updateNowPlayingPlaybackState()
     }
 
-    private func syncAudioTap() {
-        guard wantsReactiveBackground, canMonitorMix, !tapDisabledForSong,
-              let item = player.currentItem else {
-            removeAudioTap(preserveRate: true)
+    /// 在起播前（item 刚 readyToPlay、尚未 play 时）预挂常驻 Tap，整个播放项生命周期不因页面显隐卸载。
+    private func attachAudioTapIfNeeded(to item: AVPlayerItem) {
+        guard audioTap == nil,
+              !tapCircuit.isDisabledForSong,
+              !isCastDisplayActive,
+              !DlnaCastManager.shared.isCasting,
+              item.status == .readyToPlay,
+              let url = playingAudio?.url,
+              !url.isAudioPlaylist else {
             return
         }
-        // A mix change can itself put AVPlayer in .waiting or .paused. Keep the
-        // watchdog alive through those transitions until playback actually moves.
-        guard audioTap == nil, backgroundMotionReady, itemReadyPreviewChecked,
-              pendingPosition == nil, player.timeControlStatus == .playing,
-              item.status == .readyToPlay, item.duration.seconds.isFinite,
-              let url = playingAudio?.url, !url.isAudioPlaylist,
-              url.isFileURL || item.isPlaybackLikelyToKeepUp else { return }
         guard let tap = EchoAudioTap(item: item) else {
-            tapDisabledForSong = true
+            _ = tapCircuit.tripOnce()
             return
         }
+        tap.samplingEnabled = effectiveReactiveSampling
         audioTap = tap
-        itemUsedTap = true
         restorePlaybackRateAfterAudioMixChange()
+    }
+
+    private func startTapWatchdogIfNeeded() {
+        guard tapMonitor == nil,
+              canMonitorMix,
+              pendingPosition == nil,
+              !tapCircuit.isDisabledForSong,
+              let item = player.currentItem,
+              let tap = audioTap,
+              tap.isAttached(to: item) else {
+            return
+        }
         tapMonitor = Task { [weak self, weak item, weak tap] in
-            var monitor = AudioTapWatchdog(position: item?.currentTime().seconds ?? 0,
-                                           now: ProcessInfo.processInfo.systemUptime)
+            var monitor = AudioTapWatchdog(
+                position: item?.currentTime().seconds ?? 0,
+                now: ProcessInfo.processInfo.systemUptime
+            )
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
-                guard !Task.isCancelled, let self, let item, let tap,
-                      self.player.currentItem === item, self.audioTap === tap,
-                      self.canMonitorMix else { return }
-                switch monitor.check(position: item.currentTime().seconds, samples: tap.sampleCount,
-                                     failed: tap.failed, now: ProcessInfo.processInfo.systemUptime) {
-                case .keep: continue
-                case .detach:
-                    self.tapDisabledForSong = true
-                    self.removeAudioTap(preserveRate: true)
-                case .retryWithoutTap:
-                    self.handleItemPlaybackFailure(URLError(.timedOut))
+                guard !Task.isCancelled, let self else { return }
+                guard let item, let tap,
+                      self.player.currentItem === item, self.audioTap === tap else {
+                    return
                 }
-                return
+                guard self.canMonitorMix else {
+                    self.tapMonitor = nil
+                    return
+                }
+                let samplingActive = self.effectiveReactiveSampling
+                switch monitor.check(
+                    position: item.currentTime().seconds,
+                    samples: tap.sampleCount,
+                    failed: tap.failed,
+                    samplingActive: samplingActive,
+                    playing: self.player.timeControlStatus == .playing,
+                    now: ProcessInfo.processInfo.systemUptime
+                ) {
+                case .keep:
+                    continue
+                case .detach:
+                    guard self.tapCircuit.tripOnce() else {
+                        self.tapMonitor = nil
+                        return
+                    }
+                    tap.samplingEnabled = false
+                    self.tapMonitor = nil
+                    // 仅当 Tap 自身返回错误时卸载；若仅采样停更而音频正常播放，仅静默降级不重建 audioMix 避免卡顿。
+                    if tap.failed {
+                        self.removeAudioTap(preserveRate: true)
+                    }
+                    return
+                case .retryWithoutTap:
+                    self.tapMonitor = nil
+                    self.handleItemPlaybackFailure(URLError(.timedOut))
+                    return
+                }
             }
         }
     }
 
     func backgroundAudioSample() -> (level: Float, beat: Float) {
-        guard isPlaying, let tap = audioTap, !tap.failed else { return (0, 0) }
+        guard effectiveReactiveSampling, let tap = audioTap, !tap.failed else { return (0, 0) }
         return (tap.level * player.volume, tap.beat * player.volume)
     }
 
@@ -256,13 +345,18 @@ final class AudioPlayerManager: ObservableObject {
             history = ShuffleHistory()
         }
     }
+    static let lyricOffsetHalfSecondSteps = 5
+    static let lyricOffsetStepRange = -600...600
+
     @Published private(set) var sleepTimer: SleepTimer?
     @Published private(set) var lyricOffsetSteps = 0
     @Published private(set) var lyricSourceKey: LyricOffsetSourceKey?
-    @Published private(set) var lyricSourceLabel: String = "自动"
+    @Published private(set) var lyricSourceLabel: String = LyricSourcePreference.current.displayName
+    var lyricDefaultOffset: Double {
+        lyricSourceKey.map { LyricDefaultOffsetStore.offset(for: $0) } ?? 0
+    }
     var lyricOffset: Double {
-        let base = lyricSourceKey.map { LyricDefaultOffsetStore.offset(for: $0) } ?? 0
-        return base + Double(lyricOffsetSteps) / 10
+        lyricDefaultOffset + Double(lyricOffsetSteps) / 10.0
     }
     @Published var preferWordLyrics = UserDefaults.standard.object(forKey: "lyrics.words") as? Bool ?? true {
         didSet {
@@ -346,6 +440,11 @@ final class AudioPlayerManager: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.syncPlayback() }
             .store(in: &observations)
+        BackgroundSettingsStore.shared.$backdrop
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] mode in self?.handleBackdropModeChange(mode) }
+            .store(in: &observations)
     }
 
     deinit {
@@ -375,6 +474,11 @@ final class AudioPlayerManager: ObservableObject {
 
     func attachDownloadStore(_ store: DownloadStore) {
         self.downloadStore = store
+    }
+
+    /// 非订阅式查询已下载音频路径，供播放器菜单在不观察 DownloadStore 的情况下导出文件。
+    func downloadedFileURL(for songId: String) -> URL? {
+        downloadStore?.localFileURL(for: songId)
     }
 
     func attachLocalMusicStore(_ store: LocalMusicStore) {
@@ -428,19 +532,43 @@ final class AudioPlayerManager: ObservableObject {
 
     private func loadOffset() {
         guard let song = currentSong else { return }
-        lyricOffsetSteps = UserDefaults.standard.integer(forKey: "lyrics.offset." + song.id)
+        lyricOffsetSteps = max(
+            Self.lyricOffsetStepRange.lowerBound,
+            min(Self.lyricOffsetStepRange.upperBound, UserDefaults.standard.integer(forKey: "lyrics.offset." + song.id))
+        )
+    }
+
+    /// 读取播放器实时时间（避免使用陈旧的 2Hz `currentTime` 导致调偏移后切行/扫光滞后）。
+    func livePlaybackTime() -> TimeInterval {
+        guard !isCastDisplayActive,
+              pendingPosition == nil,
+              let item = player.currentItem,
+              item.status == .readyToPlay else {
+            return currentTime
+        }
+        let seconds = item.currentTime().seconds
+        return (seconds.isFinite && seconds >= 0) ? seconds : currentTime
     }
 
     func setLyricOffset(_ steps: Int) {
         guard let song = currentSong else { return }
-        lyricOffsetSteps = steps
-        UserDefaults.standard.set(steps, forKey: "lyrics.offset." + song.id)
-        updateCurrentLyricIndex(for: currentTime)
+        let clamped = max(Self.lyricOffsetStepRange.lowerBound, min(Self.lyricOffsetStepRange.upperBound, steps))
+        lyricOffsetSteps = clamped
+        UserDefaults.standard.set(clamped, forKey: "lyrics.offset." + song.id)
+        let live = livePlaybackTime()
+        if live != currentTime { currentTime = live }
+        updateCurrentLyricIndex(for: live)
+    }
+
+    func adjustLyricOffset(bySteps delta: Int) {
+        setLyricOffset(lyricOffsetSteps + delta)
     }
 
     func refreshLyricOffset() {
         objectWillChange.send()
-        updateCurrentLyricIndex(for: currentTime)
+        let live = livePlaybackTime()
+        if live != currentTime { currentTime = live }
+        updateCurrentLyricIndex(for: live)
     }
 
     // MARK: - Playback Controls
@@ -597,7 +725,10 @@ final class AudioPlayerManager: ObservableObject {
     func pauseLocal() {
         wantsPlayback = false
         player.pause()
-        removeAudioTap()
+        // 暂停不卸载 audioTap，仅停监控并关闭采样门控，恢复播放时无重建 audioMix 卡顿。
+        tapMonitor?.cancel()
+        tapMonitor = nil
+        audioTap?.samplingEnabled = false
         endBackgroundTime()
         if isCastDisplayActive {
             // Keep mirroring the renderer; syncPlayback would overwrite the
@@ -622,6 +753,10 @@ final class AudioPlayerManager: ObservableObject {
         guard currentSong != nil else { return }
         wantsPlayback = true
         guard !interrupted, !checkDeadline(), pendingPosition == nil else { return }
+        if deferPlayUntilReadyForTap, player.currentItem != nil {
+            isLoading = true
+            return
+        }
         if player.currentItem == nil {
             if loadTask == nil {
                 startCurrentSong(position: currentTime)
@@ -634,6 +769,10 @@ final class AudioPlayerManager: ObservableObject {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default, options: audioSessionCategoryOptions())
             try session.setActive(true)
+            // 暂停时开启律动、投屏结束回到已就绪的本地项，都不会再收到 ready 通知。
+            if let item = player.currentItem, shouldPreattachTap(for: playingAudio) {
+                attachAudioTapIfNeeded(to: item)
+            }
             player.play()
             player.rate = playbackRate
             syncPlayback()
@@ -972,8 +1111,7 @@ final class AudioPlayerManager: ObservableObject {
         removeAudioTap()
         moodTask?.cancel()
         moodChorusData = nil
-        tapDisabledForSong = false
-        itemUsedTap = false
+        deferPlayUntilReadyForTap = false
         flushPlaySessionDuration()
         playSessionStartedAt = nil
         playSessionSongId = nil
@@ -1018,6 +1156,7 @@ final class AudioPlayerManager: ObservableObject {
         pendingFMAdvance = false
         history = ShuffleHistory()
         failureRun.reset()
+        tapCircuit.reset(for: nil)
         skipNoticeTask?.cancel()
         skipNoticeTask = nil
         skipNotice = nil
@@ -1029,6 +1168,7 @@ final class AudioPlayerManager: ObservableObject {
         currentTime = 0
         duration = 0
         lyrics = []
+        lyricSourceKey = nil
         currentLyricIndex = nil
         resolvedSourceName = nil
         updateNowPlayingPlaybackState()
@@ -1039,6 +1179,7 @@ final class AudioPlayerManager: ObservableObject {
     private func startCurrentSong(autoplay: Bool = true, position: Double = 0, bypassCache: Bool = false,
                                   userInitiated: Bool = true, afterFailure: Bool = false) {
         guard let song = currentSong else { return }
+        tapCircuit.reset(for: song.id)
         if !afterFailure {
             failureRun.reset()
             skipNoticeTask?.cancel()
@@ -1061,6 +1202,7 @@ final class AudioPlayerManager: ObservableObject {
         checkpoint()
         loadOffset()
         lyrics = []
+        lyricSourceKey = nil
         duration = song.duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? 0
         currentLyricIndex = nil
         resolvedSourceName = nil
@@ -1127,9 +1269,16 @@ final class AudioPlayerManager: ObservableObject {
                 self.loadTask = nil
                 self.playingAudio = audio
                 self.resolvedSourceName = audio.sourceName
+                // 律动开启时等待 item 刚 readyToPlay 即预挂 Tap 再起播，避免起播后二次重建 audioMix。
+                self.deferPlayUntilReadyForTap = self.shouldPreattachTap(for: audio)
                 self.player.replaceCurrentItem(with: item)
                 self.observeItem(item)
-                if self.wantsPlayback && self.pendingPosition == nil { self.resumeLocal() }
+                if self.deferPlayUntilReadyForTap {
+                    // 某些流只有收到 play 请求才继续准备。超时后放行普通播放，不在起播后补挂混音。
+                    self.scheduleTapReadinessFallback(for: item)
+                } else if self.wantsPlayback && self.pendingPosition == nil {
+                    self.resumeLocal()
+                }
             } catch {
                 guard !Task.isCancelled, let self, self.generation == token,
                       self.requestEpoch.isCurrent(epoch) else { return }
@@ -1229,9 +1378,10 @@ final class AudioPlayerManager: ObservableObject {
         guard let song = currentSong, let failed = playingAudio else { return }
         playingAudio = nil
         // If the item itself failed after installing a mix, give the identical
-        // URL one clean attempt without a tap before consuming any backup.
-        let retryWithoutTap = itemUsedTap && canMonitorMix && !invalidDuration
-        itemUsedTap = false
+        // URL at most one clean attempt without a tap before consuming any backup.
+        let retryWithoutTap = audioTap != nil && canMonitorMix && !invalidDuration
+            && tapCircuit.tripOnce()
+        deferPlayUntilReadyForTap = false
         if !retryWithoutTap { attempts.record(failed) }
         itemObservations.removeAll()
         activeResourceLoader?.cancel()
@@ -1244,8 +1394,7 @@ final class AudioPlayerManager: ObservableObject {
         syncPlayback()
 
         if retryWithoutTap {
-            tapDisabledForSong = true
-            LogStore.shared.log("律动混音后播放异常，关闭律动并重试原音源", level: .warning, category: "Player")
+            LogStore.shared.log("律动混音后播放异常，本曲熔断关闭律动并重试原音源", level: .warning, category: "Player")
             loadAudio(song, backup: failed, bypassLoader: true)
             return
         }
@@ -1301,6 +1450,8 @@ final class AudioPlayerManager: ObservableObject {
         failureRun.reset()
         skipNotice = nil
         pauseLocal()
+        removeAudioTap()
+        deferPlayUntilReadyForTap = false
         pendingPosition = nil
         loadTask = nil
         playingAudio = nil
@@ -1386,7 +1537,7 @@ final class AudioPlayerManager: ObservableObject {
             lyrics = LyricsClient.filterCreditLines(LyricsClient.parseDualLRC(overrideText))
             lyricSourceKey = nil
             lyricSourceLabel = "自定义歌词"
-            updateCurrentLyricIndex(for: currentTime)
+            updateCurrentLyricIndex(for: livePlaybackTime())
             return
         }
         let isLocal = localMusicStore?.localFileURL(for: song) != nil
@@ -1396,7 +1547,7 @@ final class AudioPlayerManager: ObservableObject {
                 lyrics = LyricsClient.filterCreditLines(LocalMusicStore.parseEmbeddedLyrics(embedded))
                 lyricSourceKey = nil
                 lyricSourceLabel = "内嵌歌词"
-                updateCurrentLyricIndex(for: currentTime)
+                updateCurrentLyricIndex(for: livePlaybackTime())
             } else {
                 lyrics = []
                 lyricSourceKey = nil
@@ -1431,7 +1582,9 @@ final class AudioPlayerManager: ObservableObject {
                     self.lyricSourceKey = nil
                     self.lyricSourceLabel = "无歌词"
                 }
-                self.updateCurrentLyricIndex(for: self.currentTime)
+                let live = self.livePlaybackTime()
+                if live != self.currentTime { self.currentTime = live }
+                self.updateCurrentLyricIndex(for: live)
             } catch {
                 if Task.isCancelled { return }
                 guard let self, self.requestEpoch.isCurrent(epoch), self.currentSong?.id == song.id else { return }
@@ -1439,7 +1592,9 @@ final class AudioPlayerManager: ObservableObject {
                     self.lyrics = LyricsClient.filterCreditLines(LocalMusicStore.parseEmbeddedLyrics(embedded))
                     self.lyricSourceKey = nil
                     self.lyricSourceLabel = "内嵌歌词"
-                    self.updateCurrentLyricIndex(for: self.currentTime)
+                    let live = self.livePlaybackTime()
+                    if live != self.currentTime { self.currentTime = live }
+                    self.updateCurrentLyricIndex(for: live)
                 } else {
                     self.lyrics = []
                     self.lyricSourceKey = nil
@@ -1501,23 +1656,34 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     private func syncPlayback() {
-        syncAudioTap()
         // While casting the display mirrors the renderer; the paused local
         // player's state must not overwrite it.
-        guard !isCastDisplayActive else { return }
+        guard !isCastDisplayActive else {
+            audioTap?.samplingEnabled = false
+            return
+        }
         let wasPlaying = isPlaying
         let playing = wantsPlayback && !interrupted && player.timeControlStatus == .playing
         let loading = wantsPlayback && !interrupted && !playing
         if !playing {
             itemInitialObservedTime = nil
             if backgroundMotionReady { backgroundMotionReady = false }
+            if !canMonitorMix {
+                tapMonitor?.cancel()
+                tapMonitor = nil
+            }
         }
         if isPlaying != playing { isPlaying = playing }
         if isLoading != loading { isLoading = loading }
+        audioTap?.samplingEnabled = effectiveReactiveSampling
+        startTapWatchdogIfNeeded()
         if isPlaying {
             if !wasPlaying {
                 playSessionStartedAt = Date()
                 playSessionSongId = currentSong?.id
+            }
+            if itemReadyPreviewChecked && !backgroundMotionReady {
+                backgroundMotionReady = true
             }
             if abs(player.rate - playbackRate) > 0.01 {
                 player.rate = playbackRate
@@ -1554,9 +1720,9 @@ final class AudioPlayerManager: ObservableObject {
                 itemInitialObservedTime = seconds
             }
             let elapsed = seconds - (itemInitialObservedTime ?? seconds)
-            if isPlaying, elapsed >= 1, player.timeControlStatus == .playing {
+            if isPlaying, player.timeControlStatus == .playing, itemReadyPreviewChecked {
                 if !backgroundMotionReady { backgroundMotionReady = true }
-                if wantsReactiveBackground && audioTap == nil && !tapDisabledForSong { syncAudioTap() }
+                startTapWatchdogIfNeeded()
             }
             // A ready item or a momentary .playing before failure isn't proof of playback.
             if isPlaying, seconds > currentTime, let start = playSessionStartedAt, Date().timeIntervalSince(start) >= 1 {
@@ -1622,6 +1788,15 @@ final class AudioPlayerManager: ObservableObject {
         return true
     }
 
+    private func scheduleTapReadinessFallback(for item: AVPlayerItem) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self, weak item] in
+            guard let self, let item, self.player.currentItem === item,
+                  self.deferPlayUntilReadyForTap, item.status == .unknown else { return }
+            self.deferPlayUntilReadyForTap = false
+            if self.canMonitorMix && self.pendingPosition == nil { self.resumeLocal() }
+        }
+    }
+
     private func observeItem(_ item: AVPlayerItem) {
         item.publisher(for: \.duration)
             .receive(on: DispatchQueue.main)
@@ -1636,6 +1811,12 @@ final class AudioPlayerManager: ObservableObject {
                 guard let self, let item, self.player.currentItem === item else { return }
                 if item.status == .readyToPlay {
                     guard self.validateDuration(of: item) else { return }
+                    let shouldStartAfterReady = self.deferPlayUntilReadyForTap
+                    if (shouldStartAfterReady || self.pendingPosition != nil || !self.wantsPlayback),
+                       self.shouldPreattachTap(for: self.playingAudio) {
+                        self.attachAudioTapIfNeeded(to: item)
+                    }
+                    self.deferPlayUntilReadyForTap = false
                     if let position = self.pendingPosition {
                         let length = item.duration.seconds
                         let target = length.isFinite && position >= length ? 0 : position
@@ -1648,6 +1829,8 @@ final class AudioPlayerManager: ObservableObject {
                                 if self.wantsPlayback { self.resumeLocal() }
                             }
                         }
+                    } else if shouldStartAfterReady && self.wantsPlayback {
+                        self.resumeLocal()
                     } else {
                         self.syncPlayback()
                     }

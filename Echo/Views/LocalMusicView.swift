@@ -68,12 +68,14 @@ struct LocalMusicView: View {
     var body: some View {
         List {
             Section {
-                PlayAllButton(
+                PlaylistPlaybackActionBar(
                     songs: localMusic.songs,
-                    style: .bar,
                     isLoading: isImporting,
+                    isDisabled: isImporting,
                     accessibilityLabelText: "播放全部本地歌曲"
                 )
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
             }
 
             Section {
@@ -280,6 +282,13 @@ private struct LocalAlbumDetailView: View {
 
     var body: some View {
         List {
+            if !group.songs.isEmpty {
+                Section {
+                    PlaylistPlaybackActionBar(songs: group.songs)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                }
+            }
             Section {
                 ForEach(group.songs) { song in
                     SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions.playback(song, player: player, selection: playSelection)) {

@@ -25,8 +25,7 @@ struct LyricsClient: Sendable {
         return result.lines
     }
 
-    /// 080 / 081 按优先来源尝试获取歌词，失败自动回退；B站歌曲优先尝试 CC/AI 字幕。
-    /// 支持单曲历史成功来源优先、磁盘缓存持久化以及手动刷新绕过缓存。
+    /// 逐字模式优先查找词时间，行模式可复用单曲历史来源或 B 站字幕。
     func fetchLyrics(
         _ song: Song,
         preferWords: Bool,
@@ -38,18 +37,15 @@ struct LyricsClient: Sendable {
             !Task.isCancelled && (isCurrent?() ?? true)
         }
 
-        // 081 B站字幕作歌词
-        if song.platform == .bilibili,
-           (sourceOverride == nil || sourceOverride == .auto),
-           EchoPlayerStorageKeys.isBiliSubtitleAsLyricsEnabled {
-            let subLines = await fetchBilibiliSubtitles(song)
-            if !subLines.isEmpty {
-                return LyricFetchResult(lines: subLines, sourceKey: .bilibili, sourceLabel: "B站字幕")
-            }
+        func subtitleFallback() async -> LyricFetchResult? {
+            guard song.platform == .bilibili, sourceOverride == nil || sourceOverride == .auto,
+                  EchoPlayerStorageKeys.isBiliSubtitleAsLyricsEnabled, checkCurrent() else { return nil }
+            let lines = await fetchBilibiliSubtitles(song)
+            return lines.isEmpty ? nil : LyricFetchResult(lines: lines, sourceKey: .bilibili, sourceLabel: "B站字幕")
         }
+        if !preferWords, let subtitle = await subtitleFallback() { return subtitle }
 
         let preferred = sourceOverride ?? LyricSourcePreference.current
-        // 自动回退顺序：原生平台 -> 酷狗关键词 -> LRCLIB
         let nativeSource: LyricSourcePreference? = {
             switch song.platform {
             case .netease: return .netease
@@ -60,11 +56,9 @@ struct LyricsClient: Sendable {
         }()
 
         // 自动模式下优先复用上次成功的单曲歌词来源。
-        let remembered: LyricSourcePreference? = (sourceOverride == nil && preferred == .auto)
+        let remembered: LyricSourcePreference? = (!preferWords && sourceOverride == nil && preferred == .auto)
             ? cache.preferredSource(for: song)
             : nil
-        let effectivePreferred = remembered ?? preferred
-
         func finalize(_ result: LyricFetchResult) -> LyricFetchResult {
             if !result.lines.isEmpty, checkCurrent(), let pref = result.sourceKey?.preferenceSource {
                 cache.recordPreferredSource(pref, for: song)
@@ -72,11 +66,16 @@ struct LyricsClient: Sendable {
             return result
         }
 
-        // 记住的行歌词来源不能阻止用户切换至逐字模式后重新尝试 AMLL。
-        let primary = (effectivePreferred == .auto || effectivePreferred == .amll)
-            ? (nativeSource ?? .kugou)
-            : effectivePreferred
-        let forceAMLL = effectivePreferred == .amll
+        // 逐字能力优先：QQ 逐字默认排第一；无 QQ 逐字时依次尝试 AMLL / 网易 / 酷狗等逐字源，
+        // 均无逐字才回退最佳行歌词，并尽量借高优先级来源补齐翻译/音译副轨。
+        let orderedSources = Self.wordFirstSourceOrder(
+            preferred: preferred,
+            nativeSource: nativeSource,
+            remembered: remembered,
+            preferWords: preferWords
+        )
+        let primary = orderedSources.first(where: { $0 != .amll }) ?? .qq
+        let forceAMLL = orderedSources.first == .amll
         let parallel = forceAMLL || (preferWords && preferred != .lrclib)
         var tried = Set<LyricSourcePreference>()
         var best: LyricFetchResult?
@@ -99,8 +98,9 @@ struct LyricsClient: Sendable {
         if let best = best, !preferWords {
             return finalize(best)
         }
-        // 逐字优先时行歌词不封顶：继续找酷狗 KRC 等逐字来源，找不到再用已有的行歌词。
-        for source in [primary, nativeSource ?? .kugou, .kugou, .lrclib] {
+        // 逐字优先时行歌词不封顶：继续尝试其余逐字来源（网易 YRC / 酷狗 KRC / QQ QRC 等），
+        // 找到逐字源时从已有行歌词补齐缺失译文/音译；都无逐字才回退最佳行歌词。
+        for source in orderedSources {
             guard tried.insert(source).inserted else { continue }
             try Task.checkCancellation()
             guard checkCurrent() else { return LyricFetchResult(lines: [], sourceKey: nil, sourceLabel: "无歌词") }
@@ -111,16 +111,94 @@ struct LyricsClient: Sendable {
                 forceRefresh: forceRefresh,
                 isCurrent: isCurrent
             ) else { continue }
-            if !preferWords || preferred == .lrclib || result.lines.contains(where: { $0.hasWordTiming }) {
+            if !preferWords || (sourceOverride == .lrclib && source == .lrclib) {
                 return finalize(result)
+            }
+            if result.lines.contains(where: { $0.hasWordTiming }) {
+                let merged = Self.fillingMissingTracks(of: result, from: best)
+                return finalize(merged)
             }
             if best == nil { best = result }
         }
 
+        if preferWords, let subtitle = await subtitleFallback() { return subtitle }
         if let best {
             return finalize(best)
         }
         return LyricFetchResult(lines: [], sourceKey: nil, sourceLabel: "无歌词")
+    }
+
+    /// 按逐字能力优先生成歌词来源顺序：默认/自动均将 QQ 音乐（QRC 逐字）排在第一，
+    /// 其后依次为 AMLL、原生逐字平台、网易云、酷狗、LRCLIB。
+    static func wordFirstSourceOrder(
+        preferred: LyricSourcePreference,
+        nativeSource: LyricSourcePreference?,
+        remembered: LyricSourcePreference? = nil,
+        preferWords: Bool = true
+    ) -> [LyricSourcePreference] {
+        var raw: [LyricSourcePreference] = []
+        let first = preferred == .auto && !preferWords ? (remembered ?? preferred) : preferred
+        switch first {
+        case .qq, .auto:
+            raw = [.qq, .amll]
+            if let nativeSource, nativeSource == .netease || nativeSource == .kugou {
+                raw.append(nativeSource)
+            }
+            raw.append(contentsOf: [.netease, .kugou, .lrclib])
+        case .amll:
+            raw = [.amll, .qq]
+            if let nativeSource, nativeSource == .netease || nativeSource == .kugou {
+                raw.append(nativeSource)
+            }
+            raw.append(contentsOf: [.netease, .kugou, .lrclib])
+        case .netease:
+            raw = [.netease, .amll, .qq, .kugou, .lrclib]
+        case .kugou:
+            raw = [.kugou, .amll, .qq, .netease, .lrclib]
+        case .lrclib:
+            raw = [.lrclib, .qq, .amll, .netease, .kugou]
+        }
+        var seen = Set<LyricSourcePreference>()
+        return raw.filter { $0 != .auto && seen.insert($0).inserted }
+    }
+
+    static let defaultWordFirstSourcePriority: [LyricOffsetSourceKey] = [
+        .qq, .amll, .netease, .kugou, .lrclib
+    ]
+
+    /// 纯函数候选排序：逐字能力优先（按 priorityOrder 排名，默认 QQ 逐字第一），
+    /// 全部候选都无逐字时再按 priorityOrder 回退行歌词；并从次优候选补齐缺失译文/音译。
+    static func chooseBestWordFirstCandidate(
+        _ candidates: [LyricFetchResult],
+        priorityOrder: [LyricOffsetSourceKey] = defaultWordFirstSourcePriority
+    ) -> LyricFetchResult? {
+        let nonEmpty = candidates.filter { !$0.lines.isEmpty }
+        guard !nonEmpty.isEmpty else { return nil }
+        func rank(_ key: LyricOffsetSourceKey?) -> Int {
+            guard let key, let idx = priorityOrder.firstIndex(of: key) else { return priorityOrder.count }
+            return idx
+        }
+        let sorted = nonEmpty.sorted { lhs, rhs in
+            let lWord = lhs.lines.contains(where: { $0.hasWordTiming })
+            let rWord = rhs.lines.contains(where: { $0.hasWordTiming })
+            if lWord != rWord { return lWord }
+            return rank(lhs.sourceKey) < rank(rhs.sourceKey)
+        }
+        guard var winner = sorted.first else { return nil }
+        for other in sorted.dropFirst() {
+            winner = fillingMissingTracks(of: winner, from: other)
+        }
+        return winner
+    }
+
+    private static func fillingMissingTracks(of base: LyricFetchResult, from other: LyricFetchResult?) -> LyricFetchResult {
+        guard let other, !other.lines.isEmpty else { return base }
+        let lines = mergeTracks(
+            base: base.lines,
+            transItems: other.lines.compactMap { line in line.translation.map { (line.time, $0) } },
+            romaItems: other.lines.compactMap { line in line.romanization.map { (line.time, $0) } }
+        )
+        return LyricFetchResult(lines: lines, sourceKey: base.sourceKey, sourceLabel: base.sourceLabel)
     }
 
     private func fetchWordFirst(
@@ -183,23 +261,12 @@ struct LyricsClient: Sendable {
 
     static func chooseWordFirst(native: LyricFetchResult?, amll: LyricFetchResult?,
                                 forceAMLL: Bool = false) -> LyricFetchResult? {
-        func fillingTracks(of base: LyricFetchResult, from other: LyricFetchResult?) -> LyricFetchResult {
-            let tracks = other?.lines ?? []
-            let lines = mergeTracks(base: base.lines,
-                                    transItems: tracks.compactMap { line in line.translation.map { (line.time, $0) } },
-                                    romaItems: tracks.compactMap { line in line.romanization.map { (line.time, $0) } })
-            return LyricFetchResult(lines: lines, sourceKey: base.sourceKey, sourceLabel: base.sourceLabel)
-        }
-        // 原生已有逐字且用户未指定 AMLL 时用原生，仅借 AMLL 补缺失的译文/音译。
-        // 原生只有行歌词（如 QQ）时仍由 AMLL 逐字升级。
-        if !forceAMLL, let native = native, native.lines.contains(where: { $0.hasWordTiming }) {
-            return fillingTracks(of: native, from: amll)
-        }
-        if let amll = amll, amll.lines.contains(where: { $0.hasWordTiming }) {
-            return fillingTracks(of: amll, from: native)
-        }
-        if let native = native, !native.lines.isEmpty { return native }
-        return amll?.lines.isEmpty == false ? amll : nil
+        // 使用和多源回退相同的排序规则，不能让先返回的行歌词抢占逐字结果。
+        let priority: [LyricOffsetSourceKey] = [native?.sourceKey, amll?.sourceKey].compactMap { $0 }
+        return chooseBestWordFirstCandidate(
+            [native, amll].compactMap { $0 },
+            priorityOrder: forceAMLL ? Array(priority.reversed()) : priority
+        )
     }
 
     private func fetchFromSource(
@@ -236,7 +303,7 @@ struct LyricsClient: Sendable {
             return lines.isEmpty ? nil : LyricFetchResult(lines: lines, sourceKey: .netease, sourceLabel: "网易云")
         case .qq:
             guard let targetSong = await resolveCrossPlatformSong(for: song, target: .qq) else { return nil }
-            let lines = (try? await fetchQQLyrics(targetSong)) ?? []
+            let lines = (try? await fetchQQLyrics(targetSong, preferWords: preferWords)) ?? []
             return lines.isEmpty ? nil : LyricFetchResult(lines: lines, sourceKey: .qq, sourceLabel: "QQ音乐")
         case .kugou:
             let lines = (try? await fetchKugouLyrics(song, preferWords: preferWords)) ?? []
@@ -263,18 +330,23 @@ struct LyricsClient: Sendable {
         ), !candidates.isEmpty else {
             return nil
         }
-        let normalizedTitle = song.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let normalizedArtist = song.artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let matched = candidates.first(where: { candidate in
-            let title = candidate.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let artist = candidate.artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let titleMatch = title == normalizedTitle || title.contains(normalizedTitle) || normalizedTitle.contains(title)
-            let artistMatch = normalizedArtist.isEmpty || artist.contains(normalizedArtist) || normalizedArtist.contains(artist)
-            return titleMatch && artistMatch
-        }) {
-            return matched
+        return Self.matchingLyricSong(for: song, candidates: candidates)
+    }
+
+    static func matchingLyricSong(for song: Song, candidates: [Song]) -> Song? {
+        // 复用音源匹配的版本、歌手和时长规则。不能把无关搜索首项的逐字歌词当成命中。
+        if let requested = CanonicalSongIdentity.descriptor(for: song) {
+            return candidates.first { candidate in
+                guard let match = CanonicalSongIdentity.descriptor(for: candidate) else { return false }
+                return requested.matches(match)
+            }
         }
-        return candidates.first
+        let title = song.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty, song.artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return candidates.first {
+            $0.title.caseInsensitiveCompare(title) == .orderedSame
+                && CanonicalSongIdentity.isDurationCompatible(song.duration, $0.duration)
+        }
     }
 
     private func fetchNeteaseLyrics(_ song: Song, preferWords: Bool) async throws -> [LyricLine] {
@@ -307,12 +379,47 @@ struct LyricsClient: Sendable {
         return Self.mergeTracks(base: Self.lineLyrics(text), translationLRC: tlyric, romanizationLRC: romalrc)
     }
 
-    private func fetchQQLyrics(_ song: Song) async throws -> [LyricLine] {
-        let result = try await client.qq("music.musichallSong.PlayLyricInfo", "GetPlayLyricInfo",
-                                         ["songMID": song.platformId, "trans": 1, "qrc": 0, "crypt": 0])
-        let text = Self.decode(result.string("lyric"))
-        let trans = Self.decode(result.string("trans"))
-        return Self.mergeTracks(base: Self.lineLyrics(text), translationLRC: trans, romanizationLRC: "")
+    private func fetchQQLyrics(_ song: Song, preferWords: Bool) async throws -> [LyricLine] {
+        let module = "music.musichallSong.PlayLyricInfo"
+        let method = "GetPlayLyricInfo"
+        func request(qrc: Int) async throws -> JSONObject {
+            try await client.qq(module, method, [
+                "songMID": song.platformId, "trans": 1, "roma": 1, "qrc": qrc, "crypt": 0
+            ])
+        }
+
+        // 不支持 QRC 的歌曲可能返回接口错误、空 XML 或不可解析的正文。
+        let primary: JSONObject? = preferWords ? (try? await request(qrc: 1)) : nil
+        let words = Self.qqBaseLines(primary?.string("lyric") ?? "")
+        var fallback: JSONObject?
+        if words.isEmpty {
+            try Task.checkCancellation()
+            fallback = try await request(qrc: 0)
+        }
+        let base = words.isEmpty ? Self.qqBaseLines(fallback?.string("lyric") ?? "") : words
+        guard !base.isEmpty else { return [] }
+        func auxiliary(_ key: String) -> [(time: Double, text: String)] {
+            let items = Self.parseAuxiliaryTrackItems(Self.decode(primary?.string(key) ?? ""))
+            if !items.isEmpty { return items }
+            return Self.parseAuxiliaryTrackItems(Self.decode(fallback?.string(key) ?? ""))
+        }
+        return Self.mergeTracks(base: base, transItems: auxiliary("trans"), romaItems: auxiliary("roma"))
+    }
+
+    static func qqBaseLines(_ payload: String) -> [LyricLine] {
+        let text = decode(payload)
+        let qrc = parseQRC(text)
+        return qrc.isEmpty ? lineLyrics(extractQRCContent(text)) : qrc
+    }
+
+    private static func parseAuxiliaryTrackItems(_ raw: String) -> [(time: TimeInterval, text: String)] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let qrc = parseQRC(trimmed)
+        if !qrc.isEmpty {
+            return qrc.map { ($0.time, $0.text) }
+        }
+        return parse(trimmed)
     }
 
     private func fetchKugouLyrics(_ song: Song, preferWords: Bool) async throws -> [LyricLine] {
@@ -321,21 +428,35 @@ struct LyricsClient: Sendable {
                           "hash": song.raw["hash"] ?? ""])
         let root = try await client.get("https://lyrics.kugou.com/search?" + args)
         guard let match = root.rows("candidates").first else { return [] }
+        let result = try await downloadKugouLRC(
+            id: match.string("id"), accessKey: match.string("accesskey"), preferWords: preferWords
+        )
+        switch result {
+        case .words(let lines): return lines
+        case .lrc(let text): return Self.parseDualLRC(text)
+        }
+    }
+
+    private enum KugouLyrics {
+        case words([LyricLine])
+        case lrc(String)
+    }
+
+    private func downloadKugouLRC(id: String, accessKey: String, preferWords: Bool) async throws -> KugouLyrics {
         if preferWords {
-            let args = query(["ver": "1", "client": "mobi", "id": match.string("id"),
-                              "accesskey": match.string("accesskey"), "fmt": "krc", "charset": "utf8"])
+            let args = query(["ver": "1", "client": "mobi", "id": id,
+                              "accesskey": accessKey, "fmt": "krc", "charset": "utf8"])
             if let data = try? await client.get("https://lyrics.kugou.com/download?" + args, timeout: 8),
                let bytes = Data(base64Encoded: data.string("content"), options: .ignoreUnknownCharacters),
                let text = Self.decryptKRC(bytes) {
                 let lines = Self.parseKRC(text)
-                if lines.contains(where: { $0.hasWordTiming }) { return lines }
+                if lines.contains(where: { $0.hasWordTiming }) { return .words(lines) }
             }
         }
-        let params = query(["ver": "1", "client": "pc", "id": match.string("id"), "accesskey": match.string("accesskey"),
+        let params = query(["ver": "1", "client": "pc", "id": id, "accesskey": accessKey,
                             "fmt": "lrc", "charset": "utf8"])
         let data = try await client.get("https://lyrics.kugou.com/download?" + params)
-        let text = Self.decode(data.string("content"))
-        return Self.parseDualLRC(text)
+        return .lrc(Self.decode(data.string("content")))
     }
 
     /// 080 LRCLIB 公开歌词接口（lrclib.net/api/get）
@@ -430,17 +551,14 @@ struct LyricsClient: Sendable {
         }
     }
 
-    func downloadCandidate(_ candidate: LyricCandidate) async throws -> String {
-        let params = query([
-            "ver": "1",
-            "client": "pc",
-            "id": candidate.id,
-            "accesskey": candidate.accessKey,
-            "fmt": "lrc",
-            "charset": "utf8"
-        ])
-        let data = try await client.get("https://lyrics.kugou.com/download?" + params)
-        return Self.decode(data.string("content"))
+    func downloadCandidate(_ candidate: LyricCandidate, preferWords: Bool) async throws -> String {
+        let result = try await downloadKugouLRC(
+            id: candidate.id, accessKey: candidate.accessKey, preferWords: preferWords
+        )
+        switch result {
+        case .words(let lines): return Self.formatLRC(lines, preserveWords: true)
+        case .lrc(let text): return text
+        }
     }
 
     static func lineLyrics(_ text: String) -> [LyricLine] {
@@ -542,11 +660,18 @@ struct LyricsClient: Sendable {
     }
 
     /// Formats lyric lines back into editable LRC text.
-    static func formatLRC(_ lines: [LyricLine]) -> String {
+    static func formatLRC(_ lines: [LyricLine], preserveWords: Bool = false) -> String {
         var output: [String] = []
         for line in lines {
             let tag = formatTimestamp(line.time)
-            output.append("\(tag)\(line.text)")
+            if preserveWords, !line.words.isEmpty {
+                let timed = line.words.map { word in
+                    formatTimestamp(word.time, word: true) + word.text + formatTimestamp(word.endTime, word: true)
+                }.joined()
+                output.append(tag + timed)
+            } else {
+                output.append(tag + line.text)
+            }
             if let trans = line.translation, !trans.isEmpty {
                 output.append("\(tag)\(trans)")
             }
@@ -557,15 +682,17 @@ struct LyricsClient: Sendable {
         return output.joined(separator: "\n")
     }
 
-    private static func formatTimestamp(_ time: TimeInterval) -> String {
-        let clamped = max(0, time)
-        let mins = Int(clamped) / 60
-        let secs = clamped - Double(mins * 60)
-        return String(format: "[%02d:%05.2f]", mins, secs)
+    private static func formatTimestamp(_ time: TimeInterval, word: Bool = false) -> String {
+        let scale = word ? 1000 : 100
+        let ticks = Int(exactly: (max(0, time) * Double(scale)).rounded()) ?? 0
+        let minutes = ticks / scale / 60
+        let seconds = ticks / scale % 60
+        let fraction = ticks % scale
+        return String(format: word ? "<%02ld:%02ld.%03ld>" : "[%02ld:%02ld.%02ld]", minutes, seconds, fraction)
     }
 
     private static func decode(_ text: String) -> String {
-        if text.contains("[") { return text }
+        if text.contains("[") || text.contains("<") { return text }
         guard let data = Data(base64Encoded: text, options: .ignoreUnknownCharacters) else { return "" }
         return String(decoding: data, as: UTF8.self)
     }
@@ -690,7 +817,7 @@ final class LyricsCache: @unchecked Sendable {
     )
 
     struct Key: Hashable, Sendable {
-        let parserVersion = "v3-wordpipeline"
+        let parserVersion = "v5-qq-qrc"
         let platform: Platform
         let platformID: String
         let title: String
@@ -1023,6 +1150,113 @@ extension LyricsClient {
 
     static func parseKRC(_ text: String) -> [LyricLine] {
         parseMilliseconds(text, krc: true)
+    }
+
+    /// 提取 QQ QRC XML 外壳中的 `LyricContent` 属性（容忍正文中未转义的双引号），并还原 XML 实体。
+    static func extractQRCContent(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        var extracted = trimmed
+        if let attrRange = trimmed.range(of: "LyricContent=\"") {
+            let tail = trimmed[attrRange.upperBound...]
+            if let closeTag = tail.range(of: "\"\\s*(?:/>|>|[A-Za-z_][A-Za-z0-9_]*=)", options: .regularExpression) {
+                extracted = String(tail[..<closeTag.lowerBound])
+            } else if let lastQuote = tail.lastIndex(of: "\"") {
+                extracted = String(tail[..<lastQuote])
+            }
+        }
+        return extracted
+            .replacingOccurrences(of: "&#13;&#10;", with: "\n")
+            .replacingOccurrences(of: "&#x0D;&#x0A;", with: "\n", options: .caseInsensitive)
+            .replacingOccurrences(of: "&#10;", with: "\n")
+            .replacingOccurrences(of: "&#13;", with: "\n")
+            .replacingOccurrences(of: "&#x0A;", with: "\n", options: .caseInsensitive)
+            .replacingOccurrences(of: "&#x0D;", with: "\n", options: .caseInsensitive)
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&amp;", with: "&")
+    }
+
+    /// 解析 QQ 音乐 QRC 逐字歌词：
+    /// `[lineStartMs,lineDurMs]词(wordStartMs,wordDurMs)词2(wordStartMs,wordDurMs)...`
+    /// 同时兼容 XML 外壳、`[offset:ms]`、可选第 3 数值字段 `(start,dur,0)` 以及词内普通括号。
+    static func parseQRC(_ raw: String) -> [LyricLine] {
+        let content = extractQRCContent(raw)
+        guard !content.isEmpty,
+              let header = try? NSRegularExpression(pattern: #"^\[(\d+),\s*(\d+)\]"#),
+              let marker = try? NSRegularExpression(pattern: #"\((\d+),\s*(\d+)(?:,\s*-?\d+)?\)"#) else {
+            return []
+        }
+        var offsetSeconds = 0.0
+        var rows: [LyricLine] = []
+        for rawLine in content.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            if line.lowercased().hasPrefix("[offset:"), line.hasSuffix("]") {
+                let rawOffset = String(line.dropFirst(8).dropLast()).trimmingCharacters(in: .whitespaces)
+                if let offset = Int64(rawOffset) { offsetSeconds = Double(offset) / 1000.0 }
+                continue
+            }
+            let input = line as NSString
+            let range = NSRange(location: 0, length: input.length)
+            func milliseconds(_ match: NSTextCheckingResult, _ group: Int) -> Double? {
+                guard let n = Double(input.substring(with: match.range(at: group))),
+                      n.isFinite, n <= Double(Int64.max) else { return nil }
+                return max(0, n)
+            }
+            guard let head = header.firstMatch(in: line, range: range),
+                  let startMs = milliseconds(head, 1),
+                  let durationMs = milliseconds(head, 2) else { continue }
+            let bodyStart = NSMaxRange(head.range)
+            guard bodyStart < input.length else { continue }
+            let bodyRange = NSRange(location: bodyStart, length: input.length - bodyStart)
+            let matches = marker.matches(in: line, range: bodyRange)
+            var words: [LyricWord] = []
+            var cursor = bodyStart
+            for match in matches {
+                guard let wordStartMs = milliseconds(match, 1),
+                      let wordDurationMs = milliseconds(match, 2) else { continue }
+                if match.range.location > cursor {
+                    let text = input.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
+                    if !text.isEmpty {
+                        words.append(
+                            LyricWord(
+                                time: max(0, wordStartMs / 1000.0 + offsetSeconds),
+                                duration: wordDurationMs / 1000.0,
+                                text: text
+                            )
+                        )
+                    }
+                }
+                cursor = NSMaxRange(match.range)
+            }
+            if !words.isEmpty && cursor < input.length {
+                let trailing = input.substring(from: cursor)
+                if !trailing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let tailTime = words.last?.endTime ?? max(0, (startMs + durationMs) / 1000.0 + offsetSeconds)
+                    words.append(LyricWord(time: tailTime, duration: 0, text: trailing))
+                }
+            }
+            let body = matches.isEmpty
+                ? input.substring(from: bodyStart).trimmingCharacters(in: .whitespaces)
+                : words.map(\.text).joined()
+            guard !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            let lineStart = max(0, startMs / 1000.0 + offsetSeconds)
+            let lineEnd = max(lineStart, (startMs + durationMs) / 1000.0 + offsetSeconds)
+            rows.append(
+                LyricLine(
+                    id: rows.count,
+                    time: lineStart,
+                    text: body,
+                    words: words.contains(where: { $0.duration > 0 }) ? words : [],
+                    endTime: lineEnd
+                )
+            )
+        }
+        return ordered(rows)
     }
 
     /// KRC [language:] 副轨：type 1 = 译文，type 0 = 音译，均按文件时间行编号对齐。

@@ -33,23 +33,16 @@ struct DownloadsView: View {
         downloads.activeItems.contains { $0.status == .downloading || $0.status == .resolving || $0.status == .queued }
     }
 
-    private var canResumeAll: Bool {
-        downloads.activeItems.contains { $0.status == .paused || $0.status == .failed }
-    }
-
-    private var hasBatchActions: Bool {
-        !downloads.activeItems.isEmpty || !downloads.downloadedItems.isEmpty
-    }
-
     var body: some View {
         List {
             Section {
-                PlayAllButton(
+                PlaylistPlaybackActionBar(
                     songs: filteredDownloaded.map(\.song),
-                    style: .bar,
                     isDisabled: isSelecting,
                     accessibilityLabelText: "播放全部已下载歌曲"
                 )
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
             }
 
             Section {
@@ -137,7 +130,7 @@ struct DownloadsView: View {
                     }
                     .disabled(visibleSelectedIds.isEmpty)
                 }
-            } else if hasBatchActions {
+            } else if canPauseAll || !downloads.downloadedItems.isEmpty {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
                         if canPauseAll {
@@ -145,13 +138,6 @@ struct DownloadsView: View {
                                 pauseAllActive()
                             } label: {
                                 Label("全部暂停", systemImage: "pause.circle")
-                            }
-                        }
-                        if canResumeAll {
-                            Button {
-                                resumeAllPaused()
-                            } label: {
-                                Label("全部继续", systemImage: "play.circle")
                             }
                         }
                         if !downloads.downloadedItems.isEmpty {
@@ -204,13 +190,6 @@ struct DownloadsView: View {
         }
     }
 
-    private func resumeAllPaused() {
-        let resumable = downloads.activeItems.filter { $0.status == .paused || $0.status == .failed }
-        for item in resumable {
-            downloads.resume(songId: item.id)
-        }
-    }
-
     private func activeRow(_ item: DownloadItem) -> some View {
         let display = library.displaySong(item.song)
         return VStack(alignment: .leading, spacing: 6) {
@@ -226,15 +205,7 @@ struct DownloadsView: View {
                         Button { downloads.pause(songId: item.id) } label: {
                             Image(systemName: "pause.circle")
                         }
-                    case .paused:
-                        Button { downloads.resume(songId: item.id) } label: {
-                            Image(systemName: "play.circle")
-                        }
-                    case .failed:
-                        Button { downloads.retry(songId: item.id) } label: {
-                            Image(systemName: "arrow.clockwise.circle")
-                        }
-                    case .completed:
+                    case .paused, .failed, .completed:
                         EmptyView()
                     }
                     Button(role: .destructive) { downloads.cancel(songId: item.id) } label: {

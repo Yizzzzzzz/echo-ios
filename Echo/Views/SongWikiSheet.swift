@@ -48,6 +48,7 @@ struct SongWikiSheet: View {
                 }
             }
         }
+        .echoPresentedSemanticReset()
         .presentationDetents([.medium, .large])
         .task(id: retry) {
             await loadWiki()

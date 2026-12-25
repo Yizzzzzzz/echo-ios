@@ -90,7 +90,7 @@ struct SongRowView: View {
             }
             Menu {
                 Button("播放（保留队列）") { actions.onPlay() }
-                Button("接下来播放…") { actions.onPlayNext() }
+                Button("下一首播放") { actions.onPlayNext() }
                 Button("添加到当前播放列表") { actions.onAddToQueue() }
                 if !display.artist.isEmpty {
                     Button("查看歌手") { viewingArtist = true }
@@ -110,7 +110,7 @@ struct SongRowView: View {
         }
         .contextMenu {
             Button("播放（保留队列）") { actions.onPlay() }
-            Button("接下来播放…") { actions.onPlayNext() }
+            Button("下一首播放") { actions.onPlayNext() }
             if !display.artist.isEmpty {
                 Button("查看歌手") { viewingArtist = true }
             }
@@ -155,10 +155,10 @@ struct SongActions: View {
         Button(library.isDisliked(song) ? "取消不喜欢" : "不喜欢") { library.toggleDislike(song) }
         if let onEdit { Button("编辑信息", action: onEdit) }
         if let onAddToPlaylist {
-            Button("插入到歌单…", action: onAddToPlaylist)
+            Button("加入到歌单…", action: onAddToPlaylist)
                 .disabled(library.playlists.isEmpty)
         } else {
-            Menu("添加到歌单") {
+            Menu("加入到歌单") {
                 ForEach(library.playlists) { list in
                     Button(list.name) { library.addSong(song, to: list.id) }
                 }
@@ -168,8 +168,6 @@ struct SongActions: View {
             ShareLink(item: localURL) {
                 Label("导出已下载音频文件", systemImage: "square.and.arrow.up")
             }
-        } else {
-            Button("下载到本地") { downloads.enqueue(song) }
         }
         let display = library.displaySong(song)
         let sharePayload = SongShareHelper.shareText(for: song, displayTitle: display.title, displayArtist: display.artist)
@@ -228,14 +226,14 @@ struct PlaylistInsertPreviewSheet: View {
         let oneBased = targetIndex + 1
         if targetIndex == list.songs.count {
             if position == .afterCurrentPlaying && currentPlayingInSelected == nil {
-                return "当前播放歌曲不在此歌单中，将插入到末尾（第 \(oneBased) 首）"
+                return "当前播放歌曲不在此歌单中，将加入到末尾（第 \(oneBased) 首）"
             }
-            return "将插入到「\(list.name)」末尾（第 \(oneBased) 首）"
+            return "将加入到「\(list.name)」末尾（第 \(oneBased) 首）"
         }
         if position == .afterCurrentPlaying, let current = currentPlayingInSelected {
-            return "将插入到第 \(oneBased) 首（《\(library.displaySong(current).title)》之后）"
+            return "将加入到第 \(oneBased) 首（《\(library.displaySong(current).title)》之后）"
         }
-        return "将插入到「\(list.name)」第 \(oneBased) 首"
+        return "将加入到「\(list.name)」第 \(oneBased) 首"
     }
 
     var body: some View {
@@ -256,7 +254,7 @@ struct PlaylistInsertPreviewSheet: View {
                         }
                     }
 
-                    Section("插入位置") {
+                    Section("加入位置") {
                         Picker("位置", selection: $position) {
                             ForEach(PlaylistInsertPosition.allCases) { pos in
                                 Text(pos.displayName).tag(pos)
@@ -267,7 +265,7 @@ struct PlaylistInsertPreviewSheet: View {
                     }
 
                     if let list = selectedPlaylist {
-                        Section("插入预览") {
+                        Section("加入预览") {
                             Text(positionSummary)
                                 .font(.subheadline)
                                 .foregroundStyle(alreadyExists ? .orange : .primary)
@@ -299,14 +297,14 @@ struct PlaylistInsertPreviewSheet: View {
                     }
                 }
             }
-            .navigationTitle("插入到歌单")
+            .navigationTitle("加入到歌单")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("确认插入") {
+                    Button("确认加入") {
                         if let list = selectedPlaylist {
                             library.addSong(song, to: list.id, at: position, currentPlayingSongId: player.currentSong?.id)
                         }
@@ -321,6 +319,7 @@ struct PlaylistInsertPreviewSheet: View {
                 }
             }
         }
+        .echoPresentedSemanticReset()
     }
 }
 
@@ -435,6 +434,7 @@ struct TrackEditor: View {
                 album = item.album ?? ""
             }
         }
+        .echoPresentedSemanticReset()
     }
 
     private func searchRematchCandidates() async {
@@ -479,8 +479,8 @@ struct TrackEditor: View {
         if candidate.coverURL != nil {
             appliedParts.append("封面")
         }
-        if let lines = try? await lyricsClient.lyrics(candidate, preferWords: false), !lines.isEmpty {
-            let lrc = LyricsClient.formatLRC(lines)
+        if let lines = try? await lyricsClient.lyrics(candidate, preferWords: player.preferWordLyrics), !lines.isEmpty {
+            let lrc = LyricsClient.formatLRC(lines, preserveWords: true)
             if !lrc.isEmpty {
                 LyricsOverrideStore.saveOverride(lrc, for: song.id)
                 appliedParts.append("歌词")

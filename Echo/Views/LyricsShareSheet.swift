@@ -11,6 +11,7 @@ struct LyricsShareSheet: View {
     let accentColor: Color
 
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var theme: ThemeManager
     @State private var artworkImage: UIImage?
     @State private var renderedImage: UIImage?
     @State private var copied = false
@@ -41,6 +42,9 @@ struct LyricsShareSheet: View {
                             copied = true
                         } label: {
                             Label(copied ? "已复制文本" : "复制文本", systemImage: copied ? "checkmark" : "doc.on.doc")
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.echoBorderlessCapsule)
@@ -51,9 +55,16 @@ struct LyricsShareSheet: View {
                                 preview: SharePreview("\(songTitle) 歌词卡片", image: Image(uiImage: renderedImage))
                             ) {
                                 Label("分享卡片", systemImage: "square.and.arrow.up")
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                                    .foregroundStyle(theme.onAccentColor)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
                                     .frame(maxWidth: .infinity)
+                                    .background(theme.accentColor, in: Capsule(style: .continuous))
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.plain)
                         }
                     }
                     .padding(.horizontal, 20)
@@ -71,6 +82,7 @@ struct LyricsShareSheet: View {
                 await loadArtworkAndRender()
             }
         }
+        .echoPresentedSemanticReset()
     }
 
     private var shareCardView: some View {

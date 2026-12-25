@@ -217,45 +217,94 @@ struct AppBackgroundLayer: View {
 struct PlayerCoverBackgroundLayer: View {
     let coverURL: URL?
     let fallbackColors: [Color]
+    var effectsSettled: Bool = true
 
     @ObservedObject private var store = BackgroundSettingsStore.shared
+    @State private var renderedBlurImage: UIImage?
+    @State private var renderedBlurKey: String = ""
+
+    private var cachedPalette: CoverColorPalette? {
+        CoverColorStore.shared.cachedPalette(for: coverURL)
+    }
+
+    private var baseGradientColors: [Color] {
+        if store.backdrop.dynamicEnabled, let palette = cachedPalette {
+            return palette.backgroundGradientColors
+        }
+        return fallbackColors
+    }
+
+    private var blurRequestID: String {
+        let urlPart = coverURL?.absoluteString ?? "none"
+        return "\(store.backdrop.rawValue)|\(urlPart)|\(Int(store.coverBlurAmount))|\(Int(store.coverBlurDarken * 100))"
+    }
+
+    private var activeBlurImage: UIImage? {
+        guard store.backdrop.blurEnabled, let coverURL else { return nil }
+        if renderedBlurKey == blurRequestID, let renderedBlurImage {
+            return renderedBlurImage
+        }
+        return PlayerBackdropImageCache.shared.memoryImage(
+            for: coverURL,
+            blurAmount: store.coverBlurAmount,
+            darken: store.coverBlurDarken
+        )
+    }
 
     var body: some View {
         GeometryReader { proxy in
             ZStack {
                 LinearGradient(
-                    colors: fallbackColors,
+                    colors: baseGradientColors,
                     startPoint: .top,
                     endPoint: .bottom
                 )
 
                 if store.backdrop.dynamicEnabled {
-                    FlowingCoverBackground(coverURL: coverURL, reactive: store.backdrop.reactiveEnabled)
-                } else if store.backdrop.blurEnabled, let coverURL {
-                    CachedImage(url: coverURL) { image in
-                        // Android blurs a 640px remote or 384px local thumbnail before cropping.
-                        let size = proxy.size
-                        let strength = coverURL.isFileURL ? min(64, store.coverBlurAmount) : store.coverBlurAmount
-                        let reference: CGFloat = coverURL.isFileURL ? 384 : 640
-                        let scale = max(1, strength / 25)
-                        image
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: size.width / scale, height: size.height / scale)
-                            .clipped()
-                            .blur(radius: min(25, strength) * max(size.width, size.height) / reference, opaque: true)
-                            .scaleEffect(scale)
-                            .frame(width: size.width, height: size.height)
-                            .overlay(Color.black.opacity(store.coverBlurDarken))
-                            .clipped()
-                    } placeholder: {
-                        Color.clear
+                    // 过渡期间不实例化/驱动 Metal Shader，仅保留配色一致的轻量渐变底，过渡完成后平滑启用。
+                    if effectsSettled {
+                        FlowingCoverBackground(
+                            coverURL: coverURL,
+                            reactive: store.backdrop.reactiveEnabled,
+                            initialPalette: cachedPalette,
+                            effectsSettled: effectsSettled
+                        )
+                        .transition(.opacity)
                     }
+                } else if let blurred = activeBlurImage {
+                    Image(uiImage: blurred)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                        .clipped()
                 }
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
             .clipped()
         }
-        .ignoresSafeArea()
+        .task(id: blurRequestID) {
+            guard store.backdrop.blurEnabled, let coverURL else {
+                renderedBlurImage = nil
+                renderedBlurKey = blurRequestID
+                return
+            }
+            if let hit = PlayerBackdropImageCache.shared.memoryImage(
+                for: coverURL,
+                blurAmount: store.coverBlurAmount,
+                darken: store.coverBlurDarken
+            ) {
+                renderedBlurImage = hit
+                renderedBlurKey = blurRequestID
+                return
+            }
+            let image = await PlayerBackdropImageCache.shared.blurredImage(
+                for: coverURL,
+                blurAmount: store.coverBlurAmount,
+                darken: store.coverBlurDarken
+            )
+            guard !Task.isCancelled else { return }
+            renderedBlurImage = image
+            renderedBlurKey = blurRequestID
+        }
     }
 }

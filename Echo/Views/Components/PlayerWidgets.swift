@@ -539,6 +539,7 @@ struct QualityQuickSheet: View {
                 }
             }
         }
+        .echoPresentedSemanticReset()
         .presentationDetents([.medium, .large])
     }
 }

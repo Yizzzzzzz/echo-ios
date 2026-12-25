@@ -216,6 +216,7 @@ struct ArtistDetailView: View {
 
     @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var theme: ThemeManager
     @ObservedObject private var followedStore = FollowedArtistStore.shared
 
     @State private var detail: ArtistProfileDetail?
@@ -298,11 +299,19 @@ struct ArtistDetailView: View {
                                 avatarURL: effectiveAvatar
                             )
                         } label: {
-                            Label(isFollowed ? "已关注" : "关注", systemImage: isFollowed ? "checkmark" : "plus")
+                            Text(isFollowed ? "已关注" : "关注")
                                 .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                                .foregroundStyle(isFollowed ? Color.primary : theme.onAccentColor)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .background(
+                                    isFollowed ? EchoSurfaceTokens.level2 : theme.accentColor,
+                                    in: Capsule(style: .continuous)
+                                )
+                                .contentShape(Capsule(style: .continuous))
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(isFollowed ? .secondary : nil)
+                        .buttonStyle(.plain)
                     }
 
                     if let desc = detail?.briefDesc, !desc.isEmpty {
@@ -312,15 +321,8 @@ struct ArtistDetailView: View {
                             .lineLimit(4)
                     }
 
-                    if let first = displaySongs.first {
-                        Button {
-                            playSelection(player, song: first, in: displaySongs)
-                        } label: {
-                            Label("播放全部（\(displaySongs.count)）", systemImage: "play.fill")
-                                .font(.subheadline.weight(.semibold))
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.echoBorderlessCapsule)
+                    if !displaySongs.isEmpty {
+                        PlaylistPlaybackActionBar(songs: displaySongs)
                     }
                 }
                 .padding(.vertical, 4)
@@ -475,14 +477,9 @@ struct RemotePlaylistSongsView: View {
                     ContentUnavailableView("暂无歌曲", systemImage: "music.note.list", description: Text("未能从该歌单获取到歌曲"))
                 } else {
                     Section {
-                        Button {
-                            if let first = songs.first {
-                                playSelection(player, song: first, in: songs)
-                            }
-                        } label: {
-                            Label("播放全部（\(songs.count) 首）", systemImage: "play.fill")
-                                .font(.subheadline.weight(.semibold))
-                        }
+                        PlaylistPlaybackActionBar(songs: songs)
+                            .listRowBackground(Color.clear)
+                            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                     }
                     Section {
                         ForEach(songs) { song in

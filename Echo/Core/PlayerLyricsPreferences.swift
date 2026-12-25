@@ -119,7 +119,7 @@ enum PlayerToolbarPosition: String, CaseIterable, Identifiable {
 
 // MARK: - 079 Lyric Display Mode
 
-enum LyricDisplayMode: String, CaseIterable, Identifiable {
+enum LyricDisplayMode: String, CaseIterable, Identifiable, Sendable {
     case original
     case translation
     case romanization
@@ -206,21 +206,21 @@ enum FloatingLyricsColorPreset: String, CaseIterable, Identifiable {
 // MARK: - 080 / 082 Lyric Source & Default Offset
 
 enum LyricSourcePreference: String, CaseIterable, Codable, Identifiable, Sendable {
+    case qq
     case auto
     case netease
     case kugou
-    case qq
-    case lrclib
     case amll
+    case lrclib
 
     var id: String { rawValue }
 
     var displayName: String {
         switch self {
+        case .qq: return "QQ音乐"
         case .auto: return "自动"
         case .netease: return "网易云"
         case .kugou: return "酷狗"
-        case .qq: return "QQ音乐"
         case .lrclib: return "LRCLIB"
         case .amll: return "AMLL逐字"
         }
@@ -230,11 +230,33 @@ enum LyricSourcePreference: String, CaseIterable, Codable, Identifiable, Sendabl
         true
     }
 
+    private static let migrationLock = NSLock()
+    static let qqDefaultMigrationKey = "echo.lyrics.migratedDefaultToQQ.v1"
+
+    /// 一次性迁移：默认歌词来源改为 QQ 音乐；存量用户的 `.auto`（或未设置）一次性迁移到 `.qq`，
+    /// 手动选择过其他具体来源（网易云/酷狗/AMLL/LRCLIB）的不覆盖。
+    @discardableResult
+    static func migrateDefaultToQQIfNeeded(in defaults: UserDefaults = .standard) -> LyricSourcePreference {
+        migrationLock.lock()
+        defer { migrationLock.unlock() }
+        if !defaults.bool(forKey: qqDefaultMigrationKey) {
+            let raw = defaults.string(forKey: EchoPlayerStorageKeys.preferredLyricSource)
+            if raw == nil || raw == LyricSourcePreference.auto.rawValue {
+                defaults.set(LyricSourcePreference.qq.rawValue, forKey: EchoPlayerStorageKeys.preferredLyricSource)
+            }
+            defaults.set(true, forKey: qqDefaultMigrationKey)
+        }
+        return LyricSourcePreference(rawValue: defaults.string(forKey: EchoPlayerStorageKeys.preferredLyricSource) ?? "") ?? .qq
+    }
+
     static var current: LyricSourcePreference {
         get {
-            LyricSourcePreference(rawValue: UserDefaults.standard.string(forKey: EchoPlayerStorageKeys.preferredLyricSource) ?? "") ?? .auto
+            migrateDefaultToQQIfNeeded()
         }
         set {
+            migrationLock.lock()
+            defer { migrationLock.unlock() }
+            UserDefaults.standard.set(true, forKey: qqDefaultMigrationKey)
             UserDefaults.standard.set(newValue.rawValue, forKey: EchoPlayerStorageKeys.preferredLyricSource)
         }
     }

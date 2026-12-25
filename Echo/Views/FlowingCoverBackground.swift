@@ -5,6 +5,8 @@ import Combine
 struct FlowingCoverBackground: View {
     let coverURL: URL?
     let reactive: Bool
+    var initialPalette: CoverColorPalette? = nil
+    var effectsSettled: Bool = true
     @EnvironmentObject private var player: AudioPlayerManager
     @Environment(\.scenePhase) private var phase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -15,31 +17,36 @@ struct FlowingCoverBackground: View {
     @State private var level: Float = 0
     @State private var beat: Float = 0
 
+    private var activePalette: CoverColorPalette? {
+        palette ?? initialPalette ?? CoverColorStore.shared.cachedPalette(for: coverURL)
+    }
+
     private var effectsAllowed: Bool {
         !reduceMotion && phase == .active && thermalState != .serious && thermalState != .critical
     }
 
     private var fps: Int {
-        guard effectsAllowed, player.backgroundMotionReady, player.isPlaying, !player.isLoading else { return 0 }
+        guard effectsSettled, effectsAllowed, player.backgroundMotionReady, player.isPlaying, !player.isLoading else { return 0 }
         return lowPower || thermalState == .fair ? 12 : 20
     }
 
     private var tapWanted: Bool {
-        // Buffering suspends rendering, but the player's mix watchdog must stay active.
-        reactive && effectsAllowed && !lowPower
+        // 仅门控采样布尔，绝不触碰 audioMix；过渡期间暂停采样与 Metal 渲染。
+        reactive && effectsSettled && effectsAllowed && !lowPower
     }
 
     var body: some View {
+        let resolvedPalette = activePalette
         ZStack {
             if fps > 0 {
                 Rectangle()
                     .fill(.white)
                     .colorEffect(ShaderLibrary.echoCoverFlow(
                         .boundingRect, .float(time), .float(level), .float(beat),
-                        .color(palette?.backgroundTint ?? Color(white: 0.28)),
-                        .color(palette?.primary ?? Color(white: 0.46)),
-                        .color(palette?.secondary ?? Color(white: 0.55)),
-                        .color(palette?.backgroundBottomRGB.color ?? Color(white: 0.16))
+                        .color(resolvedPalette?.backgroundTint ?? Color(white: 0.28)),
+                        .color(resolvedPalette?.primary ?? Color(white: 0.46)),
+                        .color(resolvedPalette?.secondary ?? Color(white: 0.55)),
+                        .color(resolvedPalette?.backgroundBottomRGB.color ?? Color(white: 0.16))
                     ))
             } else {
                 // Reveal the player's existing gradient without instantiating a shader.
@@ -47,6 +54,10 @@ struct FlowingCoverBackground: View {
             }
         }
         .task(id: coverURL) {
+            if let cached = CoverColorStore.shared.cachedPalette(for: coverURL) {
+                palette = cached
+                return
+            }
             let next = await Self.extract(coverURL)
             guard !Task.isCancelled else { return }
             palette = next

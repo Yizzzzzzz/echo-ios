@@ -1,5 +1,16 @@
 import QuartzCore
 import SwiftUI
+import UIKit
+
+enum PlayAllTitleFormatter {
+    static func title(loadedCount: Int, totalCount: Int? = nil, isComplete: Bool = true) -> String {
+        let loaded = max(0, loadedCount)
+        if !isComplete, let total = totalCount, total > loaded {
+            return "播放全部（\(loaded)/\(total) 首）"
+        }
+        return "播放全部（\(loaded) 首）"
+    }
+}
 
 struct PlayAllTapGuard: Equatable, Sendable {
     static let defaultCooldown: TimeInterval = 0.45
@@ -21,48 +32,112 @@ struct PlayAllTapGuard: Equatable, Sendable {
     }
 }
 
-enum PlayAllButtonStyle {
-    case icon
-    case bar
+enum EchoPlaylistButtonTokens {
+    /// 随机播放显式浅底深字配色，脱离 tint/.borderedProminent，在浅色/深色/各主题/封面取色下均高对比可读。
+    static let shuffleBackground = Color(uiColor: UIColor { traits in
+        if traits.userInterfaceStyle == .dark {
+            return UIColor(red: 0.85, green: 0.87, blue: 0.90, alpha: 1)
+        }
+        return UIColor(red: 0.90, green: 0.91, blue: 0.94, alpha: 1)
+    })
+
+    static let shuffleForeground = Color(red: 0.09, green: 0.10, blue: 0.13)
 }
 
-/// 统一的“播放全部”组件：支持卡片外置播放按钮与列表顶部播放栏，
-/// 内置空列表/加载中禁用以及防连点去抖。
+/// 歌单主按钮样式：显式深底 + 白图标白字，脱离系统 `.tint`/`.borderedProminent` 近白底问题。
+struct EchoPlayAllPrimaryButtonStyle: ButtonStyle {
+    @EnvironmentObject private var theme: ThemeManager
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        let bg = ThemeColorHelper.darkPlayAllBackground(accent: theme.accentColor)
+        configuration.label
+            .foregroundStyle(Color.white)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(bg, in: Capsule(style: .continuous))
+            .overlay {
+                if colorScheme == .dark {
+                    Capsule(style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
+                }
+            }
+            .echoAccessibilityStroke(in: Capsule(style: .continuous))
+            .contentShape(Capsule(style: .continuous))
+            .opacity(!isEnabled ? 0.45 : (configuration.isPressed ? 0.82 : 1.0))
+    }
+}
+
+/// 歌单次按钮样式（随机播放）：显式浅底深字，全外观/主题可读。
+struct EchoShuffleSecondaryButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(EchoPlaylistButtonTokens.shuffleForeground)
+            .padding(.horizontal, 15)
+            .padding(.vertical, 12)
+            .background(EchoPlaylistButtonTokens.shuffleBackground, in: Capsule(style: .continuous))
+            .echoAccessibilityStroke(in: Capsule(style: .continuous))
+            .contentShape(Capsule(style: .continuous))
+            .opacity(!isEnabled ? 0.45 : (configuration.isPressed ? 0.82 : 1.0))
+    }
+}
+
+extension ButtonStyle where Self == EchoPlayAllPrimaryButtonStyle {
+    static var echoPlayAllPrimary: EchoPlayAllPrimaryButtonStyle {
+        EchoPlayAllPrimaryButtonStyle()
+    }
+}
+
+extension ButtonStyle where Self == EchoShuffleSecondaryButtonStyle {
+    static var echoShuffleSecondary: EchoShuffleSecondaryButtonStyle {
+        EchoShuffleSecondaryButtonStyle()
+    }
+}
+
+/// 统一的歌单顶部「播放全部（N 首）+ 随机播放」操作栏：
+/// 播放全部显式深底白图标白字，随机播放显式浅底深字，支持远程未全加载时显示「已加载/总数」。
 @MainActor
-struct PlayAllButton: View {
+struct PlaylistPlaybackActionBar: View {
     let songs: [Song]
-    var style: PlayAllButtonStyle = .bar
-    var title: String = "播放全部"
+    var totalCount: Int? = nil
+    var isComplete: Bool = true
     var isLoading: Bool = false
     var isDisabled: Bool = false
-    var accessibilityLabelText: String = "播放全部"
+    var accessibilityLabelText: String? = nil
 
     @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
-    @EnvironmentObject private var theme: ThemeManager
 
     @State private var tapGuard = PlayAllTapGuard()
     @State private var isCoolingDown = false
     @State private var cooldownTask: Task<Void, Never>?
 
+    private var playAllTitle: String {
+        PlayAllTitleFormatter.title(
+            loadedCount: songs.count,
+            totalCount: totalCount,
+            isComplete: isComplete
+        )
+    }
+
     private var effectivelyDisabled: Bool {
-        songs.isEmpty || isLoading || isDisabled || isCoolingDown
+        songs.isEmpty || isDisabled || isCoolingDown
     }
 
     var body: some View {
-        Button {
-            triggerPlayAll()
-        } label: {
-            switch style {
-            case .icon:
-                iconLabel
-            case .bar:
-                barLabel
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                playButton
+                shuffleButton.fixedSize(horizontal: true, vertical: false)
+            }
+            VStack(spacing: 8) {
+                playButton
+                shuffleButton
             }
         }
-        .buttonStyle(.plain)
-        .disabled(effectivelyDisabled)
-        .accessibilityLabel(accessibilityLabelText)
         .onDisappear {
             cooldownTask?.cancel()
             cooldownTask = nil
@@ -70,55 +145,74 @@ struct PlayAllButton: View {
         }
     }
 
-    private var iconLabel: some View {
-        ZStack {
-            Circle()
-                .fill(theme.accentColor.opacity(effectivelyDisabled ? 0.08 : 0.16))
-            if isLoading {
-                ProgressView()
-                    .controlSize(.mini)
-                    .tint(theme.accentColor)
-            } else {
-                Image(systemName: "play.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(effectivelyDisabled ? Color.secondary.opacity(0.55) : theme.accentColor)
-                    .offset(x: 1)
+    private var playButton: some View {
+        Button {
+            triggerPlayAll()
+        } label: {
+            HStack(spacing: 6) {
+                if isLoading && songs.isEmpty {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.white)
+                } else {
+                    Image(systemName: "play.fill")
+                        .font(.subheadline.weight(.semibold))
+                }
+                Text(playAllTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
+                    .monospacedDigit()
             }
+            .frame(maxWidth: .infinity)
         }
-        .frame(width: 34, height: 34)
-        .contentShape(Circle())
+        .buttonStyle(.echoPlayAllPrimary)
+        .disabled(effectivelyDisabled)
+        .accessibilityLabel(accessibilityLabelText ?? playAllTitle)
     }
 
-    private var barLabel: some View {
-        HStack(spacing: 10) {
-            if isLoading {
-                ProgressView()
-                    .controlSize(.small)
-                    .frame(width: 22, height: 22)
-            } else {
-                Image(systemName: "play.circle.fill")
-                    .font(.title3)
-                    .foregroundStyle(effectivelyDisabled ? Color.secondary.opacity(0.5) : theme.accentColor)
+    private var shuffleButton: some View {
+        Button {
+            triggerShuffle()
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "shuffle")
+                    .font(.subheadline.weight(.semibold))
+                Text("随机播放")
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
             }
-            Text(title)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(effectivelyDisabled ? .secondary : .primary)
-            Spacer(minLength: 8)
-            Text(isLoading ? "加载中…" : "\(songs.count) 首")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
+            .frame(maxWidth: .infinity)
         }
-        .padding(.vertical, 2)
-        .contentShape(Rectangle())
+        .buttonStyle(.echoShuffleSecondary)
+        .disabled(effectivelyDisabled)
+        .accessibilityLabel("随机播放")
     }
 
     private func triggerPlayAll() {
         let now = CACurrentMediaTime()
-        guard tapGuard.shouldTrigger(now: now, isEmpty: songs.isEmpty, isLoading: isLoading || isDisabled),
+        guard tapGuard.shouldTrigger(now: now, isEmpty: songs.isEmpty, isLoading: isDisabled),
               let first = songs.first else {
             return
         }
+        beginCooldown()
+        EchoHaptics.impact(.light)
+        playSelection(player, song: first, in: songs)
+    }
+
+    private func triggerShuffle() {
+        let now = CACurrentMediaTime()
+        guard tapGuard.shouldTrigger(now: now, isEmpty: songs.isEmpty, isLoading: isDisabled),
+              let pick = songs.randomElement() else {
+            return
+        }
+        beginCooldown()
+        EchoHaptics.impact(.light)
+        player.playMode = .shuffle
+        playSelection(player, song: pick, in: songs)
+    }
+
+    private func beginCooldown() {
         isCoolingDown = true
         cooldownTask?.cancel()
         cooldownTask = Task { @MainActor in
@@ -126,7 +220,5 @@ struct PlayAllButton: View {
             guard !Task.isCancelled else { return }
             isCoolingDown = false
         }
-        EchoHaptics.impact(.light)
-        playSelection(player, song: first, in: songs)
     }
 }

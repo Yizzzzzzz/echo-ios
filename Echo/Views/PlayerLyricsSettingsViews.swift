@@ -91,7 +91,7 @@ struct LyricsSettingsView: View {
 
     @AppStorage(EchoPlayerStorageKeys.lyricDisplayMode) private var displayModeRaw = LyricDisplayMode.bilingual.rawValue
     @AppStorage(EchoPlayerStorageKeys.filterLyricCredits) private var filterLyricCredits = false
-    @AppStorage(EchoPlayerStorageKeys.preferredLyricSource) private var preferredSourceRaw = LyricSourcePreference.auto.rawValue
+    @AppStorage(EchoPlayerStorageKeys.preferredLyricSource) private var preferredSourceRaw = LyricSourcePreference.qq.rawValue
     @AppStorage(EchoPlayerStorageKeys.biliSubtitleAsLyrics) private var biliSubtitleAsLyrics = true
     @AppStorage(EchoPlayerStorageKeys.coverLyricFontSize) private var coverFontSize: Double = 16
     @AppStorage(EchoPlayerStorageKeys.pageLyricFontSize) private var pageFontSize: Double = 20
@@ -134,7 +134,7 @@ struct LyricsSettingsView: View {
             } header: {
                 Text("歌词来源与语言")
             } footer: {
-                Text("开启优先逐字后，QQ、酷狗等会与 AMLL 并行匹配，优先使用逐字歌词。AMLL 匹配不到时自动回退。B站歌曲默认优先读取 CC/AI 中文字幕，无字幕时回退普通歌词搜索。")
+                Text("默认优先使用 QQ 音乐 QRC 逐字歌词；无 QQ 逐字时自动按逐字能力回退 AMLL、网易云、酷狗等逐字源，均无逐字才回退行歌词。开启 B 站字幕后，行歌词优先使用 CC/AI 中文字幕。")
             }
 
             Section {
@@ -216,6 +216,9 @@ struct LyricsSettingsView: View {
         .listStyle(.insetGrouped)
         .navigationTitle("歌词")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            LyricSourcePreference.migrateDefaultToQQIfNeeded()
+        }
     }
 }
 
