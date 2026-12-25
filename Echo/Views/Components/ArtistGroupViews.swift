@@ -338,7 +338,7 @@ struct ArtistDetailView: View {
             if !displaySongs.isEmpty {
                 Section(platform == .bilibili ? "投稿列表" : (detail != nil ? "热门歌曲" : "曲库歌曲")) {
                     ForEach(displaySongs) { song in
-                        SongRowView(song: song, isCurrent: player.currentSong?.id == song.id) {
+                        SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions(onPlay: { player.play(song: song) }, onPlayNext: { player.enqueue(song, next: true) }, onAddToQueue: { player.enqueue(song, next: false) })) {
                             player.play(song: song, in: displaySongs)
                         }
                     }
@@ -470,7 +470,7 @@ struct RemotePlaylistSongsView: View {
                     }
                     Section {
                         ForEach(songs) { song in
-                            SongRowView(song: song, isCurrent: player.currentSong?.id == song.id) {
+                            SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions(onPlay: { player.play(song: song) }, onPlayNext: { player.enqueue(song, next: true) }, onAddToQueue: { player.enqueue(song, next: false) })) {
                                 player.play(song: song, in: songs)
                             }
                         }

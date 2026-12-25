@@ -166,7 +166,7 @@ struct SearchView: View {
                 }
                 .scrollDismissesKeyboard(.immediately)
             }
-            .background(theme.coverPalette != nil ? Color.clear : EchoSurfaceTokens.level0)
+            .echoPageBackground()
             .navigationTitle("搜索")
             .navigationBarTitleDisplayMode(.large)
             .navigationDestination(item: $linkDestination) { dest in
@@ -261,7 +261,7 @@ struct SearchView: View {
                 if !results.isEmpty {
                     VStack(spacing: 0) {
                         ForEach(Array(results.enumerated()), id: \.element.id) { index, song in
-                            SongRowView(song: song, isCurrent: player.currentSong?.id == song.id) {
+                            SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions(onPlay: { player.play(song: song) }, onPlayNext: { player.enqueue(song, next: true) }, onAddToQueue: { player.enqueue(song, next: false) })) {
                                 player.play(song: song, in: results)
                             }
                             .padding(.horizontal, 14)

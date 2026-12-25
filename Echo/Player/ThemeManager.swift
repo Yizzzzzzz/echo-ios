@@ -424,23 +424,13 @@ enum EchoSurfaceTokens {
         palette.onPrimaryContainer
     }
 
-    /// Card fill: opaque level1 normally or with Reduce Transparency. Over cover
-    /// gradients only light mode goes translucent; dark stays opaque level1 so
-    /// dark mode matches the pre-border-removal appearance.
+    /// Card fill: always opaque level1. Cover color never tints page background
+    /// or card translucency, so Reduce Transparency is automatically satisfied.
     static func card(coverActive: Bool, reduceTransparency: Bool) -> Color {
-        if reduceTransparency || !coverActive {
-            return level1
-        }
-        return Color(uiColor: UIColor { traits in
-            if traits.userInterfaceStyle == .dark {
-                return UIColor.secondarySystemGroupedBackground.resolvedColor(with: traits)
-            } else {
-                return UIColor(white: 1.0, alpha: 0.84)
-            }
-        })
+        level1
     }
 
-    /// Unselected capsule / chip fill: matches card surface hierarchy.
+    /// Unselected capsule / chip fill: always opaque level1, matching card surface hierarchy.
     static func unselectedCapsule(coverActive: Bool, reduceTransparency: Bool) -> Color {
         card(coverActive: coverActive, reduceTransparency: reduceTransparency)
     }

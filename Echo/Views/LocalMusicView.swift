@@ -114,7 +114,7 @@ struct LocalMusicView: View {
                     } else {
                         let songs = localMusic.songs
                         ForEach(localMusic.tracks) { track in
-                            SongRowView(song: track.song, isCurrent: player.currentSong?.id == track.song.id) {
+                            SongRowView(song: track.song, isCurrent: player.currentSong?.id == track.song.id, actions: SongRowActions(onPlay: { player.play(song: track.song) }, onPlayNext: { player.enqueue(track.song, next: true) }, onAddToQueue: { player.enqueue(track.song, next: false) })) {
                                 player.play(song: track.song, in: songs)
                             }
                             .swipeActions {
@@ -265,7 +265,7 @@ private struct LocalAlbumDetailView: View {
         List {
             Section {
                 ForEach(group.songs) { song in
-                    SongRowView(song: song, isCurrent: player.currentSong?.id == song.id) {
+                    SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions(onPlay: { player.play(song: song) }, onPlayNext: { player.enqueue(song, next: true) }, onAddToQueue: { player.enqueue(song, next: false) })) {
                         player.play(song: song, in: group.songs)
                     }
                 }

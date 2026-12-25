@@ -216,12 +216,12 @@ enum LyricSourcePreference: String, CaseIterable, Identifiable, Sendable {
         case .kugou: return "酷狗"
         case .qq: return "QQ音乐"
         case .lrclib: return "LRCLIB"
-        case .amll: return "AMLL（暂不可用）"
+        case .amll: return "AMLL逐字"
         }
     }
 
     var isAvailable: Bool {
-        self != .amll
+        true
     }
 
     static var current: LyricSourcePreference {
@@ -239,6 +239,7 @@ enum LyricOffsetSourceKey: String, CaseIterable, Identifiable, Sendable {
     case kugou
     case qq
     case lrclib
+    case amll
     case bilibili
 
     var id: String { rawValue }
@@ -249,6 +250,7 @@ enum LyricOffsetSourceKey: String, CaseIterable, Identifiable, Sendable {
         case .kugou: return "酷狗"
         case .qq: return "QQ音乐"
         case .lrclib: return "LRCLIB"
+        case .amll: return "AMLL"
         case .bilibili: return "B站字幕"
         }
     }

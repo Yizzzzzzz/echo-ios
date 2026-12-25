@@ -122,12 +122,34 @@ struct BackgroundSettingsView: View {
     }
 }
 
+/// 页面背景：仅当用户设置了自定义背景图时透明（露出 AppBackgroundLayer 的图片），
+/// 否则恒 level0。不再由封面色驱动，避免封面渐变渗入页面背景。
+@MainActor
+private struct EchoPageBackgroundModifier: ViewModifier {
+    var ignoresSafeArea = false
+    @ObservedObject private var store = BackgroundSettingsStore.shared
+
+    func body(content: Content) -> some View {
+        let color = store.customImage != nil ? Color.clear : EchoSurfaceTokens.level0
+        if ignoresSafeArea {
+            content.background(color.ignoresSafeArea())
+        } else {
+            content.background(color)
+        }
+    }
+}
+
+extension View {
+    @MainActor
+    func echoPageBackground(ignoresSafeArea: Bool = false) -> some View {
+        modifier(EchoPageBackgroundModifier(ignoresSafeArea: ignoresSafeArea))
+    }
+}
+
 @MainActor
 struct AppBackgroundLayer: View {
     @ObservedObject private var store = BackgroundSettingsStore.shared
-    @ObservedObject private var coverColor = CoverColorStore.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorScheme) private var colorScheme
     @State private var animateScale = false
 
     var body: some View {
@@ -148,29 +170,9 @@ struct AppBackgroundLayer: View {
                     .onChange(of: shouldAnimate) { _, _ in
                         updateAnimation()
                     }
-            } else if coverColor.isEnabled, let palette = coverColor.palette {
-                LinearGradient(
-                    colors: coverGradientColors(for: palette),
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .animation(.easeInOut(duration: 0.6), value: palette)
             }
         }
         .ignoresSafeArea()
-    }
-
-    private func coverGradientColors(for palette: CoverColorPalette) -> [Color] {
-        if colorScheme == .light {
-            return [
-                palette.backgroundTopRGB.clampedBrightness(min: 0.78, max: 0.90).opacity(0.45),
-                palette.backgroundBottomRGB.clampedBrightness(min: 0.78, max: 0.90).opacity(0.35)
-            ]
-        }
-        return [
-            palette.backgroundTopRGB.color.opacity(0.24),
-            palette.backgroundBottomRGB.color.opacity(0.18)
-        ]
     }
 
     private var shouldAnimate: Bool {

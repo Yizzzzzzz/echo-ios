@@ -124,7 +124,7 @@ struct RemotePlaylistMirrorDetailView: View {
 
             Section("歌曲列表（只读镜像）") {
                 ForEach(mirror.songs) { song in
-                    SongRowView(song: song, isCurrent: player.currentSong?.id == song.id) {
+                    SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions(onPlay: { player.play(song: song) }, onPlayNext: { player.enqueue(song, next: true) }, onAddToQueue: { player.enqueue(song, next: false) })) {
                         player.play(song: song, in: mirror.songs)
                     }
                 }

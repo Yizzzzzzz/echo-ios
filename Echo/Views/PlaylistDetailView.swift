@@ -181,7 +181,7 @@ struct PlaylistDetailView: View {
                 Text(item.artist).font(.caption).foregroundStyle(.secondary)
             }.lineLimit(1)
         } else {
-            SongRowView(song: song, isCurrent: player.currentSong?.id == song.id) {
+            SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions(onPlay: { player.play(song: song) }, onPlayNext: { player.enqueue(song, next: true) }, onAddToQueue: { player.enqueue(song, next: false) })) {
                 player.play(song: song, in: songs)
             }
         }

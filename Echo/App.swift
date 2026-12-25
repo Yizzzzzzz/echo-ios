@@ -34,6 +34,7 @@ struct EchoApp: App {
             .environmentObject(themeManager)
             .environmentObject(libraryStore)
             .environmentObject(playerManager)
+            .environmentObject(playerManager.progress)
             .environmentObject(downloadStore)
             .environmentObject(localMusicStore)
             .tint(themeManager.accentColor)
@@ -465,7 +466,7 @@ private struct MainTabView: View {
                     }
                 }
         }
-        .background((theme.coverPalette != nil ? Color.clear : EchoSurfaceTokens.level0).ignoresSafeArea())
+        .echoPageBackground(ignoresSafeArea: true)
     }
 
     private var tabContent: some View {

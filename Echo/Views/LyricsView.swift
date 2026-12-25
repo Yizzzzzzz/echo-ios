@@ -1,3 +1,5 @@
+import CoreText
+import QuartzCore
 import SwiftUI
 import UIKit
 
@@ -19,7 +21,7 @@ struct LyricsView: View {
     var onBackToCover: (() -> Void)? = nil
     var onDismissPlayer: (() -> Void)? = nil
     var onShowTimer: (() -> Void)? = nil
-    var onShowSourceSwitch: (() -> Void)? = nil
+    var onShowDlnaCast: (() -> Void)? = nil
     var onShowAddToPlaylist: (() -> Void)? = nil
     var onShowQueue: (() -> Void)? = nil
     var onShowQuality: (() -> Void)? = nil
@@ -502,10 +504,19 @@ struct LyricsView: View {
         ScrollViewReader { proxy in
             ScrollView(showsIndicators: false) {
                 LazyVStack(alignment: .leading, spacing: isCompact ? 18 : 24) {
-                    ForEach(player.lyrics) { line in
-                        let active = player.currentLyricIndex == line.id
-                        let selected = selectedLineIds.contains(line.id)
-                        Button {
+                    ForEach(Array(player.lyrics.enumerated()), id: \.element.id) { index, line in
+                        LyricLineRowLeaf(
+                            line: line,
+                            nextLineTime: index + 1 < player.lyrics.count ? player.lyrics[index + 1].time : nil,
+                            selected: selectedLineIds.contains(line.id),
+                            isSelectingLines: isSelectingLines,
+                            displayMode: displayMode,
+                            fontSize: effectiveFontSize,
+                            translationFontSize: effectiveTranslationSize,
+                            inactiveBlurEnabled: inactiveBlurEnabled,
+                            inactiveBlurRadius: inactiveBlurRadius,
+                            isActive: isActive
+                        ) {
                             guard direction != .returning, Date() >= suppressLineTapUntil else { return }
                             if isSelectingLines {
                                 toggleSelection(line.id)
@@ -513,41 +524,7 @@ struct LyricsView: View {
                                 triggerSelectionHaptic()
                                 player.seek(to: line.seekTime(offset: player.lyricOffset))
                             }
-                        } label: {
-                            HStack(alignment: .top, spacing: 12) {
-                                if isSelectingLines {
-                                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                                        .foregroundStyle(selected ? .white : Color.white.opacity(0.45))
-                                        .font(.title3)
-                                        .padding(.top, 2)
-                                }
-                                VStack(alignment: .leading, spacing: 6) {
-                                    primaryLyricText(line, active: active)
-                                        .font(.system(size: effectiveFontSize, weight: active ? .bold : .semibold))
-                                        .multilineTextAlignment(.leading)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                                    if let secondary = secondaryLineText(for: line), !secondary.isEmpty {
-                                        Text(secondary)
-                                            .font(.system(size: effectiveTranslationSize, weight: active ? .medium : .regular))
-                                            .foregroundStyle(active ? Color.white.opacity(0.82) : Color.white.opacity(0.32))
-                                            .multilineTextAlignment(.leading)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                    }
-                                }
-                            }
-                            .scaleEffect(active && !isSelectingLines ? 1.02 : 1.0, anchor: .leading)
-                            .opacity(active || isSelectingLines ? 1.0 : 0.42)
-                            .blur(radius: (!active && !isSelectingLines && inactiveBlurEnabled) ? inactiveBlurRadius : 0)
-                            .padding(.vertical, 4)
-                            .padding(.horizontal, isSelectingLines ? 10 : 0)
-                            .background(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .fill(selected ? Color.white.opacity(0.14) : .clear)
-                            )
-                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
                         .id(line.id)
                     }
                 }
@@ -565,58 +542,15 @@ struct LyricsView: View {
                     endPoint: .bottom
                 )
             )
-            .onChange(of: isActive) { _, active in
-                if active {
-                    withAnimation(nil) {
-                        proxy.scrollTo(player.currentLyricIndex ?? 0, anchor: .center)
-                    }
-                }
+            .background {
+                LyricsAutoScrollLeaf(
+                    proxy: proxy,
+                    isActive: isActive,
+                    isSelectingLines: isSelectingLines,
+                    isReturning: direction == .returning,
+                    onLineChange: { triggerSelectionHaptic() }
+                )
             }
-            .onChange(of: player.currentLyricIndex, initial: true) { oldIndex, newIndex in
-                guard isActive, !isSelectingLines, direction != .returning else { return }
-                if oldIndex != nil && oldIndex != newIndex {
-                    triggerSelectionHaptic()
-                }
-                withAnimation(.easeInOut(duration: 0.28)) {
-                    proxy.scrollTo(newIndex ?? 0, anchor: .center)
-                }
-            }
-        }
-    }
-
-    private func primaryLyricText(_ line: LyricLine, active: Bool) -> Text {
-        let primaryString: String
-        switch displayMode {
-        case .original, .bilingual:
-            primaryString = line.text
-        case .translation:
-            primaryString = (line.translation?.isEmpty == false) ? line.translation! : line.text
-        case .romanization:
-            primaryString = (line.romanization?.isEmpty == false) ? line.romanization! : line.text
-        }
-
-        guard active else {
-            return Text(primaryString).foregroundColor(Color.white.opacity(0.55))
-        }
-        guard (displayMode == .original || displayMode == .bilingual), !line.words.isEmpty else {
-            return Text(primaryString).foregroundColor(.white)
-        }
-        let time = player.currentTime - player.lyricOffset
-        return line.words.reduce(Text("")) { result, word in
-            let progress = word.progress(at: time)
-            let color = progress == 0 ? Color.white.opacity(0.42) : Color.white.opacity(0.45 + 0.55 * progress)
-            return result + Text(verbatim: word.text).foregroundColor(color)
-        }
-    }
-
-    private func secondaryLineText(for line: LyricLine) -> String? {
-        switch displayMode {
-        case .bilingual:
-            if let trans = line.translation, !trans.isEmpty { return trans }
-            if let roma = line.romanization, !roma.isEmpty { return roma }
-            return nil
-        case .original, .translation, .romanization:
-            return nil
         }
     }
 
@@ -624,16 +558,7 @@ struct LyricsView: View {
 
     private var bottomSection: some View {
         VStack(spacing: isCompact ? 10 : 14) {
-            MoodWaveProgressBar(
-                currentTime: player.currentTime,
-                duration: player.duration,
-                canSeek: player.canSeek,
-                accentColor: .white,
-                songId: player.currentSong?.id,
-                lyrics: player.lyrics,
-                lyricOffset: player.lyricOffset,
-                onSeek: { player.seek(to: $0) }
-            )
+            LyricsProgressBarLeaf()
 
             HStack(spacing: isCompact ? 42 : 52) {
                 Button(action: player.previous) {
@@ -680,16 +605,16 @@ struct LyricsView: View {
 
                 Spacer()
 
-                if let onShowSourceSwitch {
+                if let onShowDlnaCast {
                     Button {
-                        onShowSourceSwitch()
+                        onShowDlnaCast()
                     } label: {
-                        Image(systemName: "waveform")
+                        Image(systemName: "tv")
                             .font(.system(size: isCompact ? 17 : 19, weight: .medium))
                             .frame(width: 44, height: 40)
                             .contentShape(Rectangle())
                     }
-                    .accessibilityLabel("切换音源")
+                    .accessibilityLabel("DLNA 投屏")
 
                     Spacer()
                 }
@@ -830,5 +755,585 @@ struct LyricsView: View {
         guard hapticsEnabled else { return }
         let generator = UISelectionFeedbackGenerator()
         generator.selectionChanged()
+    }
+}
+
+/// 自动滚动叶视图：观察 progress.currentLyricIndex 做 scrollTo + 触感，
+/// LyricsView 本体不读进度。行为与原 onChange 对一致（initial 触发一次）。
+@MainActor
+private struct LyricsAutoScrollLeaf: View {
+    let proxy: ScrollViewProxy
+    let isActive: Bool
+    let isSelectingLines: Bool
+    let isReturning: Bool
+    let onLineChange: () -> Void
+    @EnvironmentObject private var progress: PlaybackProgress
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onChange(of: isActive) { _, active in
+                if active {
+                    withAnimation(nil) {
+                        proxy.scrollTo(progress.currentLyricIndex ?? 0, anchor: .center)
+                    }
+                }
+            }
+            .onChange(of: progress.currentLyricIndex, initial: true) { oldIndex, newIndex in
+                guard isActive, !isSelectingLines, !isReturning else { return }
+                if oldIndex != nil && oldIndex != newIndex {
+                    onLineChange()
+                }
+                withAnimation(.easeInOut(duration: 0.28)) {
+                    proxy.scrollTo(newIndex ?? 0, anchor: .center)
+                }
+            }
+    }
+}
+
+/// 歌词行叶容器：观察 progress 算 active，再交给 Equatable 行视图；
+/// 2Hz tick 时 active 未变的行跳过 body 重算。
+@MainActor
+private struct LyricLineRowLeaf: View {
+    let line: LyricLine
+    let nextLineTime: Double?
+    let selected: Bool
+    let isSelectingLines: Bool
+    let displayMode: LyricDisplayMode
+    let fontSize: CGFloat
+    let translationFontSize: CGFloat
+    let inactiveBlurEnabled: Bool
+    let inactiveBlurRadius: Double
+    let isActive: Bool
+    let onTap: () -> Void
+    @EnvironmentObject private var progress: PlaybackProgress
+
+    var body: some View {
+        LyricLineRow(
+            line: line,
+            nextLineTime: nextLineTime,
+            active: progress.currentLyricIndex == line.id,
+            selected: selected,
+            isSelectingLines: isSelectingLines,
+            displayMode: displayMode,
+            fontSize: fontSize,
+            translationFontSize: translationFontSize,
+            inactiveBlurEnabled: inactiveBlurEnabled,
+            inactiveBlurRadius: inactiveBlurRadius,
+            isActive: isActive,
+            onTap: onTap
+        )
+        .equatable()
+    }
+}
+
+@MainActor
+private struct LyricLineRow: View, Equatable {
+    let line: LyricLine
+    let nextLineTime: Double?
+    let active: Bool
+    let selected: Bool
+    let isSelectingLines: Bool
+    let displayMode: LyricDisplayMode
+    let fontSize: CGFloat
+    let translationFontSize: CGFloat
+    let inactiveBlurEnabled: Bool
+    let inactiveBlurRadius: Double
+    let isActive: Bool
+    let onTap: () -> Void
+
+    static func == (lhs: LyricLineRow, rhs: LyricLineRow) -> Bool {
+        lhs.line == rhs.line
+            && lhs.nextLineTime == rhs.nextLineTime
+            && lhs.active == rhs.active
+            && lhs.selected == rhs.selected
+            && lhs.isSelectingLines == rhs.isSelectingLines
+            && lhs.displayMode == rhs.displayMode
+            && lhs.fontSize == rhs.fontSize
+            && lhs.translationFontSize == rhs.translationFontSize
+            && lhs.inactiveBlurEnabled == rhs.inactiveBlurEnabled
+            && lhs.inactiveBlurRadius == rhs.inactiveBlurRadius
+            && lhs.isActive == rhs.isActive
+    }
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(alignment: .top, spacing: 12) {
+                if isSelectingLines {
+                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(selected ? .white : Color.white.opacity(0.45))
+                        .font(.title3)
+                        .padding(.top, 2)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    if active {
+                        let useWordTimings = (displayMode == .original || displayMode == .bilingual) && !line.words.isEmpty
+                        let displayText = activeDisplayText(useWordTimings: useWordTimings)
+                        CurrentLineSweepLeaf(
+                            line: line,
+                            nextLineTime: nextLineTime,
+                            displayText: displayText,
+                            useWordTimings: useWordTimings,
+                            fontSize: fontSize,
+                            animationEnabled: isActive && !isSelectingLines
+                        )
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(displayText)
+                    } else {
+                        primaryLyricText
+                            .font(.system(size: fontSize, weight: .semibold))
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    if let secondary = secondaryLineText, !secondary.isEmpty {
+                        Text(secondary)
+                            .font(.system(size: translationFontSize, weight: active ? .medium : .regular))
+                            .foregroundStyle(active ? Color.white.opacity(0.82) : Color.white.opacity(0.32))
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }
+            .scaleEffect(active && !isSelectingLines ? 1.02 : 1.0, anchor: .leading)
+            .opacity(active || isSelectingLines ? 1.0 : 0.42)
+            .blur(radius: (!active && !isSelectingLines && inactiveBlurEnabled) ? inactiveBlurRadius : 0)
+            .padding(.vertical, 4)
+            .padding(.horizontal, isSelectingLines ? 10 : 0)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(selected ? Color.white.opacity(0.14) : .clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func activeDisplayText(useWordTimings: Bool) -> String {
+        switch displayMode {
+        case .original, .bilingual:
+            return useWordTimings ? line.words.map(\.text).joined() : line.text
+        case .translation:
+            return (line.translation?.isEmpty == false) ? line.translation! : line.text
+        case .romanization:
+            return (line.romanization?.isEmpty == false) ? line.romanization! : line.text
+        }
+    }
+
+    /// 非当前行文本（当前行由 CurrentLineSweepLeaf 扫光渲染，不读 currentTime）。
+    private var primaryLyricText: Text {
+        let primaryString: String
+        switch displayMode {
+        case .original, .bilingual:
+            primaryString = line.text
+        case .translation:
+            primaryString = (line.translation?.isEmpty == false) ? line.translation! : line.text
+        case .romanization:
+            primaryString = (line.romanization?.isEmpty == false) ? line.romanization! : line.text
+        }
+        return Text(primaryString).foregroundColor(Color.white.opacity(0.55))
+    }
+
+    private var secondaryLineText: String? {
+        switch displayMode {
+        case .bilingual:
+            if let trans = line.translation, !trans.isEmpty { return trans }
+            if let roma = line.romanization, !roma.isEmpty { return roma }
+            return nil
+        case .original, .translation, .romanization:
+            return nil
+        }
+    }
+}
+
+// MARK: - Current Line Sweep Rendering
+
+/// 当前行扫光叶容器：歌词页内扫光的唯一 currentTime 读取点（观察 progress），
+/// 只把值参数传给扫光视图。
+@MainActor
+private struct CurrentLineSweepLeaf: View {
+    let line: LyricLine
+    let nextLineTime: Double?
+    let displayText: String
+    let useWordTimings: Bool
+    let fontSize: CGFloat
+    let animationEnabled: Bool
+
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var progress: PlaybackProgress
+
+    var body: some View {
+        SweepingLyricLineView(
+            line: line,
+            nextLineTime: nextLineTime,
+            displayText: displayText,
+            useWordTimings: useWordTimings,
+            fontSize: fontSize,
+            animationEnabled: animationEnabled,
+            isPlaying: player.isPlaying,
+            // Renderer plays at 1x while casting; sweep must not run at
+            // the local playback rate.
+            playbackRate: player.displayPlaybackRate,
+            reportedTime: progress.currentTime,
+            duration: progress.duration,
+            lyricOffset: player.lyricOffset,
+            songID: player.currentSong?.id
+        )
+    }
+}
+
+/// 歌词页进度条叶视图：观察 progress，避免 LyricsView 本体随 2Hz 进度失效。
+@MainActor
+private struct LyricsProgressBarLeaf: View {
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var progress: PlaybackProgress
+
+    var body: some View {
+        MoodWaveProgressBar(
+            currentTime: progress.currentTime,
+            duration: progress.duration,
+            canSeek: player.canSeek,
+            accentColor: .white,
+            songId: player.currentSong?.id,
+            lyrics: player.lyrics,
+            lyricOffset: player.lyricOffset,
+            onSeek: { player.seek(to: $0) }
+        )
+    }
+}
+
+/// 当前歌词行逐字扫光视图：只接收值参数（不观察 player、不向共享对象发布状态），
+/// 仅对当前行开启 30fps TimelineView 本地插值；暂停/非激活/减弱动态效果时静止。
+@MainActor
+private struct SweepingLyricLineView: View {
+    let line: LyricLine
+    let nextLineTime: Double?
+    let displayText: String
+    let useWordTimings: Bool
+    let fontSize: CGFloat
+    let animationEnabled: Bool
+    let isPlaying: Bool
+    let playbackRate: Double
+    /// player 上报的 currentTime（2Hz），仅作锚点校准，不驱动逐帧渲染。
+    let reportedTime: Double
+    let duration: Double
+    let lyricOffset: Double
+    let songID: String?
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+
+    @State private var anchorPlayerTime: Double = 0
+    @State private var anchorWallTime: Double = CACurrentMediaTime()
+    @State private var anchorRate: Double = 1.0
+
+    private var animating: Bool {
+        animationEnabled && isPlaying && !reduceMotion && scenePhase == .active
+    }
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !animating)) { _ in
+            let revealed = revealedUTF16Units()
+            let totalUnits = Double((displayText as NSString).length)
+            let fraction = totalUnits > 0 ? min(1, max(0, revealed / totalUnits)) : 1
+            // Feather tapers to 0 as the line completes so a fully sung
+            // line is uniformly solid instead of trailing a soft edge.
+            let baseFeather: CGFloat = useWordTimings ? 1.5 : 12.0
+            let feather = fraction >= 1 ? 0 : baseFeather * CGFloat(min(1, (1 - fraction) * 20))
+            SweepTextView(
+                text: displayText,
+                fontSize: fontSize,
+                revealedUnits: revealed,
+                feather: feather
+            )
+        }
+        .onAppear {
+            reanchor()
+        }
+        .onChange(of: reportedTime) { _, newTime in
+            if !isPlaying {
+                reanchor()
+                return
+            }
+            let predicted = anchorPlayerTime + (CACurrentMediaTime() - anchorWallTime) * anchorRate
+            if abs(predicted - newTime) > 0.22 {
+                reanchor()
+            }
+        }
+        .onChange(of: isPlaying) { _, _ in
+            reanchor()
+        }
+        .onChange(of: playbackRate) { _, _ in
+            reanchor()
+        }
+        .onChange(of: songID) { _, _ in
+            reanchor()
+        }
+        .onChange(of: lyricOffset) { _, _ in
+            reanchor()
+        }
+    }
+
+    private func reanchor() {
+        anchorPlayerTime = reportedTime
+        anchorWallTime = CACurrentMediaTime()
+        anchorRate = playbackRate
+    }
+
+    private func revealedUTF16Units() -> Double {
+        var t: Double
+        if animating {
+            t = anchorPlayerTime + (CACurrentMediaTime() - anchorWallTime) * anchorRate
+            t = min(t, reportedTime + 0.6)
+        } else {
+            t = reportedTime
+        }
+        t = max(0, t)
+        if duration > 0 {
+            t = min(t, duration)
+        }
+
+        let lyricTime = t - lyricOffset
+        if useWordTimings {
+            var revealed: Double = 0
+            for word in line.words {
+                let len = Double((word.text as NSString).length)
+                revealed += len * word.progress(at: lyricTime)
+            }
+            return revealed
+        } else {
+            let totalUnits = Double((displayText as NSString).length)
+            // Prefer the line's own endTime (sweep completes when the line
+            // actually ends, not stretched across the gap to the next line);
+            // cap at nextLineTime so an overlapping endTime cannot leave
+            // the sweep unfinished when the next line takes over.
+            let ownEnd = line.endTime.flatMap { $0.isFinite && $0 > line.time ? $0 : nil }
+            var lineEnd = ownEnd.map { min($0, nextLineTime ?? $0) }
+                ?? nextLineTime ?? max(
+                    line.time + 0.1,
+                    duration > 0 ? (duration - lyricOffset) : (line.time + 5.0)
+                )
+            if lineEnd <= line.time {
+                lineEnd = line.time + 5.0
+            }
+            let rawFraction = (lyricTime - line.time) / (lineEnd - line.time)
+            let fraction = min(max(rawFraction, 0), 1)
+            return fraction * totalUnits
+        }
+    }
+}
+
+private struct SweepTextView: UIViewRepresentable {
+    let text: String
+    let fontSize: CGFloat
+    let revealedUnits: Double
+    let feather: CGFloat
+
+    func makeUIView(context: Context) -> SweepTextUIView {
+        let view = SweepTextUIView()
+        view.configure(text: text, fontSize: fontSize, revealedUnits: revealedUnits, feather: feather)
+        return view
+    }
+
+    func updateUIView(_ uiView: SweepTextUIView, context: Context) {
+        uiView.configure(text: text, fontSize: fontSize, revealedUnits: revealedUnits, feather: feather)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: SweepTextUIView, context: Context) -> CGSize? {
+        let width = proposal.width ?? 0
+        if width <= 0 {
+            return CGSize(width: 0, height: ceil(fontSize * 1.3))
+        }
+        let height = uiView.measuredHeight(forWidth: width)
+        return CGSize(width: width, height: height)
+    }
+}
+
+/// CoreText 逐字扫光渲染视图：底色暗白 + 按视觉行裁剪的亮白叠层与边缘羽化。
+private final class SweepTextUIView: UIView {
+    private struct LayoutKey: Equatable {
+        let text: String
+        let width: CGFloat
+        let fontSize: CGFloat
+    }
+
+    private var text: String = ""
+    private var fontSize: CGFloat = 24
+    private var revealedUnits: Double = 0
+    private var feather: CGFloat = 1.5
+
+    private var cachedKey: LayoutKey?
+    private var cachedFrame: CTFrame?
+    private var cachedLines: [CTLine] = []
+    private var cachedOrigins: [CGPoint] = []
+    private var cachedHeight: CGFloat = 0
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        isOpaque = false
+        backgroundColor = .clear
+        contentMode = .redraw
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(text: String, fontSize: CGFloat, revealedUnits: Double, feather: CGFloat) {
+        let layoutChanged = (self.text != text) || (self.fontSize != fontSize)
+        let visualChanged = abs(self.revealedUnits - revealedUnits) > 0.001 || abs(self.feather - feather) > 0.001
+
+        self.text = text
+        self.fontSize = fontSize
+        self.revealedUnits = revealedUnits
+        self.feather = feather
+
+        if layoutChanged {
+            cachedKey = nil
+            cachedFrame = nil
+            cachedLines = []
+            cachedOrigins = []
+            cachedHeight = 0
+            invalidateIntrinsicContentSize()
+            setNeedsDisplay()
+        } else if visualChanged {
+            setNeedsDisplay()
+        }
+    }
+
+    func measuredHeight(forWidth width: CGFloat) -> CGFloat {
+        ensureLayout(forWidth: width)
+        return cachedHeight
+    }
+
+    private func ensureLayout(forWidth width: CGFloat) {
+        guard width > 0 else { return }
+        let key = LayoutKey(text: text, width: width, fontSize: fontSize)
+        if cachedKey == key, cachedFrame != nil {
+            return
+        }
+
+        let font = UIFont.systemFont(ofSize: fontSize, weight: .bold)
+        let paragraphStyle = NSMutableParagraphStyle()
+        paragraphStyle.alignment = .left
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: UIColor.white,
+            .paragraphStyle: paragraphStyle
+        ]
+        let attrString = NSAttributedString(string: text, attributes: attributes)
+        let framesetter = CTFramesetterCreateWithAttributedString(attrString as CFAttributedString)
+        let suggested = CTFramesetterSuggestFrameSizeWithConstraints(
+            framesetter,
+            CFRange(location: 0, length: 0),
+            nil,
+            CGSize(width: width, height: .greatestFiniteMagnitude),
+            nil
+        )
+        let height = suggested.height > 0 ? ceil(suggested.height) : ceil(fontSize * 1.3)
+        let path = CGPath(rect: CGRect(x: 0, y: 0, width: width, height: height), transform: nil)
+        let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: 0, length: 0), path, nil)
+        let cfLines = CTFrameGetLines(frame)
+        let lines: [CTLine] = (0..<CFArrayGetCount(cfLines)).compactMap { index in
+            guard let pointer = CFArrayGetValueAtIndex(cfLines, index) else { return nil }
+            return Unmanaged<CTLine>.fromOpaque(pointer).takeUnretainedValue()
+        }
+        var origins = Array(repeating: CGPoint.zero, count: lines.count)
+        if !lines.isEmpty {
+            CTFrameGetLineOrigins(frame, CFRange(location: 0, length: 0), &origins)
+        }
+
+        cachedKey = key
+        cachedFrame = frame
+        cachedLines = lines
+        cachedOrigins = origins
+        cachedHeight = height
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard bounds.width > 0, bounds.height > 0, let ctx = UIGraphicsGetCurrentContext() else { return }
+        ensureLayout(forWidth: bounds.width)
+        guard let frame = cachedFrame else { return }
+
+        ctx.saveGState()
+        ctx.translateBy(x: 0, y: cachedHeight)
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.textMatrix = .identity
+
+        // 1. 暗色底层文本
+        ctx.saveGState()
+        ctx.setAlpha(0.42)
+        CTFrameDraw(frame, ctx)
+        ctx.restoreGState()
+
+        // 2. 按视觉行计算亮色裁剪区域与羽化区域
+        var solidRects: [CGRect] = []
+        var featherRects: [CGRect] = []
+
+        for (index, line) in cachedLines.enumerated() {
+            let range = CTLineGetStringRange(line)
+            let lineStart = Double(range.location)
+            let lineEndUnit = Double(range.location + range.length)
+            if revealedUnits <= lineStart { continue }
+
+            let localReveal = min(revealedUnits, lineEndUnit)
+            let lo = max(range.location, min(range.location + range.length, Int(floor(localReveal))))
+            let hi = max(range.location, min(range.location + range.length, Int(ceil(localReveal))))
+            let xLo = CTLineGetOffsetForStringIndex(line, lo, nil)
+            let xHi = (hi == lo) ? xLo : CTLineGetOffsetForStringIndex(line, hi, nil)
+            let revealX = cachedOrigins[index].x + xLo + (xHi - xLo) * CGFloat(localReveal - Double(lo))
+
+            var ascent: CGFloat = 0
+            var descent: CGFloat = 0
+            var leading: CGFloat = 0
+            CTLineGetTypographicBounds(line, &ascent, &descent, &leading)
+            let lineY = cachedOrigins[index].y - descent
+            let lineHeight = ascent + descent
+            guard lineHeight > 0 else { continue }
+
+            let originX = cachedOrigins[index].x
+            let solidEndX = max(originX, revealX - feather)
+            if solidEndX > originX {
+                solidRects.append(CGRect(x: originX, y: lineY, width: solidEndX - originX, height: lineHeight))
+            }
+            if feather > 0.5 && revealX > solidEndX {
+                featherRects.append(CGRect(x: solidEndX, y: lineY, width: revealX - solidEndX, height: lineHeight))
+            }
+        }
+
+        // 3. 亮色实心部分
+        if !solidRects.isEmpty {
+            ctx.saveGState()
+            ctx.clip(to: solidRects)
+            ctx.setAlpha(1.0)
+            CTFrameDraw(frame, ctx)
+            ctx.restoreGState()
+        }
+
+        // 4. 扫光边缘羽化条带
+        if feather > 0.5 && !featherRects.isEmpty {
+            let stripCount = 6
+            for s in 0..<stripCount {
+                let stripRects = featherRects.map { r -> CGRect in
+                    let sliceWidth = r.width / CGFloat(stripCount)
+                    return CGRect(
+                        x: r.minX + sliceWidth * CGFloat(s),
+                        y: r.minY,
+                        width: sliceWidth,
+                        height: r.height
+                    )
+                }
+                let alpha = CGFloat(1.0 - (Double(s) + 0.5) / Double(stripCount))
+                ctx.saveGState()
+                ctx.clip(to: stripRects)
+                ctx.setAlpha(alpha)
+                CTFrameDraw(frame, ctx)
+                ctx.restoreGState()
+            }
+        }
+
+        ctx.restoreGState()
     }
 }

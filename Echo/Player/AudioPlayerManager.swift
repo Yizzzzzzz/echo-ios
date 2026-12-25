@@ -39,14 +39,41 @@ enum PlayMode: String, CaseIterable {
     }
 }
 
+/// 高频播放进度（2Hz tick）独立发布，避免 currentTime 变化使所有观察
+/// AudioPlayerManager 的视图（歌单行、Tab 根等）全局失效。
+/// 只有进度条/扫光/当前行等叶视图观察此对象。
+@MainActor
+final class PlaybackProgress: ObservableObject {
+    @Published private(set) var currentTime: TimeInterval = 0
+    @Published private(set) var duration: TimeInterval = 0
+    @Published private(set) var currentLyricIndex: Int?
+
+    fileprivate func update(currentTime: TimeInterval) {
+        if self.currentTime != currentTime { self.currentTime = currentTime }
+    }
+    fileprivate func update(duration: TimeInterval) {
+        if self.duration != duration { self.duration = duration }
+    }
+    fileprivate func update(currentLyricIndex: Int?) {
+        if self.currentLyricIndex != currentLyricIndex { self.currentLyricIndex = currentLyricIndex }
+    }
+}
+
 @MainActor
 final class AudioPlayerManager: ObservableObject {
+    /// 高频进度发布通道，App 根部以 environmentObject 注入叶视图。
+    let progress = PlaybackProgress()
     @Published private(set) var queue: [Song] = []
     @Published private(set) var currentIndex: Int?
     @Published private(set) var isPlaying: Bool = false
     @Published private(set) var isLoading: Bool = false
-    @Published private(set) var currentTime: TimeInterval = 0
-    @Published private(set) var duration: TimeInterval = 0
+    /// 非发布存储：逻辑/LT/NowPlaying/checkpoint 读此值；视图读 progress。
+    private(set) var currentTime: TimeInterval = 0 {
+        didSet { progress.update(currentTime: currentTime) }
+    }
+    private(set) var duration: TimeInterval = 0 {
+        didSet { progress.update(duration: duration) }
+    }
     @Published private(set) var resolvedSourceName: String?
     @Published private(set) var errorMessage: String?
     @Published private(set) var playbackAlertMessage: String?
@@ -77,6 +104,20 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     private var playingAudio: ResolvedAudio?
+    /// DLNA 投屏读取当前已解析音频（原样转发用）。
+    var currentResolvedAudio: ResolvedAudio? { playingAudio }
+    /// Load generation of the current song. DLNA auto-next waits on this
+    /// (not songID) so repeat-one / same-song replays are detected too.
+    var loadGeneration: UUID { generation }
+    /// Local playback intent, unaffected by the cast display state below.
+    var wantsLocalPlayback: Bool { wantsPlayback }
+    /// True while DLNA casting drives the displayed position/state. The
+    /// local AVPlayer stays paused; isPlaying/currentTime/duration mirror
+    /// the renderer (fed by DlnaCastManager polling) so the player UI,
+    /// lyrics sweep and Now Playing follow the TV/speaker, not the phone.
+    private(set) var isCastDisplayActive = false
+    /// Rate for display interpolation: the renderer always plays at 1x.
+    var displayPlaybackRate: Double { isCastDisplayActive ? 1.0 : Double(playbackRate) }
     private var attempts = PlaybackAttempts()
     private var localOnly = false
     private var initiatedByUser = true
@@ -136,7 +177,9 @@ final class AudioPlayerManager: ObservableObject {
     private var timerObservation: AnyCancellable?
 
     @Published private(set) var lyrics: [LyricLine] = []
-    @Published private(set) var currentLyricIndex: Int?
+    private(set) var currentLyricIndex: Int? {
+        didSet { progress.update(currentLyricIndex: currentLyricIndex) }
+    }
 
     var currentSong: Song? {
         guard let idx = currentIndex, queue.indices.contains(idx) else { return nil }
@@ -153,7 +196,12 @@ final class AudioPlayerManager: ObservableObject {
     private var recorded = false
     private var backgroundID = UIBackgroundTaskIdentifier.invalid
     private var generation = UUID()
-    var canSeek: Bool { pendingPosition == nil && player.currentItem?.status == .readyToPlay && duration > 0 }
+    var canSeek: Bool {
+        // While casting, seek routes to the renderer and does not need a
+        // ready local item.
+        if DlnaCastManager.shared.isCasting { return duration > 0 }
+        return pendingPosition == nil && player.currentItem?.status == .readyToPlay && duration > 0
+    }
     private var loadTask: Task<Void, Never>?
     private var prefetchTask: Task<Void, Never>?
     private var lyricsTask: Task<Void, Never>?
@@ -179,6 +227,8 @@ final class AudioPlayerManager: ObservableObject {
             currentIndex = saved.index
             currentTime = saved.time
             duration = currentSong?.duration ?? 0
+            progress.update(currentTime: currentTime)
+            progress.update(duration: duration)
             loadOffset()
         }
         NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
@@ -305,7 +355,13 @@ final class AudioPlayerManager: ObservableObject {
             currentIndex = queue.count - 1
         }
         store.saveQueue(queue)
-        startCurrentSong()
+        if DlnaCastManager.shared.isCasting {
+            // Resolve without local playback (no double audio), then cast.
+            startCurrentSong(autoplay: false)
+            DlnaCastManager.shared.castResolvedCurrentSong(targetGeneration: generation)
+        } else {
+            startCurrentSong()
+        }
     }
 
     /// 007 私人FM连续播放模式：入队播放，播到末尾自动续拉
@@ -319,7 +375,12 @@ final class AudioPlayerManager: ObservableObject {
         privateFMFetcher = fetchMore
         playMode = .sequence
         store.saveQueue(queue)
-        startCurrentSong()
+        if DlnaCastManager.shared.isCasting {
+            startCurrentSong(autoplay: false)
+            DlnaCastManager.shared.castResolvedCurrentSong(targetGeneration: generation)
+        } else {
+            startCurrentSong()
+        }
         if queue.count <= 2 {
             refillPrivateFMIfNeeded(autoplayNext: false)
         }
@@ -344,7 +405,12 @@ final class AudioPlayerManager: ObservableObject {
             self.store.saveQueue(self.queue)
             if autoplayNext, previousEnd < self.queue.count {
                 self.currentIndex = previousEnd
-                self.startCurrentSong(userInitiated: false)
+                if DlnaCastManager.shared.isCasting {
+                    self.startCurrentSong(autoplay: false, userInitiated: false)
+                    DlnaCastManager.shared.castResolvedCurrentSong(targetGeneration: self.generation)
+                } else {
+                    self.startCurrentSong(userInitiated: false)
+                }
             }
         }
     }
@@ -381,6 +447,10 @@ final class AudioPlayerManager: ObservableObject {
     func togglePlayPause() {
         guard currentSong != nil else { return }
         EchoHaptics.impact(.light)
+        if DlnaCastManager.shared.isCasting {
+            Task { await DlnaCastManager.shared.togglePlayPause() }
+            return
+        }
         if wantsPlayback {
             pause()
         } else {
@@ -388,15 +458,41 @@ final class AudioPlayerManager: ObservableObject {
         }
     }
 
+    /// Pauses playback; while casting this pauses the renderer, not the
+    /// (already paused) local player. Internal local-only paths use
+    /// pauseLocal() so interruptions/failures never pause the TV.
     func pause() {
+        if DlnaCastManager.shared.isCasting {
+            Task { await DlnaCastManager.shared.pauseRemote() }
+            return
+        }
+        pauseLocal()
+    }
+
+    func pauseLocal() {
         wantsPlayback = false
         player.pause()
         endBackgroundTime()
+        if isCastDisplayActive {
+            // Keep mirroring the renderer; syncPlayback would overwrite the
+            // displayed state with the paused local player's.
+            checkpoint()
+            return
+        }
         syncPlayback()
         checkpoint()
     }
 
+    /// Resumes playback; while casting this resumes the renderer.
     func resume() {
+        if DlnaCastManager.shared.isCasting {
+            Task { await DlnaCastManager.shared.playRemote() }
+            return
+        }
+        resumeLocal()
+    }
+
+    func resumeLocal() {
         guard currentSong != nil else { return }
         wantsPlayback = true
         guard !interrupted, !checkDeadline(), pendingPosition == nil else { return }
@@ -441,59 +537,257 @@ final class AudioPlayerManager: ObservableObject {
     func replayCurrentSong(bypassCache: Bool = true, preservePosition: Bool = false) {
         guard currentSong != nil else { return }
         let targetPosition = preservePosition ? max(0, currentTime) : 0
+        if DlnaCastManager.shared.isCasting {
+            // Re-cast the already-resolved stream; bypassCache has no
+            // renderer-side meaning and is intentionally ignored here.
+            Task { await DlnaCastManager.shared.recastCurrent(startPosition: targetPosition) }
+            return
+        }
         startCurrentSong(autoplay: true, position: targetPosition, bypassCache: bypassCache)
     }
 
     func next() {
         EchoHaptics.impact(.light)
+        if DlnaCastManager.shared.isCasting {
+            Task { await DlnaCastManager.shared.castNext() }
+            return
+        }
         advance(natural: false)
     }
 
-    private func advance(natural: Bool) {
-        guard let current = currentIndex, let song = currentSong else { return }
+    /// Moves to the successor. With autoplay:false the next song only
+    /// resolves (local player stays paused) — the DLNA auto-next path.
+    /// Returns true when a successor was started or an FM refill that will
+    /// start one is in flight; false at queue end.
+    @discardableResult
+    private func advance(natural: Bool, autoplay: Bool = true) -> Bool {
+        guard let current = currentIndex, let song = currentSong else { return false }
         let excluded = excludedDislikedIds
         let mode: PlayMode = !natural && playMode == .sequence ? .repeatAll : playMode
         guard let index = playbackSuccessor(in: queue, current: current, mode: mode, excluding: excluded) else {
             if isPrivateFMActive {
                 refillPrivateFMIfNeeded(autoplayNext: true)
-                return
+                return true
             }
             if natural { finishPaused() }
-            return
+            return false
         }
         if playMode == .shuffle { history.remember(song.id) }
         currentIndex = index
-        startCurrentSong(userInitiated: !natural)
+        startCurrentSong(autoplay: autoplay, userInitiated: !natural)
         if isPrivateFMActive && index >= queue.count - 2 {
             refillPrivateFMIfNeeded(autoplayNext: false)
         }
+        return true
     }
 
     private func finishPaused() {
-        pause()
-        seek(to: 0)
+        pauseLocal()
+        seekLocal(to: 0)
+        if isCastDisplayActive {
+            isPlaying = false
+            updateNowPlayingPlaybackState()
+        }
     }
 
     func previous() {
-        guard let current = currentIndex, let song = currentSong else { return }
         EchoHaptics.impact(.light)
+        if DlnaCastManager.shared.isCasting {
+            Task { await DlnaCastManager.shared.castPrevious() }
+            return
+        }
+        retreat(autoplay: true)
+    }
+
+    @discardableResult
+    private func retreat(autoplay: Bool) -> Bool {
+        guard let current = currentIndex, let song = currentSong else { return false }
         let excluded = excludedDislikedIds
         if playMode == .shuffle, let index = history.previous(in: queue, current: song.id, excluding: excluded) {
             currentIndex = index
-            startCurrentSong()
-            return
+            startCurrentSong(autoplay: autoplay)
+            return true
         }
         for distance in 1...queue.count {
             let index = (current + queue.count - distance) % queue.count
             if !excluded.contains(queue[index].id) {
                 currentIndex = index
-                startCurrentSong()
-                return
+                startCurrentSong(autoplay: autoplay)
+                return true
             }
+        }
+        return false
+    }
+
+    // MARK: - DLNA cast integration
+
+    /// Outcome of a renderer track-end, mirroring the local
+    /// AVPlayerItemDidPlayToEndTime logic (sleep timer, repeat-one,
+    /// queue end) but resolving the next song without local playback.
+    enum CastAdvanceOutcome {
+        /// Repeat-one: re-cast the same resolved stream from 0.
+        case recastCurrent
+        /// A successor is resolving; wait for this exact load generation.
+        case resolvingTarget(UUID)
+        /// FM refill pending; wait for any generation after this one.
+        case resolvingAfter(UUID)
+        /// Queue ended / sleep timer fired: casting should stop.
+        case finished
+    }
+
+    func advanceAfterCastTrackEnd() -> CastAdvanceOutcome {
+        if checkDeadline() { return .finished }
+        if let timer = sleepTimer {
+            switch timer {
+            case .tracks:
+                sleepTimer = timer.afterNaturalEnd
+                if sleepTimer == nil {
+                    finishPaused()
+                    return .finished
+                }
+            case .endOfQueue:
+                let excluded = excludedDislikedIds
+                if playMode == .shuffle {
+                    let remaining = (endOfQueueRemainingInShuffle ?? max(1, queue.filter { !excluded.contains($0.id) }.count)) - 1
+                    if remaining <= 0 {
+                        setSleepTimer(nil)
+                        finishPaused()
+                        return .finished
+                    }
+                    endOfQueueRemainingInShuffle = remaining
+                } else {
+                    let hasNextInQueue = currentIndex.flatMap { current in
+                        playbackSuccessor(in: queue, current: current, mode: .sequence, excluding: excluded)
+                    } != nil
+                    if !hasNextInQueue {
+                        setSleepTimer(nil)
+                        finishPaused()
+                        return .finished
+                    }
+                }
+            case .deadline:
+                break
+            }
+        }
+        if playMode == .repeatOne, let song = currentSong,
+           (!EchoPlayerStorageKeys.isSkipDislikedEnabled || libraryStore?.isDisliked(song) != true) {
+            return .recastCurrent
+        }
+        let before = generation
+        guard advance(natural: true, autoplay: false) else { return .finished }
+        return generation == before ? .resolvingAfter(before) : .resolvingTarget(generation)
+    }
+
+    /// Manual next while casting: successor resolves, local stays paused.
+    func advanceManuallyForCast() -> CastAdvanceOutcome {
+        let before = generation
+        guard advance(natural: false, autoplay: false) else { return .finished }
+        return generation == before ? .resolvingAfter(before) : .resolvingTarget(generation)
+    }
+
+    /// Manual previous while casting: predecessor resolves, local paused.
+    func retreatForCast() -> CastAdvanceOutcome {
+        guard retreat(autoplay: false) else { return .finished }
+        return .resolvingTarget(generation)
+    }
+
+    /// Pauses the local player before the renderer starts (no double
+    /// audio), preserving the cast display state during a re-cast.
+    func pauseLocalForCast() {
+        pauseLocal()
+    }
+
+    /// Starts mirroring renderer state in the player UI.
+    func beginCastDisplay(position: TimeInterval, duration: TimeInterval, playing: Bool) {
+        isCastDisplayActive = true
+        isLoading = false
+        if duration > 0, duration.isFinite { self.duration = duration }
+        if position.isFinite { currentTime = max(0, position) }
+        updateCurrentLyricIndex(for: currentTime)
+        setCastDisplayPlaying(playing)
+        if !recorded, let song = currentSong {
+            recorded = true
+            libraryStore?.recordPlayed(song)
+            prefetchNextSongIfNeeded()
+        }
+        updateNowPlayingPlaybackState()
+    }
+
+    /// Renderer poll feed: position/duration/state without touching the
+    /// local AVPlayer. Lyrics sweep follows via progress.currentTime.
+    func updateCastDisplay(position: TimeInterval, duration: TimeInterval, playing: Bool) {
+        guard isCastDisplayActive else { return }
+        if duration > 0, duration.isFinite, self.duration != duration {
+            self.duration = duration
+        }
+        if position.isFinite, abs(position - currentTime) >= 0.2 {
+            currentTime = max(0, position)
+            if abs(position - checkpointTime) >= 30 { checkpoint() }
+        }
+        updateCurrentLyricIndex(for: currentTime)
+        setCastDisplayPlaying(playing)
+        updateNowPlayingPlaybackState()
+    }
+
+    private func setCastDisplayPlaying(_ playing: Bool) {
+        if isPlaying != playing { isPlaying = playing }
+        if playing, playSessionStartedAt == nil {
+            playSessionStartedAt = Date()
+            playSessionSongId = currentSong?.id
+        } else if !playing {
+            flushPlaySessionDuration()
         }
     }
 
+    func endCastDisplay() {
+        guard isCastDisplayActive else { return }
+        isCastDisplayActive = false
+        isLoading = false
+        setCastDisplayPlaying(false)
+        updateNowPlayingPlaybackState()
+    }
+
+    /// Resumes local playback at the renderer position after stopCast.
+    /// Handles a not-yet-ready local item (song resolved for casting only)
+    /// via the pending-position path instead of playing from 0.
+    func resumeLocalAfterCast(position: TimeInterval) {
+        endCastDisplay()
+        let target = position.isFinite ? max(0, position) : 0
+        if canSeek {
+            seekLocal(to: target)
+            resumeLocal()
+        } else if player.currentItem != nil {
+            pendingPosition = target
+            currentTime = target
+            wantsPlayback = true
+            isLoading = true
+            // If the item is already ready the status observer will not
+            // fire again; nudge it through the normal resume path, which
+            // waits on pendingPosition. A still-loading item seeks on ready.
+            if player.currentItem?.status == .readyToPlay {
+                pendingPosition = nil
+                // Direct seek: seekLocal's canSeek also requires a known
+                // duration, which a cast-only resolve may not have yet.
+                player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
+                            toleranceBefore: .zero, toleranceAfter: .zero)
+                resumeLocal()
+            }
+        } else {
+            startCurrentSong(autoplay: true, position: target)
+        }
+    }
+
+    /// Seeks; while casting this seeks the renderer.
     func seek(to time: TimeInterval) {
+        if DlnaCastManager.shared.isCasting {
+            guard time.isFinite else { return }
+            Task { await DlnaCastManager.shared.seek(to: time) }
+            return
+        }
+        seekLocal(to: time)
+    }
+
+    func seekLocal(to time: TimeInterval) {
         guard canSeek, time.isFinite else { return }
         let clamped = max(0, min(time, max(duration, 0)))
         let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
@@ -530,7 +824,12 @@ final class AudioPlayerManager: ObservableObject {
                 return
             }
             currentIndex = index
-            startCurrentSong(autoplay: wantsPlayback, userInitiated: wantsPlayback)
+            if DlnaCastManager.shared.isCasting {
+                startCurrentSong(autoplay: false, userInitiated: false)
+                DlnaCastManager.shared.castResolvedCurrentSong(targetGeneration: generation)
+            } else {
+                startCurrentSong(autoplay: wantsPlayback, userInitiated: wantsPlayback)
+            }
         }
     }
 
@@ -556,13 +855,17 @@ final class AudioPlayerManager: ObservableObject {
         activeResourceLoader = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
-        isPlaying = false
+        if !isCastDisplayActive { isPlaying = false }
         isLoading = false
         recorded = false
         errorMessage = nil
     }
 
     func stop() {
+        if DlnaCastManager.shared.isCasting {
+            Task { await DlnaCastManager.shared.stopCast(resumeLocal: false) }
+        }
+        endCastDisplay()
         setSleepTimer(nil)
         isPrivateFMActive = false
         privateFMFetcher = nil
@@ -646,7 +949,7 @@ final class AudioPlayerManager: ObservableObject {
                 self.resolvedSourceName = audio.sourceName
                 self.player.replaceCurrentItem(with: item)
                 self.observeItem(item)
-                if self.wantsPlayback && self.pendingPosition == nil { self.resume() }
+                if self.wantsPlayback && self.pendingPosition == nil { self.resumeLocal() }
             } catch {
                 guard !Task.isCancelled, let self, self.generation == token else { return }
                 self.fail(error, isResolutionFailure: true, userInitiated: self.initiatedByUser)
@@ -758,7 +1061,7 @@ final class AudioPlayerManager: ObservableObject {
             level: .error,
             category: "Player"
         )
-        pause()
+        pauseLocal()
         pendingPosition = nil
         loadTask = nil
         playingAudio = nil
@@ -778,7 +1081,9 @@ final class AudioPlayerManager: ObservableObject {
         if decision.shouldPromptImportSource && userInitiated {
             playbackAlertMessage = decision.errorMessage
         }
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if !isCastDisplayActive {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
         updateNowPlayingPlaybackState()
     }
 
@@ -881,9 +1186,11 @@ final class AudioPlayerManager: ObservableObject {
                     self.interrupted = false
                     let flags = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
                     if self.wantsPlayback && AVAudioSession.InterruptionOptions(rawValue: flags).contains(.shouldResume) {
-                        self.resume()
-                    } else {
-                        self.pause()
+                        self.resumeLocal()
+                    } else if !self.isCastDisplayActive {
+                        // While casting an interruption must not pause the
+                        // renderer; DlnaCastManager restarts its keep-alive.
+                        self.pauseLocal()
                     }
                 }
             }
@@ -893,13 +1200,17 @@ final class AudioPlayerManager: ObservableObject {
             .sink { [weak self] note in
                 if let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
                    AVAudioSession.RouteChangeReason(rawValue: raw) == .oldDeviceUnavailable {
-                    self?.pause()
+                    // Headphones unplugged: pause local only, never the TV.
+                    self?.pauseLocal()
                 }
             }
             .store(in: &observations)
     }
 
     private func syncPlayback() {
+        // While casting the display mirrors the renderer; the paused local
+        // player's state must not overwrite it.
+        guard !isCastDisplayActive else { return }
         let wasPlaying = isPlaying
         let playing = wantsPlayback && !interrupted && player.timeControlStatus == .playing
         let loading = wantsPlayback && !interrupted && !playing
@@ -937,11 +1248,12 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     private func readTime() {
+        guard !isCastDisplayActive else { return }
         guard pendingPosition == nil, let item = player.currentItem, item.status == .readyToPlay else { return }
         let seconds = item.currentTime().seconds
         if seconds.isFinite && seconds >= 0 {
             if abs(seconds - currentTime) >= 0.2 { currentTime = seconds }
-            if abs(seconds - checkpointTime) >= 5 { checkpoint() }
+            if abs(seconds - checkpointTime) >= 30 { checkpoint() }
             updateCurrentLyricIndex(for: seconds)
         }
         let length = item.duration.seconds
@@ -972,7 +1284,7 @@ final class AudioPlayerManager: ObservableObject {
                             guard let self, let item, self.player.currentItem === item else { return }
                             self.pendingPosition = nil
                             self.syncPlayback()
-                            if self.wantsPlayback { self.resume() }
+                            if self.wantsPlayback { self.resumeLocal() }
                         }
                     }
                 } else { self.syncPlayback() }
@@ -992,7 +1304,7 @@ final class AudioPlayerManager: ObservableObject {
             .sink { [weak self, weak item] _ in
                 guard let self, let item, self.player.currentItem === item,
                       self.wantsPlayback, !self.interrupted else { return }
-                guard !self.checkDeadline() else { self.seek(to: 0); return }
+                guard !self.checkDeadline() else { self.seekLocal(to: 0); return }
                 if let timer = self.sleepTimer {
                     switch timer {
                     case .tracks:
@@ -1031,7 +1343,7 @@ final class AudioPlayerManager: ObservableObject {
                         Task { @MainActor in
                             guard finished, let self, let item, self.player.currentItem === item,
                                   self.wantsPlayback else { return }
-                            self.resume()
+                            self.resumeLocal()
                         }
                     }
                 } else {
@@ -1094,7 +1406,7 @@ final class AudioPlayerManager: ObservableObject {
         }
         info[MPMediaItemPropertyPlaybackDuration] = duration
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentTime
-        info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? Double(playbackRate) : 0.0
+        info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? displayPlaybackRate : 0.0
         if let cachedArtwork {
             info[MPMediaItemPropertyArtwork] = cachedArtwork
         }

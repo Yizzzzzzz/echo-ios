@@ -15,6 +15,7 @@
 <key>UIBackgroundModes</key><array><string>audio</string></array>
 <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoads</key><true/></dict>
+<key>NSLocalNetworkUsageDescription</key><string>用于 DLNA 投屏时发现局域网内的电视和音箱，并把当前歌曲发送给它们播放。</string>
 <key>NSPhotoLibraryAddUsageDescription</key><string>用于将歌曲专辑封面保存到您的相册。</string>
 <key>LSSupportsOpeningDocumentsInPlace</key><true/>
 <key>CFBundleDocumentTypes</key>

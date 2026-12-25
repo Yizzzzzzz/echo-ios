@@ -132,7 +132,7 @@ struct LyricsSettingsView: View {
             } header: {
                 Text("歌词来源与语言")
             } footer: {
-                Text("优先来源拉取失败时自动回退其他来源；AMLL 暂不可用会自动跳过。B站歌曲默认优先读取 CC/AI 中文字幕，无字幕时回退普通歌词搜索。")
+                Text("开启优先逐字后，QQ、酷狗等会与 AMLL 并行匹配，优先使用逐字歌词。AMLL 匹配不到时自动回退。B站歌曲默认优先读取 CC/AI 中文字幕，无字幕时回退普通歌词搜索。")
             }
 
             Section {

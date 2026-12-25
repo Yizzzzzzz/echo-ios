@@ -88,7 +88,7 @@ struct DownloadsView: View {
                         }
                         .buttonStyle(.plain)
                     } else {
-                        SongRowView(song: item.song, isCurrent: player.currentSong?.id == item.song.id) {
+                        SongRowView(song: item.song, isCurrent: player.currentSong?.id == item.song.id, actions: SongRowActions(onPlay: { player.play(song: item.song) }, onPlayNext: { player.enqueue(item.song, next: true) }, onAddToQueue: { player.enqueue(item.song, next: false) })) {
                             player.play(song: item.song, in: songs)
                         }
                         .swipeActions {

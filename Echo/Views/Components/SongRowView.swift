@@ -1,17 +1,42 @@
 import SwiftUI
 import UIKit
 
+/// SongRow 菜单动作由父视图以闭包注入，行本身不观察 AudioPlayerManager，
+/// 避免播放状态发布时所有歌单行失效。
+struct SongRowActions {
+    var onPlay: () -> Void
+    var onPlayNext: () -> Void
+    var onAddToQueue: () -> Void
+}
+
+/// storedMoodTag 每行 body 都读 UserDefaults + JSON 解码；60s TTL 内存缓存，
+/// 情绪标签变化（歌词重抓后写入）最多延迟 60s 显示。
+@MainActor
+private enum MoodTagCache {
+    private static var entries: [String: (tag: String?, at: Date)] = [:]
+
+    static func tag(for songId: String) -> String? {
+        if let entry = entries[songId], Date().timeIntervalSince(entry.at) < 60 {
+            return entry.tag
+        }
+        let tag = MoodChorusStore.storedMoodTag(for: songId)
+        if entries.count > 512 { entries.removeAll() }
+        entries[songId] = (tag, Date())
+        return tag
+    }
+}
+
 @MainActor
 struct SongRowView: View {
     let song: Song
     let isCurrent: Bool
+    let actions: SongRowActions
     @EnvironmentObject private var library: LibraryStore
     @State private var editing: Song?
     @State private var addingToPlaylist: Song?
     @State private var viewingArtist = false
     @AppStorage(EchoAppStorageKeys.listDensity) private var listDensityRaw = EchoListDensity.comfortable.rawValue
     let onTap: () -> Void
-    @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var theme: ThemeManager
 
     private var density: EchoListDensity {
@@ -20,7 +45,7 @@ struct SongRowView: View {
 
     var body: some View {
         let display = library.displaySong(song)
-        let storedMood = MoodChorusStore.storedMoodTag(for: song.id)
+        let storedMood = MoodTagCache.tag(for: song.id)
         HStack(spacing: 10) {
             Button(action: onTap) {
                 HStack(spacing: density.rowSpacing) {
@@ -55,9 +80,9 @@ struct SongRowView: View {
                 .contentShape(Rectangle())
             }
             Menu {
-                Button("播放（保留队列）") { player.play(song: song) }
-                Button("接下来播放…") { player.enqueue(song, next: true) }
-                Button("添加到当前播放列表") { player.enqueue(song, next: false) }
+                Button("播放（保留队列）") { actions.onPlay() }
+                Button("接下来播放…") { actions.onPlayNext() }
+                Button("添加到当前播放列表") { actions.onAddToQueue() }
                 if !display.artist.isEmpty {
                     Button("查看歌手") { viewingArtist = true }
                 }
@@ -75,8 +100,8 @@ struct SongRowView: View {
             .accessibilityLabel("更多操作")
         }
         .contextMenu {
-            Button("播放（保留队列）") { player.play(song: song) }
-            Button("接下来播放…") { player.enqueue(song, next: true) }
+            Button("播放（保留队列）") { actions.onPlay() }
+            Button("接下来播放…") { actions.onPlayNext() }
             if !display.artist.isEmpty {
                 Button("查看歌手") { viewingArtist = true }
             }

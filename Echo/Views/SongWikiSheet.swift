@@ -87,7 +87,7 @@ struct SongWikiSheet: View {
             if !detail.similarSongs.isEmpty {
                 Section("相似歌曲") {
                     ForEach(detail.similarSongs) { item in
-                        SongRowView(song: item, isCurrent: player.currentSong?.id == item.id) {
+                        SongRowView(song: item, isCurrent: player.currentSong?.id == item.id, actions: SongRowActions(onPlay: { player.play(song: item) }, onPlayNext: { player.enqueue(item, next: true) }, onAddToQueue: { player.enqueue(item, next: false) })) {
                             player.play(song: item, in: detail.similarSongs)
                             dismiss()
                         }

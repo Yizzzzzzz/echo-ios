@@ -3,7 +3,6 @@ import SwiftUI
 private enum MineRoute: Hashable {
     case shortcut(MineShortcut)
     case stats
-    case settings
     case platformAccounts
     case recentAll
     case artists
@@ -21,6 +20,7 @@ private enum MineRoute: Hashable {
 
 @MainActor
 struct MineView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var localMusic: LocalMusicStore
     @EnvironmentObject private var player: AudioPlayerManager
@@ -43,6 +43,7 @@ struct MineView: View {
     @AppStorage(EchoAppStorageKeys.pinnedShortcuts) private var pinnedShortcutsRaw = ""
 
     @State private var route: MineRoute?
+    @State private var showSettings = false
     @State private var category = "本地"
     @State private var localSubTab = "歌单"
     @State private var localSearchQuery = ""
@@ -210,7 +211,7 @@ struct MineView: View {
                     .padding(.bottom, 16)
                 }
             }
-            .background(theme.coverPalette != nil ? Color.clear : EchoSurfaceTokens.level0)
+            .echoPageBackground()
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
             .navigationDestination(item: $route) { destination in
@@ -232,7 +233,7 @@ struct MineView: View {
 
                     ToolbarItem(placement: .topBarTrailing) {
                         Button {
-                            route = .settings
+                            showSettings = true
                         } label: {
                             Image(systemName: "gearshape")
                                 .foregroundStyle(.primary)
@@ -252,6 +253,18 @@ struct MineView: View {
                 Button("取消", role: .cancel) {}
                 Button("创建") { library.createPlaylist(name: newPlaylistName) }
                     .disabled(newPlaylistName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .sheet(isPresented: $showSettings) {
+                NavigationStack {
+                    SettingsView()
+                        .toolbar {
+                            ToolbarItem(placement: .topBarTrailing) {
+                                Button("完成") { showSettings = false }
+                            }
+                        }
+                }
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
             }
             .sheet(isPresented: $selectingPlatform) {
                 NavigationStack {
@@ -383,7 +396,7 @@ struct MineView: View {
 
         ToolbarItem(placement: .topBarTrailing) {
             Button {
-                route = .settings
+                showSettings = true
             } label: {
                 Image(systemName: "gearshape")
                     .foregroundStyle(.primary)
@@ -401,8 +414,6 @@ struct MineView: View {
             shortcutDestination(for: item)
         case .stats:
             PlayStatsView()
-        case .settings:
-            SettingsView()
         case .platformAccounts:
             PlatformAccountsView()
         case .recentAll:
@@ -745,7 +756,10 @@ struct MineView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(EchoSurfaceTokens.level2, in: Capsule())
+        // Dark keeps the nested level2 fill (level1 would vanish into the
+        // dark card); light uses level1 on the level0 page.
+        .background(colorScheme == .dark ? EchoSurfaceTokens.level2 : EchoSurfaceTokens.level1,
+                    in: Capsule())
         .echoAccessibilityStroke(in: Capsule())
         .padding(.horizontal, 16)
     }
@@ -1742,7 +1756,7 @@ private struct LibrarySongs: View {
                 )
             } else {
                 ForEach(songs) { song in
-                    SongRowView(song: song, isCurrent: player.currentSong?.id == song.id) {
+                    SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions(onPlay: { player.play(song: song) }, onPlayNext: { player.enqueue(song, next: true) }, onAddToQueue: { player.enqueue(song, next: false) })) {
                         player.play(song: song, in: songs)
                     }
                     .swipeActions {
@@ -1813,7 +1827,7 @@ private struct BiliFavSongsView: View {
                 )
             } else {
                 ForEach(songs) { song in
-                    SongRowView(song: song, isCurrent: player.currentSong?.id == song.id) {
+                    SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions(onPlay: { player.play(song: song) }, onPlayNext: { player.enqueue(song, next: true) }, onAddToQueue: { player.enqueue(song, next: false) })) {
                         player.play(song: song, in: songs)
                     }
                 }

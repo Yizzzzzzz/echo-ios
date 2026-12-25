@@ -45,7 +45,7 @@ struct DiscoverView: View {
                 .padding(.vertical, 12)
                 .id(refresh)
             }
-            .background(theme.coverPalette != nil ? Color.clear : EchoSurfaceTokens.level0)
+            .echoPageBackground()
             .refreshable {
                 refresh += 1
             }
@@ -415,7 +415,7 @@ private struct HomeSongs: View {
     }
 
     private func row(_ song: Song) -> some View {
-        SongRowView(song: song, isCurrent: player.currentSong?.id == song.id) {
+        SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions(onPlay: { player.play(song: song) }, onPlayNext: { player.enqueue(song, next: true) }, onAddToQueue: { player.enqueue(song, next: false) })) {
             player.play(song: song, in: songs)
         }
     }
@@ -448,7 +448,7 @@ private struct NeteaseDailyRecommendView: View {
                     }
                     Section {
                         ForEach(songs) { song in
-                            SongRowView(song: song, isCurrent: player.currentSong?.id == song.id) {
+                            SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions(onPlay: { player.play(song: song) }, onPlayNext: { player.enqueue(song, next: true) }, onAddToQueue: { player.enqueue(song, next: false) })) {
                                 player.play(song: song, in: songs)
                             }
                         }
@@ -626,7 +626,7 @@ private struct NeteaseAuthHomeSection: View {
                         ForEach(Array(stride(from: 0, to: songs.count, by: 3)), id: \.self) { start in
                             VStack(spacing: 10) {
                                 ForEach(Array(songs.dropFirst(start).prefix(3))) { song in
-                                    SongRowView(song: song, isCurrent: player.currentSong?.id == song.id) {
+                                    SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions(onPlay: { player.play(song: song) }, onPlayNext: { player.enqueue(song, next: true) }, onAddToQueue: { player.enqueue(song, next: false) })) {
                                         player.play(song: song, in: songs)
                                     }
                                 }

@@ -10,7 +10,6 @@ struct EchoChips: View {
 
     var body: some View {
         let palette = theme.activePalette
-        let coverActive = theme.coverPalette != nil
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -24,7 +23,7 @@ struct EchoChips: View {
                             .background(
                                 selected
                                     ? EchoSurfaceTokens.selectedBackground(palette: palette)
-                                    : EchoSurfaceTokens.unselectedCapsule(coverActive: coverActive, reduceTransparency: reduceTransparency),
+                                    : EchoSurfaceTokens.unselectedCapsule(coverActive: false, reduceTransparency: reduceTransparency),
                                 in: Capsule()
                             )
                             .echoAccessibilityStroke(in: Capsule())

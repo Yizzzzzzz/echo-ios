@@ -530,6 +530,7 @@ struct ArtworkPreviewSheet: View {
 @MainActor
 struct FloatingLyricsOverlay: View {
     @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var progress: PlaybackProgress
     @EnvironmentObject private var theme: ThemeManager
 
     @AppStorage(EchoPlayerStorageKeys.floatingLyricsEnabled) private var enabled = false
@@ -540,7 +541,7 @@ struct FloatingLyricsOverlay: View {
 
     private var activeText: String? {
         guard enabled, player.currentSong != nil else { return nil }
-        if let idx = player.currentLyricIndex, player.lyrics.indices.contains(idx) {
+        if let idx = progress.currentLyricIndex, player.lyrics.indices.contains(idx) {
             return player.lyrics[idx].text
         }
         return nil

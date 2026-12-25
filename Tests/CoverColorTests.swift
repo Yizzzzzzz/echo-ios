@@ -1,3 +1,5 @@
+import SwiftUI
+import UIKit
 import XCTest
 @testable import Echo
 
@@ -36,5 +38,34 @@ final class CoverColorTests: XCTestCase {
         XCTAssertGreaterThan(palette.primaryRGB.r, palette.primaryRGB.b)
         // 次色偏蓝：b 应明显大于 r
         XCTAssertGreaterThan(palette.secondaryRGB.b, palette.secondaryRGB.r)
+    }
+
+    func testCardAndUnselectedCapsuleAlwaysResolveOpaqueLevel1() {
+        let styles: [UIUserInterfaceStyle] = [.light, .dark]
+        for style in styles {
+            let traits = UITraitCollection(userInterfaceStyle: style)
+            let expected = UIColor(EchoSurfaceTokens.level1).resolvedColor(with: traits)
+            var er: CGFloat = 0, eg: CGFloat = 0, eb: CGFloat = 0, ea: CGFloat = 0
+            XCTAssertTrue(expected.getRed(&er, green: &eg, blue: &eb, alpha: &ea))
+
+            for coverActive in [false, true] {
+                for reduceTransparency in [false, true] {
+                    let candidates: [Color] = [
+                        EchoSurfaceTokens.card(coverActive: coverActive, reduceTransparency: reduceTransparency),
+                        EchoSurfaceTokens.unselectedCapsule(coverActive: coverActive, reduceTransparency: reduceTransparency)
+                    ]
+                    for color in candidates {
+                        let resolved = UIColor(color).resolvedColor(with: traits)
+                        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+                        XCTAssertTrue(resolved.getRed(&r, green: &g, blue: &b, alpha: &a))
+                        XCTAssertEqual(a, 1.0, accuracy: 0.001)
+                        XCTAssertEqual(r, er, accuracy: 0.001)
+                        XCTAssertEqual(g, eg, accuracy: 0.001)
+                        XCTAssertEqual(b, eb, accuracy: 0.001)
+                        XCTAssertEqual(a, ea, accuracy: 0.001)
+                    }
+                }
+            }
+        }
     }
 }
