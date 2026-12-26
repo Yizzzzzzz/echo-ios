@@ -6,7 +6,9 @@ options:
 packages:
   ExecuTorch:
     url: https://github.com/pytorch/executorch.git
-    branch: swiftpm-1.5.1
+    # 上游无 swiftpm-1.5.1 分支（v1.5.1 标签的 Package.swift 需本地 CMake 构建），
+    # 预构建 XCFramework 最新为 swiftpm-1.5.0；模型 1.5.1 导出与 1.5.0 运行时兼容性待真机验证。
+    branch: swiftpm-1.5.0
 targets:
   Echo:
     type: application
