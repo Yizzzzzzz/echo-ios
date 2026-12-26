@@ -3,14 +3,6 @@ import QuartzCore
 import SwiftUI
 import UIKit
 
-private struct LyricsScrollTopOffsetKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
-    }
-}
-
 @MainActor
 struct LyricsView: View {
     var embedded: Bool = false
@@ -32,13 +24,13 @@ struct LyricsView: View {
     var onDismissPlayer: (() -> Void)? = nil
     var onShowTimer: (() -> Void)? = nil
     var onShowDlnaCast: (() -> Void)? = nil
-    var onShowAddToPlaylist: (() -> Void)? = nil
+    var onShowAddToPlaylist: ((Song) -> Void)? = nil
     var onShowQueue: (() -> Void)? = nil
     var onShowQuality: (() -> Void)? = nil
-    var onShowArtist: (() -> Void)? = nil
-    var onShowSongWiki: (() -> Void)? = nil
+    var onShowArtist: ((Song) -> Void)? = nil
+    var onShowSongWiki: ((Song) -> Void)? = nil
     var onShowArtwork: (() -> Void)? = nil
-    var onEditSong: (() -> Void)? = nil
+    var onEditSong: ((Song) -> Void)? = nil
     var onShowSourceSwitch: (() -> Void)? = nil
     var onImmersive: (() -> Void)? = nil
 
@@ -62,8 +54,6 @@ struct LyricsView: View {
     @State private var velocityX: CGFloat = 0
     @State private var isManualDragging = false
     @State private var isManualScrolling = false
-    @State private var isScrolledToTop = true
-    @State private var verticalDragStartedAtTop = false
     @State private var manualHoldIndex: Int?
     @State private var manualScrollGraceTask: Task<Void, Never>?
     @State private var suppressLineTapUntil = Date.distantPast
@@ -127,10 +117,10 @@ struct LyricsView: View {
         }
     }
 
-    private func openAddToPlaylist() {
+    private func openAddToPlaylist(for song: Song) {
         if let onShowAddToPlaylist {
-            onShowAddToPlaylist()
-        } else if let song = player.currentSong {
+            onShowAddToPlaylist(song)
+        } else {
             localAddingToPlaylist = song
         }
     }
@@ -333,21 +323,11 @@ struct LyricsView: View {
                 if !isManualDragging {
                     isManualDragging = true
                     isManualScrolling = true
-                    verticalDragStartedAtTop = isScrolledToTop
                     manualHoldIndex = player.currentLyricIndex ?? -1
                 }
             }
-            .onEnded { value in
-                let startedAtTop = verticalDragStartedAtTop
-                verticalDragStartedAtTop = false
+            .onEnded { _ in
                 endManualDragIfNeeded()
-                // 仅当起手时歌词已滚动到顶部且明确大幅下滑，才移交给收起播放器，不与歌词回滚冲突。
-                let dx = abs(value.translation.width)
-                let dy = value.translation.height
-                if showsHeader, startedAtTop, !isSelectingLines, direction != .returning,
-                   dy > 90, dy > dx * 1.5 {
-                    handleDismissPlayer()
-                }
             }
     }
 
@@ -368,7 +348,6 @@ struct LyricsView: View {
         manualScrollGraceTask = nil
         isManualDragging = false
         isManualScrolling = false
-        verticalDragStartedAtTop = false
         manualHoldIndex = nil
     }
 
@@ -525,7 +504,7 @@ struct LyricsView: View {
 
                             if !display.artist.isEmpty {
                                 if let onShowArtist {
-                                    Button { onShowArtist() } label: {
+                                    Button { onShowArtist(song) } label: {
                                         HStack(spacing: 3) {
                                             Text(display.artist)
                                                 .font(isCompact ? .caption : .subheadline)
@@ -577,19 +556,6 @@ struct LyricsView: View {
             }
         }
         .contentShape(Rectangle())
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 24).onEnded { gesture in
-                let dx = gesture.translation.width
-                let dy = gesture.translation.height
-                if !isSelectingLines && dy > 44 && dy > abs(dx) * 1.2 {
-                    if dy > 110 {
-                        handleDismissPlayer()
-                    } else {
-                        handleBack()
-                    }
-                }
-            }
-        )
     }
 
     private var lyricsMoreOptionsMenu: some View {
@@ -608,18 +574,25 @@ struct LyricsView: View {
             publicURL: song.flatMap { SongShareHelper.publicURL(for: $0) },
             isShowingLyrics: true,
             lyricDisplayMode: displayMode,
+            lyricSourceStatus: player.lyricSourceStatus,
             buttonSize: 36,
             accessibilityLabel: "更多选项"
         )
         let actions = PlayerMoreOptionsActions(
             onToggleFavorite: song.map { s in { library.toggleFavorite(s) } },
             onToggleDislike: song.map { s in { library.toggleDislike(s) } },
-            onShowArtist: onShowArtist,
-            onEditSong: onEditSong,
-            onAddToPlaylist: song != nil ? { openAddToPlaylist() } : nil,
+            onShowArtist: song.flatMap { s in onShowArtist.map { handler in { handler(s) } } },
+            onEditSong: song.flatMap { s in onEditSong.map { handler in { handler(s) } } },
+            onAddToPlaylist: song.map { s in { openAddToPlaylist(for: s) } },
             onExportDownloaded: { exportingAudioFile = ExportedAudioFileItem(url: $0) },
             onSelectDisplayMode: { displayModeRaw = $0.rawValue },
-            onSelectLyricSource: { player.reloadLyrics(sourceOverride: $0) },
+            onSelectLyricSource: { source in
+                player.reloadLyrics(
+                    sourceOverride: source,
+                    forSongID: song?.id,
+                    userInitiated: true
+                )
+            },
             onShowLyricPreferences: { showQuickPreferences = true },
             onStartSelectingLines: {
                 guard !player.lyrics.isEmpty else {
@@ -636,7 +609,7 @@ struct LyricsView: View {
             onShowQuality: onShowQuality,
             onShowArtwork: onShowArtwork,
             onImmersive: onImmersive,
-            onShowSongWiki: onShowSongWiki
+            onShowSongWiki: song.flatMap { s in onShowSongWiki.map { handler in { handler(s) } } }
         )
         return PlayerMoreOptionsMenuLeaf(state: state, actions: actions)
             .equatable()
@@ -710,22 +683,6 @@ struct LyricsView: View {
                         }
                     }
                     .padding(.vertical, centerPadding)
-                    .background(alignment: .top) {
-                        GeometryReader { contentGeo in
-                            Color.clear.preference(
-                                key: LyricsScrollTopOffsetKey.self,
-                                value: contentGeo.frame(in: .named("LyricsScrollView")).minY
-                            )
-                        }
-                        .frame(height: 0)
-                    }
-                }
-                .coordinateSpace(name: "LyricsScrollView")
-                .onPreferenceChange(LyricsScrollTopOffsetKey.self) { minY in
-                    let atTop = minY >= -2
-                    if isScrolledToTop != atTop {
-                        isScrolledToTop = atTop
-                    }
                 }
                 .frame(width: listGeo.size.width, height: viewportHeight)
                 .simultaneousGesture(manualScrollGesture)

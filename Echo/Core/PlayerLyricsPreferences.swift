@@ -295,6 +295,214 @@ enum LyricOffsetSourceKey: String, CaseIterable, Codable, Identifiable, Sendable
     }
 }
 
+/// 歌词来源反馈状态：记录用户偏好来源、实际命中来源（含逐字/逐行）及是否发生回退，
+/// 供菜单父副标题、子菜单勾选与命中标记、偏移/编辑页单行说明和手动切换 Toast 共用。
+struct LyricSourceStatus: Equatable, Sendable {
+    enum TimingKind: String, Equatable, Sendable {
+        case word
+        case line
+        case none
+
+        var shortLabel: String {
+            switch self {
+            case .word: return "逐字"
+            case .line: return "逐行"
+            case .none: return ""
+            }
+        }
+    }
+
+    enum LoadState: Equatable, Sendable {
+        case idle
+        case loading
+        case loaded
+        case empty
+    }
+
+    let preferredSource: LyricSourcePreference
+    let isManualOverride: Bool
+    let actualSourceKey: LyricOffsetSourceKey?
+    let actualSourceLabel: String
+    let timingKind: TimingKind
+    let loadState: LoadState
+
+    static func idle(preferred: LyricSourcePreference = LyricSourcePreference.current) -> LyricSourceStatus {
+        LyricSourceStatus(
+            preferredSource: preferred,
+            isManualOverride: false,
+            actualSourceKey: nil,
+            actualSourceLabel: "",
+            timingKind: .none,
+            loadState: .idle
+        )
+    }
+
+    static func loading(
+        preferred: LyricSourcePreference,
+        isManualOverride: Bool = false
+    ) -> LyricSourceStatus {
+        LyricSourceStatus(
+            preferredSource: preferred,
+            isManualOverride: isManualOverride,
+            actualSourceKey: nil,
+            actualSourceLabel: "",
+            timingKind: .none,
+            loadState: .loading
+        )
+    }
+
+    static func resolved(
+        preferred: LyricSourcePreference,
+        isManualOverride: Bool,
+        actualSourceKey: LyricOffsetSourceKey?,
+        actualSourceLabel: String,
+        lines: [LyricLine]
+    ) -> LyricSourceStatus {
+        guard !lines.isEmpty else {
+            return LyricSourceStatus(
+                preferredSource: preferred,
+                isManualOverride: isManualOverride,
+                actualSourceKey: nil,
+                actualSourceLabel: "无歌词",
+                timingKind: .none,
+                loadState: .empty
+            )
+        }
+        let hasWords = lines.contains(where: { $0.hasWordTiming })
+        return LyricSourceStatus(
+            preferredSource: preferred,
+            isManualOverride: isManualOverride,
+            actualSourceKey: actualSourceKey,
+            actualSourceLabel: actualSourceLabel,
+            timingKind: hasWords ? .word : .line,
+            loadState: .loaded
+        )
+    }
+
+    var actualPreferenceSource: LyricSourcePreference? {
+        actualSourceKey?.preferenceSource
+    }
+
+    var didFallbackSource: Bool {
+        guard loadState == .loaded, preferredSource != .auto, let actual = actualPreferenceSource else {
+            return false
+        }
+        return actual != preferredSource
+    }
+
+    var actualHitDisplay: String {
+        switch loadState {
+        case .idle:
+            return "未加载"
+        case .loading:
+            return "加载中…"
+        case .empty:
+            return "无歌词"
+        case .loaded:
+            if actualSourceKey == nil {
+                let base = actualSourceLabel.isEmpty ? "无歌词" : actualSourceLabel
+                return timingKind == .word ? "\(base)（逐字）" : base
+            }
+            if actualSourceKey == .bilibili {
+                return "B站字幕"
+            }
+            let base = Self.shortPlatformName(actualSourceKey, fallback: actualSourceLabel)
+            let suffix = timingKind.shortLabel
+            return suffix.isEmpty ? base : "\(base)\(suffix)"
+        }
+    }
+
+    var menuSubtitle: String {
+        let prefName = Self.shortPreferenceName(preferredSource)
+        switch loadState {
+        case .idle:
+            return "偏好 \(prefName)"
+        case .loading:
+            return "加载中 · 偏好 \(prefName)"
+        case .empty:
+            return "无歌词 · 偏好 \(prefName)"
+        case .loaded:
+            if didFallbackSource {
+                return "实际 \(actualHitDisplay) · 偏好 \(prefName)"
+            }
+            return "实际 \(actualHitDisplay)"
+        }
+    }
+
+    var detailLineText: String {
+        let prefName = Self.shortPreferenceName(preferredSource)
+        switch loadState {
+        case .idle:
+            return "歌词来源：未加载 · 偏好 \(prefName)"
+        case .loading:
+            return "歌词来源：加载中 · 偏好 \(prefName)"
+        case .empty:
+            return "歌词来源：无可用歌词 · 偏好 \(prefName)"
+        case .loaded:
+            if didFallbackSource {
+                if timingKind == .word {
+                    return "歌词来源：实际 \(actualHitDisplay) · 偏好 \(prefName)（无逐字已回退）"
+                }
+                return "歌词来源：实际 \(actualHitDisplay) · 偏好 \(prefName)（未命中已回退）"
+            }
+            if actualSourceKey == nil {
+                return "歌词来源：\(actualHitDisplay)"
+            }
+            if isManualOverride {
+                return "歌词来源：实际 \(actualHitDisplay) · 本曲手动指定"
+            }
+            return "歌词来源：实际 \(actualHitDisplay) · 偏好 \(prefName)"
+        }
+    }
+
+    func submenuItemSubtitle(for option: LyricSourcePreference) -> String? {
+        guard loadState == .loaded, actualPreferenceSource == option else { return nil }
+        let suffix = timingKind.shortLabel
+        return suffix.isEmpty ? "当前命中" : "当前命中 · \(suffix)"
+    }
+
+    func manualSwitchToastMessage() -> String {
+        let prefName = Self.shortPreferenceName(preferredSource)
+        switch loadState {
+        case .loaded:
+            if didFallbackSource {
+                if timingKind == .word {
+                    return "\(prefName)暂无逐字歌词，已回退 \(actualHitDisplay)"
+                }
+                return "\(prefName)暂无可用歌词，已回退 \(actualHitDisplay)"
+            }
+            return "歌词已切换：\(actualHitDisplay)"
+        case .empty:
+            return "未能从\(prefName)获取到歌词"
+        case .idle, .loading:
+            return "正在切换歌词来源：\(prefName)"
+        }
+    }
+
+    private static func shortPlatformName(_ key: LyricOffsetSourceKey?, fallback: String) -> String {
+        switch key {
+        case .qq: return "QQ"
+        case .amll: return "AMLL"
+        case .netease: return "网易云"
+        case .kugou: return "酷狗"
+        case .lrclib: return "LRCLIB"
+        case .bilibili: return "B站字幕"
+        case nil: return fallback.isEmpty ? "无歌词" : fallback
+        }
+    }
+
+    private static func shortPreferenceName(_ pref: LyricSourcePreference) -> String {
+        switch pref {
+        case .qq: return "QQ"
+        case .auto: return "自动"
+        case .netease: return "网易云"
+        case .kugou: return "酷狗"
+        case .amll: return "AMLL"
+        case .lrclib: return "LRCLIB"
+        }
+    }
+}
+
 enum LyricDefaultOffsetStore {
     private static let prefix = "echo.lyrics.defaultOffset."
 

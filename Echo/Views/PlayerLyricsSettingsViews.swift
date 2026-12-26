@@ -1,5 +1,12 @@
 import SwiftUI
 
+enum PlayerPageAutoSkipEntry: String, CaseIterable, Identifiable, Equatable, Sendable {
+    case skipFailed = "播放失败时自动跳过"
+    case skipDisliked = "播放时自动跳过不喜欢"
+
+    var id: String { rawValue }
+}
+
 // MARK: - 042 / 135 / 165 播放页设置
 
 @MainActor
@@ -59,8 +66,14 @@ struct PlayerPageSettingsView: View {
             }
 
             Section {
-                Toggle("播放时自动跳过不喜欢", isOn: $skipDisliked)
-                Toggle("播放失败时自动跳过", isOn: $skipFailed)
+                ForEach(PlayerPageAutoSkipEntry.allCases) { item in
+                    switch item {
+                    case .skipFailed:
+                        Toggle(item.rawValue, isOn: $skipFailed)
+                    case .skipDisliked:
+                        Toggle(item.rawValue, isOn: $skipDisliked)
+                    }
+                }
                 LabeledContent("不喜欢歌曲数", value: "\(library.dislikes.count) 首")
                 Button("清空不喜欢", role: .destructive) {
                     confirmClearDislikes = true

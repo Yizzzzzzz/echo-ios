@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 
 enum HeroAnchorID: Hashable {
     case mini, large, lyricsSmall
@@ -63,6 +64,7 @@ extension View {
 
 struct HeroCoverOverlay: View {
     let url: URL?
+    var cachedImage: UIImage? = nil
     let from: HeroCoverFrame
     let to: HeroCoverFrame
     let progress: Double
@@ -73,15 +75,26 @@ struct HeroCoverOverlay: View {
             let origin = proxy.frame(in: .global).origin
             let frame = from.lerp(to: to, progress: progress)
             let alpha = min(1, max(0, opacity.isFinite ? opacity : 0))
-            SongArtworkView(url: url, cornerRadius: frame.cornerRadius)
-                .frame(width: frame.rect.width, height: frame.rect.height)
-                .shadow(
-                    color: .black.opacity(frame.shadowOpacity * alpha),
-                    radius: frame.shadowRadius,
-                    y: frame.shadowY
-                )
-                .opacity(alpha)
-                .position(x: frame.rect.midX - origin.x, y: frame.rect.midY - origin.y)
+            let resolvedImage = cachedImage ?? url.flatMap { CoverImageCache.shared.memoryImage(for: $0) }
+            Group {
+                if let resolvedImage {
+                    Image(uiImage: resolvedImage)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: frame.rect.width, height: frame.rect.height)
+                        .clipShape(RoundedRectangle(cornerRadius: frame.cornerRadius, style: .continuous))
+                } else {
+                    SongArtworkView(url: url, cornerRadius: frame.cornerRadius)
+                        .frame(width: frame.rect.width, height: frame.rect.height)
+                }
+            }
+            .shadow(
+                color: .black.opacity(frame.shadowOpacity * alpha),
+                radius: frame.shadowRadius,
+                y: frame.shadowY
+            )
+            .opacity(alpha)
+            .position(x: frame.rect.midX - origin.x, y: frame.rect.midY - origin.y)
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
@@ -185,6 +198,300 @@ struct PlayerPresentation: Equatable {
         guard rawProgress.isFinite, rawProgress > 0 else { return 0 }
         let clamped = min(1, max(0, rawProgress))
         return 0.68 * (1 - pow(1 - clamped, 1.35))
+    }
+}
+
+enum PlayerOverlayPhase: Equatable, Sendable {
+    case collapsed
+    case expanding
+    case expanded
+    case draggingCollapse
+    case collapsing
+    case restoring
+
+    var isPresented: Bool { self != .collapsed }
+    var effectsSettled: Bool { self == .expanded }
+    var isTransitioning: Bool { self == .expanding || self == .collapsing || self == .restoring }
+    var isInteractiveDismiss: Bool { self == .draggingCollapse }
+    var heroActive: Bool { self != .collapsed && self != .expanded }
+    var isCollapsingOrDragging: Bool {
+        self == .draggingCollapse || self == .collapsing || self == .restoring
+    }
+}
+
+/// 高频播放器过渡进度驱动器：仅由轻量 GPU 变换修饰符、HeroCoverOverlay 和迷你条封面透明度观察，
+/// 避免右滑跟手或展开/收起逐帧触发 MainTabView / FullPlayerView 全树重绘。
+@MainActor
+final class PlayerTransitionDriver: ObservableObject {
+    static let settledFallback = PlayerTransitionDriver(initialPhase: .expanded, initialProgress: 1)
+
+    @Published var progress: Double
+    @Published var phase: PlayerOverlayPhase
+    @Published var useHeroCover: Bool = false
+    @Published var heroFrom: HeroCoverFrame?
+    @Published var heroTo: HeroCoverFrame?
+    @Published var heroCoverImage: UIImage?
+
+    init(initialPhase: PlayerOverlayPhase = .collapsed, initialProgress: Double = 0) {
+        self.phase = initialPhase
+        self.progress = initialProgress
+    }
+
+    func presentation(at p: Double, reduceMotion: Bool) -> PlayerPresentation {
+        guard phase.heroActive else { return .settled }
+        return PlayerPresentation(
+            progress: p,
+            reduceMotion: reduceMotion,
+            useHeroCover: useHeroCover,
+            isTransitioning: phase.isTransitioning,
+            isInteractiveDismiss: phase.isInteractiveDismiss,
+            suppressSurfaceTransform: phase == .expanding
+        )
+    }
+}
+
+/// 低频播放器覆盖层协调器：仅在阶段切换时通知 MainTabView / FullPlayerView，
+/// 拖动手势每帧仅写 `driver.progress`，彻底隔绝全应用重绘。
+@MainActor
+final class PlayerOverlayCoordinator: ObservableObject {
+    @Published private(set) var phase: PlayerOverlayPhase = .collapsed
+    let driver = PlayerTransitionDriver()
+
+    private var token = 0
+    private(set) var miniAnchor: HeroCoverFrame?
+    private(set) var playerAnchors: [HeroAnchorID: HeroCoverFrame] = [:]
+    private(set) var collapseAnchor: HeroAnchorID? = .large
+
+    var isPresented: Bool { phase.isPresented }
+    var effectsSettled: Bool { phase.effectsSettled }
+    var isTransitioning: Bool { phase.isTransitioning }
+    var isInteractiveDismiss: Bool { phase.isInteractiveDismiss }
+
+    private func setPhase(_ next: PlayerOverlayPhase) {
+        if driver.phase != next { driver.phase = next }
+        if phase != next { phase = next }
+    }
+
+    private func clearHero() {
+        driver.heroFrom = nil
+        driver.heroTo = nil
+        driver.useHeroCover = false
+        driver.heroCoverImage = nil
+    }
+
+    func updateMiniAnchor(_ frame: HeroCoverFrame?) {
+        miniAnchor = frame
+    }
+
+    func updateCollapseAnchor(_ anchor: HeroAnchorID?) {
+        collapseAnchor = anchor
+    }
+
+    func handlePlayerAnchors(_ anchors: [HeroAnchorID: HeroCoverFrame], reduceMotion: Bool) {
+        if phase == .expanded || phase == .expanding {
+            playerAnchors = anchors
+        }
+        if phase == .expanding, driver.heroTo == nil, driver.useHeroCover, let large = anchors[.large] {
+            startExpansion(destination: large, reduceMotion: reduceMotion)
+        }
+    }
+
+    func expand(coverURL: URL?, hasSong: Bool, reduceMotion: Bool) {
+        guard phase == .collapsed, hasSong else { return }
+        token += 1
+        let request = token
+        driver.heroFrom = miniAnchor
+        collapseAnchor = .large
+        driver.useHeroCover = !reduceMotion && driver.heroFrom != nil
+        driver.heroTo = nil
+        driver.heroCoverImage = coverURL.flatMap { CoverImageCache.shared.memoryImage(for: $0) }
+        driver.progress = 0
+        setPhase(.expanding)
+
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(50))
+            guard let self, self.token == request else { return }
+            self.startExpansion(destination: nil, reduceMotion: reduceMotion)
+        }
+    }
+
+    func startExpansion(destination: HeroCoverFrame?, reduceMotion: Bool) {
+        guard phase == .expanding, driver.progress == 0 else { return }
+        driver.heroTo = destination
+        driver.useHeroCover = driver.useHeroCover && destination != nil
+        animatePlayer(expanding: true, reduceMotion: reduceMotion)
+    }
+
+    func collapse(coverURL: URL?, reduceMotion: Bool) {
+        guard phase == .expanded else { return }
+        token += 1
+        driver.heroFrom = miniAnchor
+        driver.heroTo = collapseAnchor.flatMap { playerAnchors[$0] }
+        driver.useHeroCover = !reduceMotion && driver.heroFrom != nil && driver.heroTo != nil
+        driver.heroCoverImage = coverURL.flatMap { CoverImageCache.shared.memoryImage(for: $0) }
+        setPhase(.collapsing)
+        animatePlayer(expanding: false, reduceMotion: reduceMotion)
+    }
+
+    func updateInteractiveCollapse(_ dismissProgress: Double, coverURL: URL?, hasSong: Bool, reduceMotion: Bool) {
+        let clamped = dismissProgress.isFinite ? min(1, max(0, dismissProgress)) : 0
+        if phase == .expanded {
+            guard hasSong else { return }
+            token += 1
+            driver.heroFrom = miniAnchor
+            driver.heroTo = collapseAnchor.flatMap { playerAnchors[$0] }
+            driver.useHeroCover = !reduceMotion && driver.heroFrom != nil && driver.heroTo != nil
+            driver.heroCoverImage = coverURL.flatMap { CoverImageCache.shared.memoryImage(for: $0) }
+            setPhase(.draggingCollapse)
+        }
+        guard phase == .draggingCollapse else { return }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            driver.progress = 1 - clamped
+        }
+    }
+
+    func finishInteractiveCollapse(commit: Bool, coverURL: URL?, reduceMotion: Bool) {
+        if phase == .expanded {
+            if commit { collapse(coverURL: coverURL, reduceMotion: reduceMotion) }
+            return
+        }
+        guard phase == .draggingCollapse else { return }
+        token += 1
+        let request = token
+        let target: Double = commit ? 0 : 1
+        if abs(driver.progress - target) < 0.0005 {
+            driver.progress = target
+            setPhase(commit ? .collapsed : .expanded)
+            clearHero()
+            if commit { playerAnchors = [:] }
+            return
+        }
+        setPhase(commit ? .collapsing : .restoring)
+        let animation = commit
+            ? PlayerTransitionCurves.collapse(reduceMotion: reduceMotion)
+            : PlayerTransitionCurves.restore(reduceMotion: reduceMotion)
+        withAnimation(animation, completionCriteria: .logicallyComplete) {
+            driver.progress = target
+        } completion: { [weak self] in
+            guard let self, self.token == request else { return }
+            self.setPhase(commit ? .collapsed : .expanded)
+            self.clearHero()
+            if commit { self.playerAnchors = [:] }
+        }
+    }
+
+    func resetToCollapsed() {
+        token += 1
+        driver.progress = 0
+        miniAnchor = nil
+        playerAnchors = [:]
+        collapseAnchor = .large
+        clearHero()
+        setPhase(.collapsed)
+    }
+
+    private func animatePlayer(expanding: Bool, reduceMotion: Bool) {
+        let request = token
+        let animation = expanding
+            ? PlayerTransitionCurves.expand(reduceMotion: reduceMotion)
+            : PlayerTransitionCurves.collapse(reduceMotion: reduceMotion)
+        withAnimation(animation, completionCriteria: .logicallyComplete) {
+            driver.progress = expanding ? 1 : 0
+        } completion: { [weak self] in
+            guard let self, self.token == request else { return }
+            self.setPhase(expanding ? .expanded : .collapsed)
+            self.clearHero()
+            if !expanding { self.playerAnchors = [:] }
+        }
+    }
+}
+
+@MainActor
+struct PlayerSurfaceTransformModifier: ViewModifier {
+    @ObservedObject var driver: PlayerTransitionDriver
+    let fallback: PlayerPresentation
+    let useDriver: Bool
+    let reduceMotion: Bool
+
+    func body(content: Content) -> some View {
+        if useDriver {
+            AnimatableProgressReader(progress: driver.progress) { p in
+                let pres = driver.presentation(at: p, reduceMotion: reduceMotion)
+                content
+                    .clipShape(RoundedRectangle(cornerRadius: pres.surfaceCornerRadius, style: .continuous))
+                    .scaleEffect(pres.surfaceScale, anchor: .bottom)
+                    .offset(y: pres.surfaceOffsetY)
+            }
+        } else {
+            content
+                .clipShape(RoundedRectangle(cornerRadius: fallback.surfaceCornerRadius, style: .continuous))
+                .scaleEffect(fallback.surfaceScale, anchor: .bottom)
+                .offset(y: fallback.surfaceOffsetY)
+        }
+    }
+}
+
+@MainActor
+struct PlayerBackgroundOpacityModifier: ViewModifier {
+    @ObservedObject var driver: PlayerTransitionDriver
+    let fallback: PlayerPresentation
+    let useDriver: Bool
+    let reduceMotion: Bool
+
+    func body(content: Content) -> some View {
+        if useDriver {
+            AnimatableProgressReader(progress: driver.progress) { p in
+                let pres = driver.presentation(at: p, reduceMotion: reduceMotion)
+                content.opacity(pres.backgroundOpacity)
+            }
+        } else {
+            content.opacity(fallback.backgroundOpacity)
+        }
+    }
+}
+
+@MainActor
+struct PlayerChromeTransitionModifier: ViewModifier {
+    @ObservedObject var driver: PlayerTransitionDriver
+    let fallback: PlayerPresentation
+    let useDriver: Bool
+    let reduceMotion: Bool
+    let applyOffset: Bool
+
+    func body(content: Content) -> some View {
+        if useDriver {
+            AnimatableProgressReader(progress: driver.progress) { p in
+                let pres = driver.presentation(at: p, reduceMotion: reduceMotion)
+                content
+                    .opacity(pres.chromeOpacity)
+                    .offset(y: applyOffset ? pres.chromeOffsetY : 0)
+            }
+        } else {
+            content
+                .opacity(fallback.chromeOpacity)
+                .offset(y: applyOffset ? fallback.chromeOffsetY : 0)
+        }
+    }
+}
+
+@MainActor
+struct PlayerCoverOpacityModifier: ViewModifier {
+    @ObservedObject var driver: PlayerTransitionDriver
+    let fallback: PlayerPresentation
+    let useDriver: Bool
+    let reduceMotion: Bool
+
+    func body(content: Content) -> some View {
+        if useDriver {
+            AnimatableProgressReader(progress: driver.progress) { p in
+                let pres = driver.presentation(at: p, reduceMotion: reduceMotion)
+                content.opacity(pres.coverOpacity)
+            }
+        } else {
+            content.opacity(fallback.coverOpacity)
+        }
     }
 }
 

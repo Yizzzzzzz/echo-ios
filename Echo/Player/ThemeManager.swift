@@ -298,6 +298,111 @@ enum ThemeColorHelper {
         })
     }
 
+    /// 浅色/深色弹窗通用安全强调色：若原色相对弹窗表面（浅色取 0.85 亮度，深色取 0.026 亮度）
+    /// 对比度不足 4.5:1，则沿原色相自动压暗（浅色模式）或提亮降饱和（深色模式）至 >= 4.5:1。
+    static func safeTintColor(for baseColor: Color, minimumContrast: Double = 4.5) -> Color {
+        Color(uiColor: UIColor { traits in
+            let resolved = UIColor(baseColor).resolvedColor(with: traits)
+            return adjustedTintUIColor(
+                from: resolved,
+                isDark: traits.userInterfaceStyle == .dark,
+                minimumContrast: minimumContrast
+            )
+        })
+    }
+
+    static func adjustedTintUIColor(
+        from resolved: UIColor,
+        isDark: Bool,
+        minimumContrast: Double = 4.5
+    ) -> UIColor {
+        // 浅色玻璃弹窗底偏灰白（~0.85），深色浮层玻璃底偏深灰（~0.026）；满足此基准则白底/黑底亦达标。
+        let referenceLuminance: Double = isDark ? 0.026 : 0.85
+
+        func luminance(of color: UIColor) -> Double? {
+            var r: CGFloat = 0
+            var g: CGFloat = 0
+            var b: CGFloat = 0
+            var a: CGFloat = 0
+            guard color.getRed(&r, green: &g, blue: &b, alpha: &a) else { return nil }
+            return relativeLuminance(r: Double(r), g: Double(g), b: Double(b))
+        }
+
+        guard let initialLum = luminance(of: resolved) else {
+            return isDark
+                ? UIColor(red: 0.90, green: 0.92, blue: 0.96, alpha: 1)
+                : UIColor(red: 0.10, green: 0.12, blue: 0.16, alpha: 1)
+        }
+        if contrastRatio(l1: referenceLuminance, l2: initialLum) >= minimumContrast {
+            return resolved
+        }
+
+        var h: CGFloat = 0
+        var s: CGFloat = 0
+        var v: CGFloat = 0
+        var a: CGFloat = 1
+        guard resolved.getHue(&h, saturation: &s, brightness: &v, alpha: &a) else {
+            return isDark ? .white : UIColor(red: 0.10, green: 0.12, blue: 0.16, alpha: 1)
+        }
+
+        if !isDark {
+            // 浅色模式：保持色相、按需压暗亮度至 >= minimumContrast。
+            let targetS: CGFloat = s < 0.10 ? s : min(0.90, max(s, 0.35))
+            var lo: CGFloat = 0
+            var hi: CGFloat = max(0, min(1, v))
+            var best = UIColor(hue: h, saturation: targetS, brightness: 0, alpha: 1)
+            for _ in 0..<18 {
+                let mid = (lo + hi) * 0.5
+                let candidate = UIColor(hue: h, saturation: targetS, brightness: mid, alpha: 1)
+                if let lum = luminance(of: candidate),
+                   contrastRatio(l1: referenceLuminance, l2: lum) >= minimumContrast {
+                    best = candidate
+                    lo = mid
+                } else {
+                    hi = mid
+                }
+            }
+            return best
+        } else {
+            // 深色模式：优先提高亮度至 1.0；若高饱和蓝/紫仍不足 4.5:1，再适度降低饱和度向浅色相靠拢。
+            let fullBright = UIColor(hue: h, saturation: s, brightness: 1.0, alpha: 1)
+            if let fullLum = luminance(of: fullBright),
+               contrastRatio(l1: fullLum, l2: referenceLuminance) >= minimumContrast {
+                var lo: CGFloat = max(0, min(1, v))
+                var hi: CGFloat = 1.0
+                var best = fullBright
+                for _ in 0..<18 {
+                    let mid = (lo + hi) * 0.5
+                    let candidate = UIColor(hue: h, saturation: s, brightness: mid, alpha: 1)
+                    if let lum = luminance(of: candidate),
+                       contrastRatio(l1: lum, l2: referenceLuminance) >= minimumContrast {
+                        best = candidate
+                        hi = mid
+                    } else {
+                        lo = mid
+                    }
+                }
+                return best
+            } else {
+                var lo: CGFloat = 0
+                var hi: CGFloat = max(0, min(1, s))
+                var best = UIColor(hue: h, saturation: 0, brightness: 1.0, alpha: 1)
+                for _ in 0..<18 {
+                    let mid = (lo + hi) * 0.5
+                    let candidate = UIColor(hue: h, saturation: mid, brightness: 1.0, alpha: 1)
+                    if let lum = luminance(of: candidate),
+                       contrastRatio(l1: lum, l2: referenceLuminance) >= minimumContrast {
+                        best = candidate
+                        lo = mid
+                    } else {
+                        hi = mid
+                    }
+                }
+                return best
+            }
+        }
+    }
+
     /// 播放全部按钮显式深底色：保持主题色相倾向但严格压低亮度，保证纯白图标与白字在浅色/深色/各主题/封面取色下均高对比可读。
     static func darkPlayAllBackground(accent: Color) -> Color {
         Color(uiColor: UIColor { traits in
@@ -441,6 +546,11 @@ final class ThemeManager: ObservableObject {
     /// 强调色主 CTA 上的安全前景色（深浅色/全主题/封面取色下均满足对比度）。
     var onAccentColor: Color {
         ThemeColorHelper.contrastingOnAccent(for: accentColor)
+    }
+
+    /// 弹窗与导航控件使用的安全强调色（浅色自动压暗、深色自动提亮至 >= 4.5:1 对比度）。
+    var safeTintColor: Color {
+        ThemeColorHelper.safeTintColor(for: accentColor)
     }
 
     var activePalette: PlatformPalette {

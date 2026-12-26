@@ -260,7 +260,7 @@ struct MineView: View {
             }
             .sheet(isPresented: $showSettings) {
                 NavigationStack {
-                    SettingsView(presentationToken: settingsSessionID)
+                    SettingsView()
                         .toolbar {
                             ToolbarItem(placement: .topBarTrailing) {
                                 Button("完成") { showSettings = false }

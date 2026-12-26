@@ -10,7 +10,7 @@ struct ListenTogetherView: View {
         VStack(spacing: 16) {
             Image(systemName: "person.2.wave.2")
                 .font(.system(size: 48))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.primary.opacity(0.82))
 
             Text("一起听")
                 .font(.title2.weight(.semibold))

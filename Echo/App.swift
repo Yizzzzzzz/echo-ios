@@ -177,20 +177,9 @@ private struct MainTabView: View {
     @AppStorage(EchoAppStorageKeys.onboardingCompleted) private var onboardingCompleted = false
     @AppStorage(EchoAppStorageKeys.hideHomeTab) private var hideHomeTab = false
     @State private var selectedTab: Int = EchoStartTab.resolveInitialTab()
-    private enum Phase { case collapsed, expanding, expanded, draggingCollapse, collapsing, restoring }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var phase: Phase = .collapsed
-    @State private var progress = 0.0
-    @State private var token = 0
-    @State private var miniAnchor: HeroCoverFrame?
-    @State private var playerAnchors: [HeroAnchorID: HeroCoverFrame] = [:]
-    @State private var collapseAnchor: HeroAnchorID? = .large
-    @State private var heroFrom: HeroCoverFrame?
-    @State private var heroTo: HeroCoverFrame?
-    @State private var useHeroCover = false
-    private var transitioning: Bool { phase == .expanding || phase == .collapsing || phase == .restoring }
-    private var heroActive: Bool { phase != .collapsed && phase != .expanded }
+    @StateObject private var playerOverlay = PlayerOverlayCoordinator()
 
     private let tabs: [TabItemSpec] = [
         TabItemSpec(index: 0, title: "首页", icon: "house", activeIcon: "house.fill"),
@@ -200,6 +189,10 @@ private struct MainTabView: View {
 
     private var visibleTabs: [TabItemSpec] {
         hideHomeTab ? tabs.filter { $0.index != 0 } : tabs
+    }
+
+    private var currentCoverURL: URL? {
+        player.currentSong.flatMap { library.displaySong($0).coverURL }
     }
 
     var body: some View {
@@ -212,27 +205,31 @@ private struct MainTabView: View {
                     compactLayout
                 }
             }
-            .allowsHitTesting(phase == .collapsed)
-            .accessibilityHidden(phase != .collapsed)
+            .allowsHitTesting(!playerOverlay.isPresented)
+            .accessibilityHidden(playerOverlay.isPresented)
 
-            if phase != .collapsed {
-                playerLayer
+            if playerOverlay.isPresented {
+                PlayerOverlayHostView(coordinator: playerOverlay)
                     .transition(.identity)
                     .zIndex(100)
             }
         }
         .overlay(alignment: .top) {
-            if let notice = player.skipNotice {
+            if let notice = player.playerToast ?? player.skipNotice {
                 Text(notice)
-                    .font(.subheadline)
+                    .font(.subheadline.weight(.medium))
                     .lineLimit(2)
+                    .multilineTextAlignment(.center)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
                     .background(.regularMaterial, in: Capsule())
-                    .padding()
+                    .padding(.top, 8)
+                    .padding(.horizontal, 16)
                     .allowsHitTesting(false)
+                    .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
+        .animation(.easeInOut(duration: 0.2), value: player.playerToast ?? player.skipNotice)
         .environment(\.playSelection, PlaySelection(expand: expand))
         .onChange(of: selectedTab) { _, newTab in
             if hideHomeTab && newTab == 0 {
@@ -243,15 +240,7 @@ private struct MainTabView: View {
         }
         .onChange(of: player.currentSong?.id) { _, id in
             if id == nil {
-                token += 1
-                phase = .collapsed
-                progress = 0
-                miniAnchor = nil
-                playerAnchors = [:]
-                collapseAnchor = .large
-                heroFrom = nil
-                heroTo = nil
-                useHeroCover = false
+                playerOverlay.resetToCollapsed()
             }
         }
         .fullScreenCover(isPresented: Binding(
@@ -306,176 +295,26 @@ private struct MainTabView: View {
         }
     }
 
-    private var playerLayer: some View {
-        AnimatableProgressReader(progress: progress) { p in
-            let currentPresentation: PlayerPresentation = heroActive
-                ? PlayerPresentation(
-                    progress: p,
-                    reduceMotion: reduceMotion,
-                    useHeroCover: useHeroCover,
-                    isTransitioning: transitioning,
-                    isInteractiveDismiss: phase == .draggingCollapse,
-                    // 展开时保持整屏满铺（覆盖顶部安全区，无上方空缺），由背景淡入与封面 Hero 驱动连续过渡；
-                    // 收起/跟手退出保留向下缩小收进迷你播放器动画。
-                    suppressSurfaceTransform: phase == .expanding
-                )
-                : .settled
-            ZStack {
-                FullPlayerView(
-                    presentation: currentPresentation,
-                    onCollapseAnchorChange: { collapseAnchor = $0 },
-                    onInteractiveDismissChanged: updateInteractiveCollapse,
-                    onInteractiveDismissEnded: finishInteractiveCollapse,
-                    onDismiss: collapse
-                )
-                .allowsHitTesting(!transitioning)
-                .accessibilityHidden(transitioning)
-
-                if transitioning {
-                    Color.clear.ignoresSafeArea().contentShape(Rectangle()).onTapGesture {}
-                }
-                if heroActive, useHeroCover, let heroFrom, let heroTo, let song = player.currentSong {
-                    HeroCoverOverlay(url: library.displaySong(song).coverURL, from: heroFrom, to: heroTo, progress: p)
-                }
-            }
-        }
-        .onPreferenceChange(HeroAnchorKey.self) { anchors in
-            if phase == .expanded || phase == .expanding {
-                playerAnchors = anchors
-            }
-            if phase == .expanding, heroTo == nil, useHeroCover, let large = anchors[.large] {
-                startExpansion(destination: large)
-            }
-        }
-        .onAppear {
-            if !useHeroCover {
-                startExpansion(destination: nil)
-            }
-        }
-    }
-
     private func expand() {
-        guard phase == .collapsed, player.currentSong != nil else { return }
-        token += 1
-        let request = token
-        heroFrom = miniAnchor
-        collapseAnchor = .large
-        useHeroCover = !reduceMotion && heroFrom != nil
-        heroTo = nil
-        phase = .expanding
-
-        Task { @MainActor in
-            // 每次使用当前布局的首帧锚点，避免复用沉浸模式、旋转或字体变化前的坐标。
-            try? await Task.sleep(for: .milliseconds(50))
-            guard token == request else { return }
-            startExpansion(destination: nil)
-        }
-    }
-
-    private func startExpansion(destination: HeroCoverFrame?) {
-        // 目标进度一经写入，后续布局回报和超时任务都不能重复启动。
-        guard phase == .expanding, progress == 0 else { return }
-        heroTo = destination
-        useHeroCover = useHeroCover && destination != nil
-        animatePlayer(expanding: true)
-    }
-
-    private func collapse() {
-        guard phase == .expanded else { return }
-        token += 1
-        heroFrom = miniAnchor
-        heroTo = collapseAnchor.flatMap { playerAnchors[$0] }
-        useHeroCover = !reduceMotion && heroFrom != nil && heroTo != nil
-        phase = .collapsing
-        animatePlayer(expanding: false)
-    }
-
-    private func updateInteractiveCollapse(_ dismissProgress: Double) {
-        let clamped = dismissProgress.isFinite ? min(1, max(0, dismissProgress)) : 0
-        if phase == .expanded {
-            guard player.currentSong != nil else { return }
-            token += 1
-            heroFrom = miniAnchor
-            heroTo = collapseAnchor.flatMap { playerAnchors[$0] }
-            useHeroCover = !reduceMotion && heroFrom != nil && heroTo != nil
-            phase = .draggingCollapse
-        }
-        guard phase == .draggingCollapse else { return }
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            progress = 1 - clamped
-        }
-    }
-
-    private func finishInteractiveCollapse(commit: Bool) {
-        if phase == .expanded {
-            if commit { collapse() }
-            return
-        }
-        guard phase == .draggingCollapse else { return }
-        token += 1
-        let request = token
-        let target: Double = commit ? 0 : 1
-        if abs(progress - target) < 0.0005 {
-            progress = target
-            phase = commit ? .collapsed : .expanded
-            heroFrom = nil
-            heroTo = nil
-            useHeroCover = false
-            if commit { playerAnchors = [:] }
-            return
-        }
-        phase = commit ? .collapsing : .restoring
-        let animation = commit
-            ? PlayerTransitionCurves.collapse(reduceMotion: reduceMotion)
-            : PlayerTransitionCurves.restore(reduceMotion: reduceMotion)
-        withAnimation(animation, completionCriteria: .logicallyComplete) {
-            progress = target
-        } completion: {
-            guard token == request else { return }
-            phase = commit ? .collapsed : .expanded
-            heroFrom = nil
-            heroTo = nil
-            useHeroCover = false
-            if commit { playerAnchors = [:] }
-        }
-    }
-
-    private func animatePlayer(expanding: Bool) {
-        let request = token
-        let animation = expanding
-            ? PlayerTransitionCurves.expand(reduceMotion: reduceMotion)
-            : PlayerTransitionCurves.collapse(reduceMotion: reduceMotion)
-        withAnimation(animation, completionCriteria: .logicallyComplete) {
-            progress = expanding ? 1 : 0
-        } completion: {
-            guard token == request else { return }
-            phase = expanding ? .expanded : .collapsed
-            heroFrom = nil
-            heroTo = nil
-            useHeroCover = false
-            if !expanding { playerAnchors = [:] }
-        }
+        playerOverlay.expand(
+            coverURL: currentCoverURL,
+            hasSong: player.currentSong != nil,
+            reduceMotion: reduceMotion
+        )
     }
 
     // 在 Tab 或底部附件内部接收偏好值，避免依赖跨容器传播。
     private func miniPlayer(tab: Int? = nil, accessory: Bool = false) -> some View {
         let active = tab == nil || tab == selectedTab
-        return AnimatableProgressReader(progress: progress) { p in
-            let visible = phase == .collapsed || (phase == .expanding && heroTo == nil && useHeroCover)
-            MiniPlayerBar(
-                coverOpacity: visible ? 1 : (useHeroCover ? 0 : 1 - p),
-                isAnchorActive: active,
-                inBottomAccessory: accessory,
-                onExpand: expand
-            )
-        }
-        .onPreferenceChange(HeroAnchorKey.self) { anchors in
-            if tab == nil || tab == selectedTab {
-                miniAnchor = anchors[.mini]
+        return MiniPlayerCoverHostView(
+            driver: playerOverlay.driver,
+            isAnchorActive: active,
+            inBottomAccessory: accessory,
+            onExpand: expand,
+            onMiniAnchorChange: { frame in
+                playerOverlay.updateMiniAnchor(frame)
             }
-        }
+        )
     }
 
     private func consumePendingShortcut() {
@@ -665,5 +504,114 @@ private struct TabBarBottomAccessoryModifier<Accessory: View>: ViewModifier {
 private extension View {
     func tabVisibility(_ active: Bool) -> some View {
         opacity(active ? 1 : 0).allowsHitTesting(active).accessibilityHidden(!active)
+    }
+}
+
+/// 播放器覆盖层宿主：仅订阅低频 `coordinator.phase`，将高频 `driver` 透传给 GPU 变换叶视图与 HeroCoverOverlay，
+/// 拖动手势期间绝不触发 MainTabView / FullPlayerView 全树重绘。
+@MainActor
+private struct PlayerOverlayHostView: View {
+    @ObservedObject var coordinator: PlayerOverlayCoordinator
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var library: LibraryStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var currentCoverURL: URL? {
+        player.currentSong.flatMap { library.displaySong($0).coverURL }
+    }
+
+    var body: some View {
+        ZStack {
+            FullPlayerView(
+                overlayPhase: coordinator.phase,
+                transitionDriver: coordinator.driver,
+                onCollapseAnchorChange: { coordinator.updateCollapseAnchor($0) },
+                onInteractiveDismissChanged: { fraction in
+                    coordinator.updateInteractiveCollapse(
+                        fraction,
+                        coverURL: currentCoverURL,
+                        hasSong: player.currentSong != nil,
+                        reduceMotion: reduceMotion
+                    )
+                },
+                onInteractiveDismissEnded: { commit in
+                    coordinator.finishInteractiveCollapse(
+                        commit: commit,
+                        coverURL: currentCoverURL,
+                        reduceMotion: reduceMotion
+                    )
+                },
+                onDismiss: {
+                    coordinator.collapse(coverURL: currentCoverURL, reduceMotion: reduceMotion)
+                }
+            )
+            .allowsHitTesting(!coordinator.isTransitioning)
+            .accessibilityHidden(coordinator.isTransitioning)
+
+            if coordinator.isTransitioning {
+                Color.clear.ignoresSafeArea().contentShape(Rectangle()).onTapGesture {}
+            }
+
+            PlayerHeroOverlayHost(
+                driver: coordinator.driver,
+                coverURL: currentCoverURL
+            )
+        }
+        .onPreferenceChange(HeroAnchorKey.self) { anchors in
+            coordinator.handlePlayerAnchors(anchors, reduceMotion: reduceMotion)
+        }
+        .onAppear {
+            if !coordinator.driver.useHeroCover {
+                coordinator.startExpansion(destination: nil, reduceMotion: reduceMotion)
+            }
+        }
+    }
+}
+
+@MainActor
+private struct PlayerHeroOverlayHost: View {
+    @ObservedObject var driver: PlayerTransitionDriver
+    let coverURL: URL?
+
+    var body: some View {
+        if driver.phase.heroActive, driver.useHeroCover,
+           let from = driver.heroFrom, let to = driver.heroTo {
+            AnimatableProgressReader(progress: driver.progress) { p in
+                HeroCoverOverlay(
+                    url: coverURL,
+                    cachedImage: driver.heroCoverImage,
+                    from: from,
+                    to: to,
+                    progress: p
+                )
+            }
+        }
+    }
+}
+
+@MainActor
+private struct MiniPlayerCoverHostView: View {
+    @ObservedObject var driver: PlayerTransitionDriver
+    let isAnchorActive: Bool
+    let inBottomAccessory: Bool
+    let onExpand: () -> Void
+    let onMiniAnchorChange: (HeroCoverFrame?) -> Void
+
+    var body: some View {
+        AnimatableProgressReader(progress: driver.progress) { p in
+            let visible = driver.phase == .collapsed
+                || (driver.phase == .expanding && driver.heroTo == nil && driver.useHeroCover)
+            MiniPlayerBar(
+                coverOpacity: visible ? 1 : (driver.useHeroCover ? 0 : 1 - p),
+                isAnchorActive: isAnchorActive,
+                inBottomAccessory: inBottomAccessory,
+                onExpand: onExpand
+            )
+        }
+        .onPreferenceChange(HeroAnchorKey.self) { anchors in
+            if isAnchorActive {
+                onMiniAnchorChange(anchors[.mini])
+            }
+        }
     }
 }

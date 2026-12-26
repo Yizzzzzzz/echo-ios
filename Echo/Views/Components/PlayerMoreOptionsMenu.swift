@@ -17,8 +17,8 @@ struct EchoFileExportSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
-/// 播放器更多菜单的稳定纯值输入（去掉歌词加载态/来源文案/音质文案/DownloadStore 订阅等易变字段），
-/// 避免异步歌词、音质、音源或下载状态变化触发 Menu 重建与回顶。
+/// 播放器更多菜单的稳定纯值输入；配合 UIKit UIButton + UIMenu 冻结门控，
+/// 菜单打开期间绝不替换 button.menu，待关闭动画结束后再应用缓存的最新状态。
 struct PlayerMoreOptionsState: Equatable, Sendable {
     let songID: String?
     let isFavorite: Bool
@@ -30,13 +30,44 @@ struct PlayerMoreOptionsState: Equatable, Sendable {
     let publicURL: URL?
     let isShowingLyrics: Bool
     let lyricDisplayMode: LyricDisplayMode
+    let lyricSourceStatus: LyricSourceStatus
     let buttonSize: CGFloat
     let accessibilityLabel: String
+
+    init(
+        songID: String?,
+        isFavorite: Bool,
+        isDisliked: Bool,
+        hasPlaylists: Bool,
+        downloadedURL: URL?,
+        displayTitle: String,
+        displayArtist: String,
+        publicURL: URL?,
+        isShowingLyrics: Bool,
+        lyricDisplayMode: LyricDisplayMode,
+        lyricSourceStatus: LyricSourceStatus = .idle(),
+        buttonSize: CGFloat,
+        accessibilityLabel: String
+    ) {
+        self.songID = songID
+        self.isFavorite = isFavorite
+        self.isDisliked = isDisliked
+        self.hasPlaylists = hasPlaylists
+        self.downloadedURL = downloadedURL
+        self.displayTitle = displayTitle
+        self.displayArtist = displayArtist
+        self.publicURL = publicURL
+        self.isShowingLyrics = isShowingLyrics
+        self.lyricDisplayMode = lyricDisplayMode
+        self.lyricSourceStatus = lyricSourceStatus
+        self.buttonSize = buttonSize
+        self.accessibilityLabel = accessibilityLabel
+    }
 
     var hasSong: Bool { songID != nil }
 }
 
-/// 播放器更多菜单的回调集合（不参与 Equatable 比较；已清理查看歌词/分享歌曲/播放队列/一起听/收起播放器/下载死回调）。
+/// 播放器更多菜单的回调集合（不参与 Equatable 比较；歌曲级操作在菜单构建/打开时绑定到对应 songID）。
 struct PlayerMoreOptionsActions {
     var onToggleFavorite: (() -> Void)? = nil
     var onToggleDislike: (() -> Void)? = nil
@@ -56,8 +87,439 @@ struct PlayerMoreOptionsActions {
     var onShowSongWiki: (() -> Void)? = nil
 }
 
-/// 播放器右上角「...」菜单叶视图：不订阅 DownloadStore/AudioPlayerManager/LibraryStore，
-/// 仅在稳定快照变化时才重绘 Menu，防止菜单刷新回顶。
+/// UIKit 菜单打开期冻结与待更新状态门控（纯值状态机，支持单测）：
+/// - 菜单关闭时：状态变化立即生效并返回待应用快照；
+/// - 菜单打开时：绝不替换 `button.menu`，仅缓存最新 `pendingState` 并锁定打开时的 `openSongID`；
+/// - 关闭动画结束后：统一释放冻结并应用挂起的最新状态。
+struct PlayerMoreMenuGate: Equatable, Sendable {
+    private(set) var isMenuOpen: Bool = false
+    private(set) var appliedState: PlayerMoreOptionsState?
+    private(set) var pendingState: PlayerMoreOptionsState?
+    private(set) var openSongID: String?
+
+    @discardableResult
+    mutating func receive(_ state: PlayerMoreOptionsState) -> PlayerMoreOptionsState? {
+        if isMenuOpen {
+            pendingState = (state != appliedState) ? state : nil
+            return nil
+        }
+        guard state != appliedState else { return nil }
+        appliedState = state
+        pendingState = nil
+        return state
+    }
+
+    mutating func menuWillDisplay() {
+        isMenuOpen = true
+        openSongID = appliedState?.songID
+    }
+
+    mutating func menuDidEnd() -> PlayerMoreOptionsState? {
+        isMenuOpen = false
+        openSongID = nil
+        guard let pending = pendingState else { return nil }
+        pendingState = nil
+        guard pending != appliedState else { return nil }
+        appliedState = pending
+        return pending
+    }
+
+    mutating func resetIfDetached() -> PlayerMoreOptionsState? {
+        guard isMenuOpen else { return nil }
+        return menuDidEnd()
+    }
+}
+
+/// 原生 UIKit `UIMenu` 构建器：支持内联分组、副标题与勾选状态，完全兼容 iOS 17+ 与 iOS 26 Liquid Glass。
+@MainActor
+enum PlayerMoreMenuBuilder {
+    static func buildMenu(state: PlayerMoreOptionsState, actions: PlayerMoreOptionsActions) -> UIMenu {
+        var sections: [UIMenuElement] = []
+
+        if state.hasSong {
+            let songItems = buildSongItems(state: state, actions: actions)
+            if !songItems.isEmpty {
+                sections.append(UIMenu(title: "歌曲", options: .displayInline, children: songItems))
+            }
+        }
+
+        let lyricItems = buildLyricItems(state: state, actions: actions)
+        if !lyricItems.isEmpty {
+            sections.append(UIMenu(title: "歌词", options: .displayInline, children: lyricItems))
+        }
+
+        let playbackItems = buildPlaybackAndPageItems(state: state, actions: actions)
+        if !playbackItems.isEmpty {
+            sections.append(UIMenu(title: "播放与页面", options: .displayInline, children: playbackItems))
+        }
+
+        return UIMenu(title: "", children: sections)
+    }
+
+    private static func buildSongItems(
+        state: PlayerMoreOptionsState,
+        actions: PlayerMoreOptionsActions
+    ) -> [UIMenuElement] {
+        var items: [UIMenuElement] = []
+
+        if let onToggleFavorite = actions.onToggleFavorite {
+            items.append(UIAction(
+                title: state.isFavorite ? "取消收藏" : "收藏歌曲",
+                image: UIImage(systemName: state.isFavorite ? "heart.fill" : "heart")
+            ) { _ in
+                onToggleFavorite()
+            })
+        }
+
+        if let onToggleDislike = actions.onToggleDislike {
+            items.append(UIAction(
+                title: state.isDisliked ? "取消不喜欢" : "不喜欢",
+                image: UIImage(systemName: state.isDisliked ? "hand.thumbsdown.fill" : "hand.thumbsdown")
+            ) { _ in
+                onToggleDislike()
+            })
+        }
+
+        if let onShowArtist = actions.onShowArtist {
+            items.append(UIAction(
+                title: "查看歌手",
+                image: UIImage(systemName: "person")
+            ) { _ in
+                onShowArtist()
+            })
+        }
+
+        if let onEditSong = actions.onEditSong {
+            items.append(UIAction(
+                title: "编辑歌曲信息",
+                image: UIImage(systemName: "pencil")
+            ) { _ in
+                onEditSong()
+            })
+        }
+
+        if let onAddToPlaylist = actions.onAddToPlaylist {
+            items.append(UIAction(
+                title: "加入到歌单…",
+                image: UIImage(systemName: "text.badge.plus"),
+                attributes: state.hasPlaylists ? [] : [.disabled]
+            ) { _ in
+                onAddToPlaylist()
+            })
+        }
+
+        if let downloadedURL = state.downloadedURL, let onExportDownloaded = actions.onExportDownloaded {
+            items.append(UIAction(
+                title: "导出已下载音频文件",
+                image: UIImage(systemName: "square.and.arrow.up")
+            ) { _ in
+                onExportDownloaded(downloadedURL)
+            })
+        }
+
+        if let publicURL = state.publicURL {
+            items.append(UIAction(
+                title: "复制歌曲链接",
+                image: UIImage(systemName: "link")
+            ) { _ in
+                UIPasteboard.general.string = publicURL.absoluteString
+            })
+        }
+
+        let copyText = "\(state.displayTitle) - \(state.displayArtist)"
+        items.append(UIAction(
+            title: "复制歌曲信息",
+            image: UIImage(systemName: "doc.on.doc")
+        ) { _ in
+            UIPasteboard.general.string = copyText
+        })
+
+        return items
+    }
+
+    private static func buildLyricItems(
+        state: PlayerMoreOptionsState,
+        actions: PlayerMoreOptionsActions
+    ) -> [UIMenuElement] {
+        var items: [UIMenuElement] = []
+
+        if let onSelectDisplayMode = actions.onSelectDisplayMode {
+            let modeChildren = LyricDisplayMode.allCases.map { mode in
+                UIAction(
+                    title: mode.displayName,
+                    state: mode == state.lyricDisplayMode ? .on : .off
+                ) { _ in
+                    onSelectDisplayMode(mode)
+                }
+            }
+            let displayMenu = UIMenu(
+                title: "显示模式",
+                image: UIImage(systemName: "character.bubble"),
+                children: modeChildren
+            )
+            displayMenu.subtitle = state.lyricDisplayMode.displayName
+            items.append(displayMenu)
+        }
+
+        if let onSelectLyricSource = actions.onSelectLyricSource {
+            let status = state.lyricSourceStatus
+            let sourceChildren = LyricSourcePreference.allCases.map { source -> UIAction in
+                let title = source.isAvailable ? source.displayName : "\(source.displayName)（需镜像配置）"
+                let action = UIAction(
+                    title: title,
+                    attributes: source.isAvailable ? [] : [.disabled],
+                    state: source == status.preferredSource ? .on : .off
+                ) { _ in
+                    onSelectLyricSource(source)
+                }
+                action.subtitle = status.submenuItemSubtitle(for: source)
+                return action
+            }
+            let sourceMenu = UIMenu(
+                title: "切换歌词来源",
+                image: UIImage(systemName: "text.magnifyingglass"),
+                children: sourceChildren
+            )
+            sourceMenu.subtitle = status.menuSubtitle
+            items.append(sourceMenu)
+        }
+
+        if let onShowLyricPreferences = actions.onShowLyricPreferences {
+            items.append(UIAction(
+                title: "字号与歌词偏移",
+                image: UIImage(systemName: "textformat.size")
+            ) { _ in
+                onShowLyricPreferences()
+            })
+        }
+
+        if let onStartSelectingLines = actions.onStartSelectingLines {
+            items.append(UIAction(
+                title: "选行复制 / 分享卡",
+                image: UIImage(systemName: "checkmark.circle"),
+                attributes: state.isShowingLyrics ? [] : [.disabled]
+            ) { _ in
+                onStartSelectingLines()
+            })
+        }
+
+        if let onEditLyrics = actions.onEditLyrics {
+            items.append(UIAction(
+                title: "编辑与匹配歌词",
+                image: UIImage(systemName: "square.and.pencil")
+            ) { _ in
+                onEditLyrics()
+            })
+        }
+
+        return items
+    }
+
+    private static func buildPlaybackAndPageItems(
+        state: PlayerMoreOptionsState,
+        actions: PlayerMoreOptionsActions
+    ) -> [UIMenuElement] {
+        var items: [UIMenuElement] = []
+
+        if let onSwitchSource = actions.onSwitchSource {
+            items.append(UIAction(
+                title: "切换音源",
+                image: UIImage(systemName: "arrow.triangle.2.circlepath")
+            ) { _ in
+                onSwitchSource()
+            })
+        }
+
+        if let onShowQuality = actions.onShowQuality {
+            items.append(UIAction(
+                title: "音质与规格",
+                image: UIImage(systemName: "hifispeaker")
+            ) { _ in
+                onShowQuality()
+            })
+        }
+
+        if let onShowArtwork = actions.onShowArtwork {
+            items.append(UIAction(
+                title: "查看封面原图",
+                image: UIImage(systemName: "photo")
+            ) { _ in
+                onShowArtwork()
+            })
+        }
+
+        if let onImmersive = actions.onImmersive {
+            items.append(UIAction(
+                title: "沉浸模式",
+                image: UIImage(systemName: "arrow.up.left.and.arrow.down.right"),
+                attributes: state.isShowingLyrics ? [.disabled] : []
+            ) { _ in
+                onImmersive()
+            })
+        }
+
+        if let onShowSongWiki = actions.onShowSongWiki {
+            items.append(UIAction(
+                title: "歌曲百科",
+                image: UIImage(systemName: "book.pages")
+            ) { _ in
+                onShowSongWiki()
+            })
+        }
+
+        return items
+    }
+}
+
+@MainActor
+private final class PlayerMoreMenuButton: UIButton {
+    var onMenuWillDisplay: (() -> Void)?
+    var onMenuWillEnd: ((UIContextMenuInteractionAnimating?) -> Void)?
+    var onDetachedFromWindow: (() -> Void)?
+
+    override func contextMenuInteraction(
+        _ interaction: UIContextMenuInteraction,
+        willDisplayMenuFor configuration: UIContextMenuConfiguration,
+        animator: UIContextMenuInteractionAnimating?
+    ) {
+        super.contextMenuInteraction(interaction, willDisplayMenuFor: configuration, animator: animator)
+        onMenuWillDisplay?()
+    }
+
+    override func contextMenuInteraction(
+        _ interaction: UIContextMenuInteraction,
+        willEndFor configuration: UIContextMenuConfiguration,
+        animator: UIContextMenuInteractionAnimating?
+    ) {
+        super.contextMenuInteraction(interaction, willEndFor: configuration, animator: animator)
+        onMenuWillEnd?(animator)
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil {
+            onDetachedFromWindow?()
+        }
+    }
+}
+
+/// UIKit `UIButton(showsMenuAsPrimaryAction)` 桥接：彻底避免 SwiftUI `Menu` 在异步状态更新或切歌时重建跳回顶部。
+@MainActor
+private struct PlayerMoreOptionsUIKitBridge: UIViewRepresentable {
+    let state: PlayerMoreOptionsState
+    let actions: PlayerMoreOptionsActions
+
+    @MainActor
+    final class Coordinator {
+        var gate = PlayerMoreMenuGate()
+        var appliedActions = PlayerMoreOptionsActions()
+        var pendingActions: PlayerMoreOptionsActions?
+        weak var button: PlayerMoreMenuButton?
+
+        func applyUpdate(state: PlayerMoreOptionsState, actions: PlayerMoreOptionsActions, to button: PlayerMoreMenuButton) {
+            self.button = button
+            button.accessibilityLabel = state.accessibilityLabel
+            if gate.isMenuOpen {
+                _ = gate.receive(state)
+                pendingActions = actions
+                return
+            }
+            if let nextState = gate.receive(state) {
+                appliedActions = actions
+                pendingActions = nil
+                button.menu = PlayerMoreMenuBuilder.buildMenu(state: nextState, actions: actions)
+            }
+        }
+
+        func handleMenuWillDisplay() {
+            gate.menuWillDisplay()
+        }
+
+        func handleMenuWillEnd(animator: UIContextMenuInteractionAnimating?) {
+            let finish: @MainActor () -> Void = { [weak self] in
+                self?.flushAfterClose()
+            }
+            if let animator {
+                animator.addCompletion {
+                    Task { @MainActor in finish() }
+                }
+            } else {
+                Task { @MainActor in finish() }
+            }
+        }
+
+        func handleDetachedFromWindow() {
+            guard gate.isMenuOpen else { return }
+            let nextState = gate.resetIfDetached()
+            applyPendingAfterClose(nextState: nextState)
+        }
+
+        private func flushAfterClose() {
+            guard gate.isMenuOpen else { return }
+            let nextState = gate.menuDidEnd()
+            applyPendingAfterClose(nextState: nextState)
+        }
+
+        private func applyPendingAfterClose(nextState: PlayerMoreOptionsState?) {
+            let queuedActions = pendingActions
+            pendingActions = nil
+            if let queuedActions {
+                appliedActions = queuedActions
+            }
+            guard let button else { return }
+            if let nextState {
+                button.menu = PlayerMoreMenuBuilder.buildMenu(state: nextState, actions: appliedActions)
+            } else if queuedActions != nil, let current = gate.appliedState {
+                button.menu = PlayerMoreMenuBuilder.buildMenu(state: current, actions: appliedActions)
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIView(context: Context) -> PlayerMoreMenuButton {
+        let button = PlayerMoreMenuButton(type: .system)
+        var config = UIButton.Configuration.plain()
+        config.baseForegroundColor = .white
+        config.contentInsets = .zero
+        let symbolConfig = UIImage.SymbolConfiguration(pointSize: 18, weight: .semibold)
+        config.image = UIImage(systemName: "ellipsis", withConfiguration: symbolConfig)
+        button.configuration = config
+        button.tintColor = .white
+        button.showsMenuAsPrimaryAction = true
+        button.preferredMenuElementOrder = .fixed
+        button.accessibilityLabel = state.accessibilityLabel
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.setContentHuggingPriority(.required, for: .vertical)
+
+        let coordinator = context.coordinator
+        button.onMenuWillDisplay = { [weak coordinator] in
+            coordinator?.handleMenuWillDisplay()
+        }
+        button.onMenuWillEnd = { [weak coordinator] animator in
+            coordinator?.handleMenuWillEnd(animator: animator)
+        }
+        button.onDetachedFromWindow = { [weak coordinator] in
+            coordinator?.handleDetachedFromWindow()
+        }
+
+        coordinator.applyUpdate(state: state, actions: actions, to: button)
+        return button
+    }
+
+    func updateUIView(_ uiView: PlayerMoreMenuButton, context: Context) {
+        context.coordinator.applyUpdate(state: state, actions: actions, to: uiView)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: PlayerMoreMenuButton, context: Context) -> CGSize? {
+        CGSize(width: state.buttonSize, height: state.buttonSize)
+    }
+}
+
+/// 播放器右上角「...」菜单叶视图：基于 UIKit `UIButton` + 预构建 `UIMenu`，
+/// 菜单展开期间完全冻结，关闭动画完成后再同步待更新状态，防止菜单刷新回顶或切歌误操作。
 @MainActor
 struct PlayerMoreOptionsMenuLeaf: View, Equatable {
     let state: PlayerMoreOptionsState
@@ -68,162 +530,8 @@ struct PlayerMoreOptionsMenuLeaf: View, Equatable {
     }
 
     var body: some View {
-        Menu {
-            if state.hasSong {
-                songSection
-            }
-            lyricsSection
-            playbackAndPageSection
-        } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: state.buttonSize, height: state.buttonSize)
-                .contentShape(Rectangle())
-        }
-        .accessibilityLabel(state.accessibilityLabel)
-    }
-
-    @ViewBuilder
-    private var songSection: some View {
-        Section("歌曲") {
-            if let onToggleFavorite = actions.onToggleFavorite {
-                Button(action: onToggleFavorite) {
-                    Label(
-                        state.isFavorite ? "取消收藏" : "收藏歌曲",
-                        systemImage: state.isFavorite ? "heart.fill" : "heart"
-                    )
-                }
-            }
-            if let onToggleDislike = actions.onToggleDislike {
-                Button(action: onToggleDislike) {
-                    Label(
-                        state.isDisliked ? "取消不喜欢" : "不喜欢",
-                        systemImage: state.isDisliked ? "hand.thumbsdown.fill" : "hand.thumbsdown"
-                    )
-                }
-            }
-            if let onShowArtist = actions.onShowArtist {
-                Button(action: onShowArtist) {
-                    Label("查看歌手", systemImage: "person")
-                }
-            }
-            if let onEditSong = actions.onEditSong {
-                Button(action: onEditSong) {
-                    Label("编辑歌曲信息", systemImage: "pencil")
-                }
-            }
-            if let onAddToPlaylist = actions.onAddToPlaylist {
-                Button(action: onAddToPlaylist) {
-                    Label("加入到歌单…", systemImage: "text.badge.plus")
-                }
-                .disabled(!state.hasPlaylists)
-            }
-            if let downloadedURL = state.downloadedURL, let onExportDownloaded = actions.onExportDownloaded {
-                Button {
-                    onExportDownloaded(downloadedURL)
-                } label: {
-                    Label("导出已下载音频文件", systemImage: "square.and.arrow.up")
-                }
-            }
-            if let publicURL = state.publicURL {
-                Button {
-                    UIPasteboard.general.string = publicURL.absoluteString
-                } label: {
-                    Label("复制歌曲链接", systemImage: "link")
-                }
-            }
-            Button {
-                UIPasteboard.general.string = "\(state.displayTitle) - \(state.displayArtist)"
-            } label: {
-                Label("复制歌曲信息", systemImage: "doc.on.doc")
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var lyricsSection: some View {
-        Section("歌词") {
-            if let onSelectDisplayMode = actions.onSelectDisplayMode {
-                Menu {
-                    ForEach(LyricDisplayMode.allCases) { mode in
-                        Button {
-                            onSelectDisplayMode(mode)
-                        } label: {
-                            if mode == state.lyricDisplayMode {
-                                Label(mode.displayName, systemImage: "checkmark")
-                            } else {
-                                Text(mode.displayName)
-                            }
-                        }
-                    }
-                } label: {
-                    Label("显示模式（\(state.lyricDisplayMode.displayName)）", systemImage: "character.bubble")
-                }
-            }
-            if let onSelectLyricSource = actions.onSelectLyricSource {
-                Menu {
-                    ForEach(LyricSourcePreference.allCases) { source in
-                        Button {
-                            onSelectLyricSource(source)
-                        } label: {
-                            Text(source.isAvailable ? source.displayName : "\(source.displayName)（需镜像配置）")
-                        }
-                        .disabled(!source.isAvailable)
-                    }
-                } label: {
-                    Label("切换歌词来源", systemImage: "text.magnifyingglass")
-                }
-            }
-            if let onShowLyricPreferences = actions.onShowLyricPreferences {
-                Button(action: onShowLyricPreferences) {
-                    Label("字号与歌词偏移", systemImage: "textformat.size")
-                }
-            }
-            if let onStartSelectingLines = actions.onStartSelectingLines {
-                Button(action: onStartSelectingLines) {
-                    Label("选行复制 / 分享卡", systemImage: "checkmark.circle")
-                }
-                .disabled(!state.isShowingLyrics)
-            }
-            if let onEditLyrics = actions.onEditLyrics {
-                Button(action: onEditLyrics) {
-                    Label("编辑与匹配歌词", systemImage: "square.and.pencil")
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var playbackAndPageSection: some View {
-        Section("播放与页面") {
-            if let onSwitchSource = actions.onSwitchSource {
-                Button(action: onSwitchSource) {
-                    Label("切换音源", systemImage: "arrow.triangle.2.circlepath")
-                }
-            }
-            if let onShowQuality = actions.onShowQuality {
-                Button(action: onShowQuality) {
-                    Label("音质与规格", systemImage: "hifispeaker")
-                }
-            }
-            if let onShowArtwork = actions.onShowArtwork {
-                Button(action: onShowArtwork) {
-                    Label("查看封面原图", systemImage: "photo")
-                }
-            }
-            if let onImmersive = actions.onImmersive {
-                Button(action: onImmersive) {
-                    Label("沉浸模式", systemImage: "arrow.up.left.and.arrow.down.right")
-                }
-                .disabled(state.isShowingLyrics)
-            }
-            if let onShowSongWiki = actions.onShowSongWiki {
-                Button(action: onShowSongWiki) {
-                    Label("歌曲百科", systemImage: "book.pages")
-                }
-            }
-        }
+        PlayerMoreOptionsUIKitBridge(state: state, actions: actions)
+            .frame(width: state.buttonSize, height: state.buttonSize)
     }
 }
 
@@ -300,6 +608,13 @@ struct LyricOffsetControlView: View {
                 .opacity(canIncrease ? 1 : 0.4)
                 .accessibilityLabel("歌词延后 0.5 秒")
             }
+
+            Text(player.lyricSourceStatus.detailLineText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .truncationMode(.tail)
 
             if let sourceKey = player.lyricSourceKey, abs(player.lyricDefaultOffset) > 0.001 {
                 Text(String(

@@ -9,6 +9,7 @@ struct MarqueeText: View {
     let text: String
     let font: Font
     var alignment: Alignment = .leading
+    var isActive: Bool = true
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var textWidth: CGFloat = 0
@@ -19,7 +20,7 @@ struct MarqueeText: View {
     private let spacing: CGFloat = 40
 
     private var shouldScroll: Bool {
-        !reduceMotion && textWidth > containerWidth + 2 && containerWidth > 0
+        isActive && !reduceMotion && textWidth > containerWidth + 2 && containerWidth > 0
     }
 
     var body: some View {
@@ -48,6 +49,9 @@ struct MarqueeText: View {
                 restartAnimation()
             }
             .onChange(of: text) { _, _ in
+                restartAnimation()
+            }
+            .onChange(of: isActive) { _, _ in
                 restartAnimation()
             }
         }

@@ -205,6 +205,20 @@ struct ResolvedAudio: Sendable {
         return copy
     }
 
+    func withSourceName(_ name: String) -> ResolvedAudio {
+        var copy = ResolvedAudio(
+            url: url,
+            sourceName: name,
+            headers: headers,
+            backupURLs: backupURLs,
+            playbackSource: playbackSource,
+            probedDuration: probedDuration
+        )
+        copy.candidateID = candidateID
+        copy.attemptedPin = attemptedPin
+        return copy
+    }
+
     func withProbedDuration(_ duration: TimeInterval?) -> ResolvedAudio {
         var copy = self
         copy.probedDuration = duration

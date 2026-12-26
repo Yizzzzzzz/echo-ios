@@ -322,9 +322,13 @@ final class DlnaCastManager: ObservableObject {
                                    stopOnFinished: false)
     }
 
-    /// Player changed song while casting (tap / FM refill / queue edit):
+    /// Player changed song while casting (tap / FM refill / queue edit / source switch):
     /// the song is resolving with autoplay off; cast it once resolved.
-    func castResolvedCurrentSong(targetGeneration: UUID) {
+    func castResolvedCurrentSong(
+        targetGeneration: UUID,
+        startPosition: TimeInterval = 0,
+        restoreWasPlaying: Bool = true
+    ) {
         Task {
             await acquireHandover()
             defer { releaseHandover() }
@@ -335,8 +339,8 @@ final class DlnaCastManager: ObservableObject {
             switch await waitForResolved(before: targetGeneration, exactTarget: true) {
             case .resolved:
                 handledResolveGeneration = targetGeneration
-                await castCurrentLocked(to: device, startPosition: 0,
-                                        restoreWasPlaying: true)
+                await castCurrentLocked(to: device, startPosition: startPosition,
+                                        restoreWasPlaying: restoreWasPlaying)
             case .superseded:
                 return // a newer song change queued its own follow-cast
             case .failed:

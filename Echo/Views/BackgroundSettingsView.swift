@@ -261,7 +261,7 @@ struct PlayerCoverBackgroundLayer: View {
                 )
 
                 if store.backdrop.dynamicEnabled {
-                    // 过渡期间不实例化/驱动 Metal Shader，仅保留配色一致的轻量渐变底，过渡完成后平滑启用。
+                    // 过渡期间不实例化/驱动 Metal Shader，仅保留配色一致的轻量渐变底；不加 opacity 过渡避免拖动首帧动画抖动。
                     if effectsSettled {
                         FlowingCoverBackground(
                             coverURL: coverURL,
@@ -269,7 +269,6 @@ struct PlayerCoverBackgroundLayer: View {
                             initialPalette: cachedPalette,
                             effectsSettled: effectsSettled
                         )
-                        .transition(.opacity)
                     }
                 } else if let blurred = activeBlurImage {
                     Image(uiImage: blurred)

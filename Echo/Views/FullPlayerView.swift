@@ -80,9 +80,26 @@ enum PlayerUpperSwipeClassifier {
     }
 }
 
+enum CoverBottomBarAction: Equatable, Identifiable, Sendable {
+    case sleepTimer
+    case dlnaCast
+    case listenTogether
+    case addToPlaylist
+
+    var id: Self { self }
+
+    static func order(forLyrics: Bool) -> [CoverBottomBarAction] {
+        forLyrics
+            ? [.sleepTimer, .dlnaCast]
+            : [.sleepTimer, .dlnaCast, .listenTogether, .addToPlaylist]
+    }
+}
+
 @MainActor
 struct FullPlayerView: View {
     var presentation: PlayerPresentation = .settled
+    var overlayPhase: PlayerOverlayPhase = .expanded
+    var transitionDriver: PlayerTransitionDriver? = nil
     var onCollapseAnchorChange: (HeroAnchorID?) -> Void = { _ in }
     var onInteractiveDismissChanged: ((Double) -> Void)? = nil
     var onInteractiveDismissEnded: ((Bool) -> Void)? = nil
@@ -131,6 +148,11 @@ struct FullPlayerView: View {
         }
     }
 
+    private final class DragVelocityBox {
+        var cover = HorizontalDragTracker()
+        var edge = HorizontalDragTracker()
+    }
+
     private typealias CoverDragDirection = PlayerUpperSwipeClassifier.Direction
     private enum EdgeDragDirection { case undecided, exiting, returning, ignored }
 
@@ -141,11 +163,10 @@ struct FullPlayerView: View {
 
     @GestureState private var coverDragActive = false
     @State private var coverDragDirection: CoverDragDirection = .undecided
-    @State private var coverDragTracker = HorizontalDragTracker()
 
     @GestureState private var edgeDragActive = false
     @State private var edgeDragDirection: EdgeDragDirection = .undecided
-    @State private var edgeDragTracker = HorizontalDragTracker()
+    @State private var dragVelocity = DragVelocityBox()
 
     @State private var fallbackDismissProgress: Double = 0
     @State private var fallbackDismissing = false
@@ -172,8 +193,8 @@ struct FullPlayerView: View {
     @State private var addingToPlaylist: Song?
     @State private var together = false
     @State private var showTimer = false
-    @State private var showArtistDetail = false
-    @State private var showSongWiki = false
+    @State private var artistDetailSong: Song?
+    @State private var songWikiTarget: Song?
     @State private var exportingAudioFile: ExportedAudioFileItem?
 
     private var showPlayModeMenu: Bool { playModePopup.isPresented }
@@ -208,11 +229,37 @@ struct FullPlayerView: View {
         )
     }
 
+    private var effectiveDriver: PlayerTransitionDriver {
+        transitionDriver ?? .settledFallback
+    }
+
+    private var usesOverlayDriver: Bool {
+        transitionDriver != nil
+    }
+
+    private var isOverlayTransitioning: Bool {
+        usesOverlayDriver ? overlayPhase.isTransitioning : activePresentation.isTransitioning
+    }
+
+    private var isOverlayInteractiveDismiss: Bool {
+        usesOverlayDriver ? overlayPhase.isInteractiveDismiss : activePresentation.isInteractiveDismiss
+    }
+
+    private var isOverlayEffectsSettled: Bool {
+        usesOverlayDriver ? overlayPhase.effectsSettled : (!activePresentation.isTransitioning && !activePresentation.isInteractiveDismiss)
+    }
+
+    private var isCollapsingOrDragging: Bool {
+        usesOverlayDriver
+            ? overlayPhase.isCollapsingOrDragging
+            : (activePresentation.isInteractiveDismiss || activePresentation.surfaceScale < 1)
+    }
+
     /// Returns whether the close actually started.
     @discardableResult
     private func closePlayer() -> Bool {
-        guard !activePresentation.isTransitioning,
-              !activePresentation.isInteractiveDismiss,
+        guard !isOverlayTransitioning,
+              !isOverlayInteractiveDismiss,
               !lyricsTransitioning else { return false }
         closePlayModeMenu()
         if let onDismiss {
@@ -224,7 +271,7 @@ struct FullPlayerView: View {
     }
 
     private func setShowingLyrics(_ show: Bool) {
-        guard !isImmersive, !activePresentation.isTransitioning, !activePresentation.isInteractiveDismiss,
+        guard !isImmersive, !isOverlayTransitioning, !isOverlayInteractiveDismiss,
               !lyricsTransitioning, show != isShowingLyrics else { return }
         animateLyrics(show)
     }
@@ -310,7 +357,7 @@ struct FullPlayerView: View {
     }
 
     private func dragReturn(dx: CGFloat, width: CGFloat) {
-        guard lyricsInteractive, !activePresentation.isTransitioning else { return }
+        guard lyricsInteractive, !isOverlayTransitioning else { return }
         if lyricsPhase != .draggingReturn {
             lyricsToken += 1
             lyricsPhase = .draggingReturn
@@ -330,7 +377,7 @@ struct FullPlayerView: View {
 
     /// 全页左边缘热区右滑：封面态映射为向下缩小收进迷你播放器，歌词态跟手返回封面。
     private func edgeDragChanged(_ value: DragGesture.Value, width: CGFloat) {
-        guard !isImmersive, !activePresentation.isTransitioning else { return }
+        guard !isImmersive, !isOverlayTransitioning else { return }
         guard edgeDragDirection != .ignored else { return }
         let dx = value.translation.width
         let dy = value.translation.height
@@ -357,7 +404,7 @@ struct FullPlayerView: View {
                 return
             }
         }
-        edgeDragTracker.record(value)
+        dragVelocity.edge.record(value)
         switch edgeDragDirection {
         case .exiting:
             updateInteractiveDismiss(dx: dx, width: width)
@@ -370,7 +417,7 @@ struct FullPlayerView: View {
 
     private func edgeDragEnded(_ value: DragGesture.Value, width: CGFloat) {
         let direction = edgeDragDirection
-        let velocity = edgeDragTracker.freshVelocity(at: value.time)
+        let velocity = dragVelocity.edge.freshVelocity(at: value.time)
         defer { resetEdgeDrag() }
         let dx = value.translation.width
         switch direction {
@@ -405,7 +452,7 @@ struct FullPlayerView: View {
 
     private func resetEdgeDrag() {
         edgeDragDirection = .undecided
-        edgeDragTracker.reset()
+        dragVelocity.edge.reset()
     }
 
     // MARK: - Upper-Area Drag (进度条以上全区：左滑进歌词 / 右滑收起 / 上下滑动)
@@ -414,7 +461,7 @@ struct FullPlayerView: View {
     /// 20pt 左右边缘排除，方向锁定（横向须 > 纵向 1.4 倍）后左滑跟手进歌词、右滑跟手缩小收起；
     /// 纵向锁定为上滑进歌词 / 下滑收起，不抢顶部按钮、歌手/音质按钮与歌词预览点击。
     private func coverDragChanged(_ value: DragGesture.Value, width: CGFloat, horizontalEnabled: Bool) {
-        guard !isImmersive, !activePresentation.isTransitioning else { return }
+        guard !isImmersive, !isOverlayTransitioning else { return }
         // 左边缘手势已接管时让权，避免同一拖动双重提交。
         if edgeDragDirection == .exiting || edgeDragDirection == .returning {
             coverDragDirection = .ignored
@@ -445,7 +492,7 @@ struct FullPlayerView: View {
                 return
             }
         }
-        coverDragTracker.record(value)
+        dragVelocity.cover.record(value)
         switch coverDragDirection {
         case .entering:
             var transaction = Transaction()
@@ -462,7 +509,7 @@ struct FullPlayerView: View {
 
     private func coverDragEnded(_ value: DragGesture.Value, width: CGFloat) {
         let direction = coverDragDirection
-        let velocity = coverDragTracker.freshVelocity(at: value.time)
+        let velocity = dragVelocity.cover.freshVelocity(at: value.time)
         defer { resetCoverDrag() }
         guard edgeDragDirection != .exiting, edgeDragDirection != .returning else { return }
         let dx = value.translation.width
@@ -507,7 +554,7 @@ struct FullPlayerView: View {
 
     private func resetCoverDrag() {
         coverDragDirection = .undecided
-        coverDragTracker.reset()
+        dragVelocity.cover.reset()
     }
 
     // MARK: - Play Mode Popup Menu
@@ -578,73 +625,84 @@ struct FullPlayerView: View {
             let isLandscape = horizontalSizeClass == .regular
                 || geometry.size.width > 700
                 || (geometry.size.width > geometry.size.height && geometry.size.width >= 560)
-            let currentPresentation = activePresentation
-            let effectsSettled = !currentPresentation.isTransitioning && !currentPresentation.isInteractiveDismiss
+            let effectsSettled = isOverlayEffectsSettled
 
-            // 整屏卡片包含顶部/底部安全区，clipShape 位于整屏容器上，打开与收起均无顶部安全区空缺。
+            // 外层不施加缩放与位移，保证左边缘右滑手势坐标空间全程稳定、不因卡片缩小产生反馈震荡。
             ZStack {
-                PlayerCoverBackgroundLayer(
-                    coverURL: displayedCoverURL,
-                    fallbackColors: playerBackgroundColors,
-                    effectsSettled: effectsSettled
-                )
-                .frame(width: surface.width, height: surface.height)
-                .opacity(currentPresentation.backgroundOpacity)
-
+                // 整屏卡片包含顶部/底部安全区，clipShape 位于整屏容器上，打开与收起均无顶部安全区空缺。
                 ZStack {
-                    AnimatableProgressReader(progress: lyricsProgress) { interpolated in
-                        // 弹簧逻辑完成后直接使用端点，避免接管时仍有残余透明度。
-                        let p = lyricsTransitioning ? interpolated : lyricsProgress
-                        if isImmersive {
-                            immersiveLayout(size: geometry.size)
-                                .transition(.opacity)
-                        } else if isLandscape {
-                            landscapeLayout(size: geometry.size, isCompact: isCompact, progress: p, effectsSettled: effectsSettled)
-                        } else {
-                            portraitPlayer(size: geometry.size, isCompact: isCompact, progress: p, effectsSettled: effectsSettled)
-                        }
-                    }
+                    PlayerCoverBackgroundLayer(
+                        coverURL: displayedCoverURL,
+                        fallbackColors: playerBackgroundColors,
+                        effectsSettled: effectsSettled
+                    )
+                    .frame(width: surface.width, height: surface.height)
+                    .modifier(PlayerBackgroundOpacityModifier(
+                        driver: effectiveDriver,
+                        fallback: activePresentation,
+                        useDriver: usesOverlayDriver,
+                        reduceMotion: reduceMotion
+                    ))
 
-                    if showPlayModeMenu {
-                        ZStack(alignment: .bottomLeading) {
-                            Color.black.opacity(0.001)
-                                .ignoresSafeArea()
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    closePlayModeMenu()
-                                }
-                                .accessibilityAddTraits(.isButton)
-                                .accessibilityLabel("关闭播放模式菜单")
-
-                            if let btnFrame = playModeButtonFrame {
-                                VStack(alignment: .leading, spacing: 8) {
-                                    playModePopupCard
-                                        .transition(.scale(scale: 0.88, anchor: .bottomLeading).combined(with: .opacity))
-                                    playModeButton(isCompact: isCompact)
-                                }
-                                .padding(.leading, max(12, min(btnFrame.minX, max(12, geometry.size.width - 180))))
-                                .padding(.bottom, max(0, geometry.size.height - btnFrame.maxY))
+                    ZStack {
+                        AnimatableProgressReader(progress: lyricsProgress) { interpolated in
+                            // 弹簧逻辑完成后直接使用端点，避免接管时仍有残余透明度。
+                            let p = lyricsTransitioning ? interpolated : lyricsProgress
+                            if isImmersive {
+                                immersiveLayout(size: geometry.size)
+                                    .transition(.opacity)
+                            } else if isLandscape {
+                                landscapeLayout(size: geometry.size, isCompact: isCompact, progress: p, effectsSettled: effectsSettled)
+                            } else {
+                                portraitPlayer(size: geometry.size, isCompact: isCompact, progress: p, effectsSettled: effectsSettled)
                             }
                         }
-                        .frame(width: geometry.size.width, height: geometry.size.height, alignment: .bottomLeading)
-                        .zIndex(50)
+
+                        if showPlayModeMenu {
+                            ZStack(alignment: .bottomLeading) {
+                                Color.black.opacity(0.001)
+                                    .ignoresSafeArea()
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        closePlayModeMenu()
+                                    }
+                                    .accessibilityAddTraits(.isButton)
+                                    .accessibilityLabel("关闭播放模式菜单")
+
+                                if let btnFrame = playModeButtonFrame {
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        playModePopupCard
+                                            .transition(.scale(scale: 0.88, anchor: .bottomLeading).combined(with: .opacity))
+                                        playModeButton(isCompact: isCompact)
+                                    }
+                                    .padding(.leading, max(12, min(btnFrame.minX, max(12, geometry.size.width - 180))))
+                                    .padding(.bottom, max(0, geometry.size.height - btnFrame.maxY))
+                                }
+                            }
+                            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .bottomLeading)
+                            .zIndex(50)
+                        }
                     }
+                    .frame(width: geometry.size.width, height: geometry.size.height)
+                    .padding(.top, insets.top)
+                    .padding(.bottom, insets.bottom)
+                    .padding(.leading, insets.leading)
+                    .padding(.trailing, insets.trailing)
                 }
-                .frame(width: geometry.size.width, height: geometry.size.height)
-                .padding(.top, insets.top)
-                .padding(.bottom, insets.bottom)
-                .padding(.leading, insets.leading)
-                .padding(.trailing, insets.trailing)
+                .frame(width: surface.width, height: surface.height)
+                .modifier(PlayerSurfaceTransformModifier(
+                    driver: effectiveDriver,
+                    fallback: activePresentation,
+                    useDriver: usesOverlayDriver,
+                    reduceMotion: reduceMotion
+                ))
+                .position(x: surface.midX, y: surface.midY)
             }
-            .frame(width: surface.width, height: surface.height)
-            .clipShape(RoundedRectangle(cornerRadius: currentPresentation.surfaceCornerRadius, style: .continuous))
-            .scaleEffect(currentPresentation.surfaceScale, anchor: .bottom)
-            .offset(y: currentPresentation.surfaceOffsetY)
-            .position(x: surface.midX, y: surface.midY)
+            .frame(width: geometry.size.width, height: geometry.size.height)
             .contentShape(Rectangle())
             .onPreferenceChange(HeroAnchorKey.self) { updated in
-                // 满屏展开时封面坐标已稳定。跟手缩放期间不能用变换后的值覆盖起点。
-                if !currentPresentation.isInteractiveDismiss && currentPresentation.surfaceScale == 1 && !lyricsTransitioning {
+                // 满屏展开时封面坐标已稳定。跟手缩放或收起期间不能用变换后的值覆盖起点。
+                if effectsSettled && !lyricsTransitioning {
                     anchors = updated
                 }
             }
@@ -660,7 +718,7 @@ struct FullPlayerView: View {
             }
             .foregroundStyle(playerForeground)
             .simultaneousGesture(
-                DragGesture(minimumDistance: 12, coordinateSpace: .local)
+                DragGesture(minimumDistance: 12, coordinateSpace: .named("FullPlayerRoot"))
                     .updating($edgeDragActive) { _, active, _ in active = true }
                     .onChanged { value in
                         guard !isLandscape else { return }
@@ -674,12 +732,12 @@ struct FullPlayerView: View {
                 if !active { edgeDragCancelled() }
             }
             .simultaneousGesture(
-                DragGesture(minimumDistance: 32).onEnded { gesture in
+                DragGesture(minimumDistance: 32, coordinateSpace: .named("FullPlayerRoot")).onEnded { gesture in
                     // 竖屏上半区已由方向锁处理，避免全屏手势重复提交或抢进度条。
                     guard isLandscape || isImmersive, lyricsPhase == .cover,
                           edgeDragDirection != .exiting,
                           coverDragDirection == .undecided || coverDragDirection == .ignored,
-                          !currentPresentation.isInteractiveDismiss else { return }
+                          !isOverlayInteractiveDismiss else { return }
                     let dx = gesture.translation.width
                     let dy = gesture.translation.height
                     if dy > 90 && dy > abs(dx) * 1.2 {
@@ -710,31 +768,27 @@ struct FullPlayerView: View {
         .sheet(item: $exportingAudioFile) { item in
             EchoFileExportSheet(url: item.url)
         }
-        .sheet(isPresented: $showArtistDetail) {
-            if let song = player.currentSong {
-                let display = library.displaySong(song)
-                NavigationStack {
-                    ArtistDetailView(
-                        platform: song.platform,
-                        artistId: song.artistId,
-                        name: display.artist,
-                        initialSongs: [song]
-                    )
-                    .dismissOnSelection { showArtistDetail = false }
-                    .toolbar {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button("完成") { showArtistDetail = false }
-                        }
+        .sheet(item: $artistDetailSong) { song in
+            let display = library.displaySong(song)
+            NavigationStack {
+                ArtistDetailView(
+                    platform: song.platform,
+                    artistId: song.artistId,
+                    name: display.artist,
+                    initialSongs: [song]
+                )
+                .dismissOnSelection { artistDetailSong = nil }
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("完成") { artistDetailSong = nil }
                     }
                 }
-                .echoPresentedSemanticReset()
             }
+            .echoPresentedSemanticReset()
         }
-        .sheet(isPresented: $showSongWiki) {
-            if let song = player.currentSong {
-                SongWikiSheet(song: song)
-                    .dismissOnSelection { showSongWiki = false }
-            }
+        .sheet(item: $songWikiTarget) { song in
+            SongWikiSheet(song: song)
+                .dismissOnSelection { songWikiTarget = nil }
         }
         .onAppear {
             fallbackDismissProgress = 0
@@ -784,8 +838,8 @@ struct FullPlayerView: View {
             portraitLayout(
                 size: size,
                 isCompact: isCompact,
-                coverOpacity: transition.coverOpacity * activePresentation.coverOpacity,
-                chrome: transition.coverChromeOpacity * activePresentation.chromeOpacity,
+                coverOpacity: transition.coverOpacity,
+                chrome: transition.coverChromeOpacity,
                 effectsSettled: effectsSettled,
                 coverScale: transition.fallbackCoverScale,
                 coverOffsetY: transition.fallbackCoverOffsetY
@@ -800,10 +854,17 @@ struct FullPlayerView: View {
                     isCompact: isCompact,
                     landscape: false,
                     coverOpacity: 0,
-                    chrome: transition.lyricsChromeOpacity * activePresentation.chromeOpacity,
-                    content: transition.lyricsContentOpacity * activePresentation.chromeOpacity,
+                    chrome: transition.lyricsChromeOpacity,
+                    content: transition.lyricsContentOpacity,
                     offset: transition.lyricsContentOffsetY
                 )
+                .modifier(PlayerChromeTransitionModifier(
+                    driver: effectiveDriver,
+                    fallback: activePresentation,
+                    useDriver: usesOverlayDriver,
+                    reduceMotion: reduceMotion,
+                    applyOffset: true
+                ))
             }
 
             if transition.useHeroCover, let large = largeAnchor, let small = lyricsTarget {
@@ -812,8 +873,14 @@ struct FullPlayerView: View {
                     from: large,
                     to: small,
                     progress: p,
-                    opacity: transition.heroCoverOpacity * activePresentation.backgroundOpacity
+                    opacity: transition.heroCoverOpacity
                 )
+                .modifier(PlayerBackgroundOpacityModifier(
+                    driver: effectiveDriver,
+                    fallback: activePresentation,
+                    useDriver: usesOverlayDriver,
+                    reduceMotion: reduceMotion
+                ))
             }
         }
     }
@@ -828,12 +895,12 @@ struct FullPlayerView: View {
             coverOpacity: coverOpacity,
             headerOpacity: chrome,
             contentOpacity: content,
-            contentOffsetY: offset + (landscape ? 0 : activePresentation.chromeOffsetY),
+            contentOffsetY: offset,
             bottomOpacity: chrome,
-            bottomOffsetY: activePresentation.chromeOffsetY,
+            bottomOffsetY: 0,
             showsHeader: !landscape,
             showsBottom: !landscape,
-            isActive: isShowingLyrics,
+            isActive: isShowingLyrics && isOverlayEffectsSettled,
             onReturnDragChanged: { dx in
                 guard edgeDragDirection != .returning else { return }
                 dragReturn(dx: dx, width: size.width)
@@ -848,13 +915,13 @@ struct FullPlayerView: View {
             onDismissPlayer: { _ = closePlayer() },
             onShowTimer: { showTimer = true },
             onShowDlnaCast: { showDlnaCastSheet = true },
-            onShowAddToPlaylist: { addingToPlaylist = player.currentSong },
+            onShowAddToPlaylist: { addingToPlaylist = $0 },
             onShowQueue: { showQueueSheet = true },
             onShowQuality: { showQualitySheet = true },
-            onShowArtist: { showArtistDetail = true },
-            onShowSongWiki: { showSongWiki = true },
+            onShowArtist: { artistDetailSong = $0 },
+            onShowSongWiki: { songWikiTarget = $0 },
             onShowArtwork: { showArtworkPreview = true },
-            onEditSong: { editing = player.currentSong },
+            onEditSong: { editing = $0 },
             onShowSourceSwitch: { showSourceSwitchSheet = true },
             onImmersive: {
                 withAnimation(.easeInOut(duration: 0.25)) { isImmersive = true }
@@ -878,12 +945,26 @@ struct FullPlayerView: View {
             size.width - (isCompact ? 64 : 48),
             max(160, size.height * (isCompact ? 0.34 : 0.42))
         )
+        let chromeTransitionNoOffset = PlayerChromeTransitionModifier(
+            driver: effectiveDriver,
+            fallback: activePresentation,
+            useDriver: usesOverlayDriver,
+            reduceMotion: reduceMotion,
+            applyOffset: false
+        )
+        let chromeTransition = PlayerChromeTransitionModifier(
+            driver: effectiveDriver,
+            fallback: activePresentation,
+            useDriver: usesOverlayDriver,
+            reduceMotion: reduceMotion,
+            applyOffset: true
+        )
         return VStack(spacing: isCompact ? 10 : 14) {
             topBar(effectsSettled: effectsSettled)
                 .padding(.horizontal, horizontalPad)
                 .opacity(chrome)
+                .modifier(chromeTransitionNoOffset)
 
-            // 拖动达到阈值后禁用子按钮，手势本身挂在禁用范围之外。
             // 进度条以上全区容器（封面 + 歌名歌手 + 歌词预览 + 左右/上下空白）统一承接滑动手势，
             // 排除左右 20pt 边缘，minimumDistance 20pt 不抢按钮与歌词预览点击。
             VStack(spacing: isCompact ? 10 : 14) {
@@ -900,19 +981,22 @@ struct FullPlayerView: View {
                 if toolbarPosition == .belowCover {
                     bottomGlassCapsule(isCompact: isCompact)
                         .padding(.horizontal, horizontalPad)
-                        .opacity(chrome).offset(y: activePresentation.chromeOffsetY)
+                        .opacity(chrome)
+                        .modifier(chromeTransition)
                 }
                 Spacer(minLength: isCompact ? 2 : 6)
-                identitySection(isCompact: isCompact)
+                identitySection(isCompact: isCompact, effectsSettled: effectsSettled)
                     .padding(.horizontal, horizontalPad)
-                    .opacity(chrome).offset(y: activePresentation.chromeOffsetY)
+                    .opacity(chrome)
+                    .modifier(chromeTransition)
                 lyricPreviewButton(isCompact: isCompact)
                     .padding(.horizontal, horizontalPad)
-                    .opacity(chrome).offset(y: activePresentation.chromeOffsetY)
+                    .opacity(chrome)
+                    .modifier(chromeTransition)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
-            .disabled(coverDragActive)
+            .disabled(coverDragDirection == .entering || coverDragDirection == .exiting)
             .simultaneousGesture(
                 DragGesture(minimumDistance: PlayerUpperSwipeClassifier.minimumDistance, coordinateSpace: .named("FullPlayerRoot"))
                     .updating($coverDragActive) { _, active, _ in active = true }
@@ -927,13 +1011,15 @@ struct FullPlayerView: View {
                 if !active { coverDragCancelled() }
             }
 
-            transportSection(isCompact: isCompact, progressVisible: chrome > 0)
+            transportSection(isCompact: isCompact, progressVisible: chrome > 0 && effectsSettled, effectsSettled: effectsSettled)
                 .padding(.horizontal, horizontalPad)
-                .opacity(chrome).offset(y: activePresentation.chromeOffsetY)
+                .opacity(chrome)
+                .modifier(chromeTransition)
             if toolbarPosition == .bottom {
                 bottomGlassCapsule(isCompact: isCompact)
                     .padding(.horizontal, horizontalPad)
-                    .opacity(chrome).offset(y: activePresentation.chromeOffsetY)
+                    .opacity(chrome)
+                    .modifier(chromeTransition)
             }
         }
         .padding(.top, isCompact ? 4 : 8)
@@ -944,14 +1030,21 @@ struct FullPlayerView: View {
     private func landscapeLayout(size: CGSize, isCompact: Bool, progress p: Double, effectsSettled: Bool) -> some View {
         let coverSize = min(size.height - 96, size.width * 0.36)
         return VStack(spacing: 8) {
-            topBar(effectsSettled: effectsSettled).opacity(activePresentation.chromeOpacity)
+            topBar(effectsSettled: effectsSettled)
+                .modifier(PlayerChromeTransitionModifier(
+                    driver: effectiveDriver,
+                    fallback: activePresentation,
+                    useDriver: usesOverlayDriver,
+                    reduceMotion: reduceMotion,
+                    applyOffset: false
+                ))
                 .allowsHitTesting(!lyricsTransitioning)
             HStack(spacing: 28) {
                 VStack(spacing: 12) {
                     coverView(
                         size: max(120, coverSize),
                         cornerRadius: 22,
-                        opacity: activePresentation.coverOpacity,
+                        opacity: 1,
                         containerWidth: size.width,
                         attachGestureOnCover: true
                     )
@@ -962,7 +1055,7 @@ struct FullPlayerView: View {
                 VStack(spacing: 12) {
                     ZStack(alignment: .top) {
                         VStack(spacing: 12) {
-                            identitySection(isCompact: isCompact)
+                            identitySection(isCompact: isCompact, effectsSettled: effectsSettled)
                             lyricPreviewButton(isCompact: isCompact)
                             Spacer(minLength: 0)
                         }
@@ -992,12 +1085,17 @@ struct FullPlayerView: View {
                             .accessibilityHidden(!lyricsInteractive)
                         }
                     }
-                    transportSection(isCompact: isCompact, progressVisible: activePresentation.chromeOpacity > 0)
+                    transportSection(isCompact: isCompact, progressVisible: effectsSettled, effectsSettled: effectsSettled)
                     bottomGlassCapsule(isCompact: isCompact, lyrics: isShowingLyrics)
                 }
                 .frame(maxWidth: .infinity)
-                .opacity(activePresentation.chromeOpacity)
-                .offset(y: activePresentation.chromeOffsetY)
+                .modifier(PlayerChromeTransitionModifier(
+                    driver: effectiveDriver,
+                    fallback: activePresentation,
+                    useDriver: usesOverlayDriver,
+                    reduceMotion: reduceMotion,
+                    applyOffset: true
+                ))
             }
             .frame(maxHeight: .infinity)
         }
@@ -1008,19 +1106,26 @@ struct FullPlayerView: View {
     /// 041 沉浸模式：隐藏控件，仅留封面与当前歌词预览，点击任意处恢复
     private func immersiveLayout(size: CGSize) -> some View {
         let coverSize = min(size.width - 64, size.height * 0.48)
+        let chromeTransition = PlayerChromeTransitionModifier(
+            driver: effectiveDriver,
+            fallback: activePresentation,
+            useDriver: usesOverlayDriver,
+            reduceMotion: reduceMotion,
+            applyOffset: true
+        )
         return VStack(spacing: 28) {
             Spacer()
-            largeArtwork(size: max(160, coverSize), cornerRadius: 28, opacity: activePresentation.coverOpacity)
+            largeArtwork(size: max(160, coverSize), cornerRadius: 28, opacity: 1)
             CurrentLyricTextLeaf(lines: player.lyrics)
                 .font(.system(size: coverLyricFontSize + 2, weight: .semibold))
                 .multilineTextAlignment(.center)
                 .lineLimit(3)
                 .padding(.horizontal, 28)
-                .opacity(activePresentation.chromeOpacity).offset(y: activePresentation.chromeOffsetY)
+                .modifier(chromeTransition)
             Text("轻点任意处退出沉浸")
                 .font(.caption)
                 .foregroundStyle(playerSecondary)
-                .opacity(activePresentation.chromeOpacity).offset(y: activePresentation.chromeOffsetY)
+                .modifier(chromeTransition)
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1067,34 +1172,40 @@ struct FullPlayerView: View {
                     }
                     .accessibilityLabel(isFavorite ? "取消收藏" : "收藏")
 
-                    // 展开/收起过渡期间用视觉一致的轻量占位，过渡完成后再构建 Menu，避免首帧卡顿。
+                    // 展开/收起过渡期间用视觉一致的轻量占位，过渡完成后再构建 UIKit 菜单按钮，避免首帧卡顿。
                     if effectsSettled {
-                        // Equatable 叶子：与歌词态共用稳定快照，不订阅 DownloadStore/无易变字段，
-                        // 异步歌词/音质/来源更新不重建打开中的菜单、不回顶。
-                        let display = library.displaySong(song)
+                        let boundSong = song
+                        let display = library.displaySong(boundSong)
                         let menuState = PlayerMoreOptionsState(
-                            songID: song.id,
+                            songID: boundSong.id,
                             isFavorite: isFavorite,
-                            isDisliked: library.isDisliked(song),
+                            isDisliked: library.isDisliked(boundSong),
                             hasPlaylists: !library.playlists.isEmpty,
-                            downloadedURL: player.downloadedFileURL(for: song.id),
+                            downloadedURL: player.downloadedFileURL(for: boundSong.id),
                             displayTitle: display.title,
                             displayArtist: display.artist,
-                            publicURL: SongShareHelper.publicURL(for: song),
+                            publicURL: SongShareHelper.publicURL(for: boundSong),
                             isShowingLyrics: isShowingLyrics,
                             lyricDisplayMode: LyricDisplayMode(rawValue: lyricDisplayModeRaw) ?? .bilingual,
+                            lyricSourceStatus: player.lyricSourceStatus,
                             buttonSize: 40,
                             accessibilityLabel: "更多选项"
                         )
                         let menuActions = PlayerMoreOptionsActions(
-                            onToggleFavorite: { library.toggleFavorite(song) },
-                            onToggleDislike: { library.toggleDislike(song) },
-                            onShowArtist: { showArtistDetail = true },
-                            onEditSong: { editing = song },
-                            onAddToPlaylist: { addingToPlaylist = song },
+                            onToggleFavorite: { library.toggleFavorite(boundSong) },
+                            onToggleDislike: { library.toggleDislike(boundSong) },
+                            onShowArtist: { artistDetailSong = boundSong },
+                            onEditSong: { editing = boundSong },
+                            onAddToPlaylist: { addingToPlaylist = boundSong },
                             onExportDownloaded: { exportingAudioFile = ExportedAudioFileItem(url: $0) },
                             onSelectDisplayMode: { lyricDisplayModeRaw = $0.rawValue },
-                            onSelectLyricSource: { player.reloadLyrics(sourceOverride: $0) },
+                            onSelectLyricSource: {
+                                player.reloadLyrics(
+                                    sourceOverride: $0,
+                                    forSongID: boundSong.id,
+                                    userInitiated: true
+                                )
+                            },
                             onShowLyricPreferences: { showLyricPreferences = true },
                             onStartSelectingLines: {
                                 if player.lyrics.isEmpty { showLyricsEditor = true }
@@ -1107,7 +1218,7 @@ struct FullPlayerView: View {
                             onImmersive: {
                                 withAnimation(.easeInOut(duration: 0.25)) { isImmersive = true }
                             },
-                            onShowSongWiki: { showSongWiki = true }
+                            onShowSongWiki: { songWikiTarget = boundSong }
                         )
                         PlayerMoreOptionsMenuLeaf(state: menuState, actions: menuActions)
                             .equatable()
@@ -1148,8 +1259,21 @@ struct FullPlayerView: View {
         SongArtworkView(url: displayedCoverURL, size: max(1, size), cornerRadius: cornerRadius)
             .shadow(color: .black.opacity(0.38), radius: 28, y: 14)
             .opacity(opacity)
+            .modifier(PlayerCoverOpacityModifier(
+                driver: effectiveDriver,
+                fallback: activePresentation,
+                useDriver: usesOverlayDriver,
+                reduceMotion: reduceMotion
+            ))
             .transaction { $0.animation = nil }
-            .heroAnchor(.large, cornerRadius: cornerRadius, shadowOpacity: 0.38, shadowRadius: 28, shadowY: 14)
+            .heroAnchor(
+                .large,
+                cornerRadius: cornerRadius,
+                shadowOpacity: 0.38,
+                shadowRadius: 28,
+                shadowY: 14,
+                active: !isCollapsingOrDragging
+            )
     }
 
     @ViewBuilder
@@ -1187,12 +1311,13 @@ struct FullPlayerView: View {
         }
     }
 
-    private func identitySection(isCompact: Bool) -> some View {
+    private func identitySection(isCompact: Bool, effectsSettled: Bool) -> some View {
         VStack(spacing: isCompact ? 4 : 6) {
             MarqueeText(
                 text: player.currentSong.map { library.displaySong($0).title } ?? "",
                 font: isCompact ? .headline.bold() : .title3.bold(),
-                alignment: .center
+                alignment: .center,
+                isActive: effectsSettled
             )
             .foregroundStyle(.white)
 
@@ -1201,7 +1326,7 @@ struct FullPlayerView: View {
                 HStack(spacing: 8) {
                     if !artistText.isEmpty {
                         Button {
-                            showArtistDetail = true
+                            artistDetailSong = song
                         } label: {
                             HStack(spacing: 3) {
                                 Text(artistText)
@@ -1250,18 +1375,18 @@ struct FullPlayerView: View {
         ) { setShowingLyrics(true) }
     }
 
-    private func transportSection(isCompact: Bool, progressVisible: Bool) -> some View {
+    private func transportSection(isCompact: Bool, progressVisible: Bool, effectsSettled: Bool) -> some View {
         VStack(spacing: isCompact ? 12 : 18) {
             if let error = player.errorMessage {
                 Text(error).font(.caption).foregroundStyle(.red).lineLimit(2)
             }
             PlayerProgressBarLeaf(isActive: progressVisible)
-            controlsSection(isCompact: isCompact)
+            controlsSection(isCompact: isCompact, effectsSettled: effectsSettled)
         }
         .zIndex(showPlayModeMenu ? 10 : 0)
     }
 
-    private func controlsSection(isCompact: Bool) -> some View {
+    private func controlsSection(isCompact: Bool, effectsSettled: Bool) -> some View {
         let sizeFactor: CGFloat = {
             switch controlSize {
             case .small: return 0.88
@@ -1276,11 +1401,13 @@ struct FullPlayerView: View {
         return HStack {
             playModeButton(isCompact: isCompact)
                 .background {
-                    GeometryReader { proxy in
-                        Color.clear.preference(
-                            key: PlayModeButtonFrameKey.self,
-                            value: proxy.frame(in: .named("FullPlayerRoot"))
-                        )
+                    if effectsSettled {
+                        GeometryReader { proxy in
+                            Color.clear.preference(
+                                key: PlayModeButtonFrameKey.self,
+                                value: proxy.frame(in: .named("FullPlayerRoot"))
+                            )
+                        }
                     }
                 }
                 .opacity(showPlayModeMenu ? 0 : 1)
@@ -1392,52 +1519,58 @@ struct FullPlayerView: View {
         .playerDarkLiquidGlass(cornerRadius: 14, interactive: false)
     }
 
-    /// 封面页底栏玻璃胶囊：定时、DLNA 投屏、加入到歌单、一起听（音源切换在顶部音源 chip 与省略号菜单）
+    /// 封面页底栏玻璃胶囊：定时、DLNA 投屏、一起听、加入到歌单（歌词页不含一起听）
     private func bottomGlassCapsule(isCompact: Bool, lyrics: Bool = false) -> some View {
         let iconSize: CGFloat = isCompact ? 17 : 19
         let minHeight = max(isCompact ? 42 : 48, controlSize.toolbarButtonSize + (isCompact ? 2 : 6))
         return EchoGlassContainer(spacing: 0) {
             HStack(spacing: 0) {
-                Button { showTimer = true } label: {
-                    SleepTimerLabel()
-                        .font(.system(size: iconSize, weight: .medium))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.72)
-                        .padding(.horizontal, 4)
-                        .frame(maxWidth: .infinity, minHeight: minHeight)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel("定时关闭")
-
-                Button { showDlnaCastSheet = true } label: {
-                    Image(systemName: "tv")
-                        .font(.system(size: iconSize, weight: .medium))
-                        .frame(maxWidth: .infinity, minHeight: minHeight)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel("DLNA 投屏")
-
-                if !lyrics {
-                    Button {
-                        if let song = player.currentSong {
-                            addingToPlaylist = song
+                ForEach(CoverBottomBarAction.order(forLyrics: lyrics)) { action in
+                    switch action {
+                    case .sleepTimer:
+                        Button { showTimer = true } label: {
+                            SleepTimerLabel()
+                                .font(.system(size: iconSize, weight: .medium))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.72)
+                                .padding(.horizontal, 4)
+                                .frame(maxWidth: .infinity, minHeight: minHeight)
+                                .contentShape(Rectangle())
                         }
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: iconSize + 1, weight: .medium))
-                            .frame(maxWidth: .infinity, minHeight: minHeight)
-                            .contentShape(Rectangle())
-                    }
-                    .disabled(player.currentSong == nil)
-                    .accessibilityLabel("加入到歌单")
+                        .accessibilityLabel("定时关闭")
 
-                    Button { together = true } label: {
-                        Image(systemName: "person.2")
-                            .font(.system(size: iconSize, weight: .medium))
-                            .frame(maxWidth: .infinity, minHeight: minHeight)
-                            .contentShape(Rectangle())
+                    case .dlnaCast:
+                        Button { showDlnaCastSheet = true } label: {
+                            Image(systemName: "tv")
+                                .font(.system(size: iconSize, weight: .medium))
+                                .frame(maxWidth: .infinity, minHeight: minHeight)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("DLNA 投屏")
+
+                    case .listenTogether:
+                        Button { together = true } label: {
+                            Image(systemName: "person.2")
+                                .font(.system(size: iconSize, weight: .medium))
+                                .frame(maxWidth: .infinity, minHeight: minHeight)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("一起听")
+
+                    case .addToPlaylist:
+                        Button {
+                            if let song = player.currentSong {
+                                addingToPlaylist = song
+                            }
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: iconSize + 1, weight: .medium))
+                                .frame(maxWidth: .infinity, minHeight: minHeight)
+                                .contentShape(Rectangle())
+                        }
+                        .disabled(player.currentSong == nil)
+                        .accessibilityLabel("加入到歌单")
                     }
-                    .accessibilityLabel("一起听")
                 }
             }
             .foregroundStyle(Color.white.opacity(0.92))
@@ -1465,19 +1598,19 @@ struct PlayQueueSheet: View {
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(library.displaySong(song).title)
-                                        .foregroundStyle(song.id == player.currentSong?.id ? theme.accentColor : .primary)
+                                        .foregroundStyle(song.id == player.currentSong?.id ? theme.safeTintColor : .primary)
                                     Text(library.displaySong(song).artist)
                                         .font(.caption).foregroundStyle(.secondary)
                                 }.lineLimit(1)
                                 Spacer()
                                 if song.id == player.currentSong?.id {
-                                    Image(systemName: "waveform").foregroundStyle(theme.accentColor)
+                                    Image(systemName: "waveform").foregroundStyle(theme.safeTintColor)
                                 }
                             }.contentShape(Rectangle())
                         }
                         Button { library.toggleFavorite(song) } label: {
                             Image(systemName: library.isFavorite(song) ? "heart.fill" : "heart")
-                                .foregroundStyle(library.isFavorite(song) ? Color.pink : Color.secondary)
+                                .foregroundStyle(library.isFavorite(song) ? Color.pink : Color.primary.opacity(0.82))
                                 .frame(width: 44, height: 44)
                         }.accessibilityLabel(library.isFavorite(song) ? "取消收藏" : "收藏")
                     }.buttonStyle(.plain)
@@ -1531,9 +1664,8 @@ private struct SourceSwitchSheet: View {
                 Section {
                     ForEach(FixedAudioSource.sheetOrder) { source in
                         Button {
-                            guard let song = player.currentSong else { return }
-                            FixedAudioSourceStore.set(source, for: song)
-                            player.replayCurrentSong(bypassCache: true, preservePosition: true)
+                            guard player.currentSong != nil else { return }
+                            player.switchAudioSource(to: source)
                             dismiss()
                         } label: {
                             HStack {
@@ -1542,7 +1674,7 @@ private struct SourceSwitchSheet: View {
                                 Spacer()
                                 if currentFixed == source {
                                     Image(systemName: "checkmark")
-                                        .foregroundStyle(theme.accentColor)
+                                        .foregroundStyle(theme.safeTintColor)
                                 }
                             }
                         }
@@ -1550,7 +1682,7 @@ private struct SourceSwitchSheet: View {
                 } header: {
                     Text("选择音源")
                 } footer: {
-                    Text("按歌名与歌手记住固定音源；“本平台直链”仅尝试原平台直链，指定其他平台解析失败时将自动回退至常规竞速。选择“自动竞速”可清除固定设置。")
+                    Text("切换后会立即清理旧缓存并按所选平台重新解析，同时保留当前播放位置与播放/暂停状态；“本平台直链”仅尝试原平台直链，指定其他平台解析失败时将自动回退并提示原因。选择“自动竞速”可清除固定设置。")
                 }
 
             }

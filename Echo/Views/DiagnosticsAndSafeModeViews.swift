@@ -159,6 +159,8 @@ struct SafeModeView: View {
     var onContinueNormal: (() -> Void)? = nil
 
     @State private var statusMessage = ""
+    @State private var playbackCacheSize: Int64 = 0
+    @State private var confirmClearCache = StorageClearConfirmationState()
 
     var body: some View {
         NavigationStack {
@@ -188,8 +190,8 @@ struct SafeModeView: View {
                     }
                     Button("清空音频播放缓存", role: .destructive) {
                         Task {
-                            await CacheStore.shared.clearAll()
-                            statusMessage = "已清空音频播放缓存。"
+                            playbackCacheSize = await CacheStore.shared.totalSize()
+                            confirmClearCache.request(.playbackCache(bytes: playbackCacheSize))
                         }
                     }
                     Button("清空歌词偏好与覆盖", role: .destructive) {
@@ -226,6 +228,34 @@ struct SafeModeView: View {
             .listStyle(.insetGrouped)
             .navigationTitle("安全模式")
             .navigationBarTitleDisplayMode(.inline)
+            .confirmationDialog(
+                confirmClearCache.pendingTarget?.dialogTitle ?? "",
+                isPresented: Binding(
+                    get: { confirmClearCache.isPresented },
+                    set: { presented in
+                        if !presented { confirmClearCache.cancel() }
+                    }
+                ),
+                titleVisibility: .visible,
+                presenting: confirmClearCache.pendingTarget
+            ) { target in
+                Button(target.confirmButtonTitle, role: .destructive) {
+                    guard confirmClearCache.confirm() != nil else { return }
+                    Task {
+                        await CacheStore.shared.clearAll()
+                        playbackCacheSize = await CacheStore.shared.totalSize()
+                        statusMessage = "已清空音频播放缓存。"
+                    }
+                }
+                Button("取消", role: .cancel) {
+                    confirmClearCache.cancel()
+                }
+            } message: { target in
+                Text(target.confirmationMessage)
+            }
+            .task {
+                playbackCacheSize = await CacheStore.shared.totalSize()
+            }
         }
     }
 }

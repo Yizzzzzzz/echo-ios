@@ -116,6 +116,8 @@ actor CacheStore {
     private let indexURL: URL
     private var index: [String: CacheEntry] = [:]
     private var inFlight: Set<String> = []
+    /// Per-key invalidation generation so an in-flight prefetch cannot commit stale audio after a manual source switch.
+    private var generations: [String: UInt64] = [:]
 
     init(directory: URL? = nil) {
         let fm = FileManager.default
@@ -186,6 +188,7 @@ actor CacheStore {
         guard !remoteURL.isFileURL, !remoteURL.isAudioPlaylist else { return }
         if cachedFileURL(for: songId) != nil { return }
         guard inFlight.insert(songId).inserted else { return }
+        let startGeneration = generations[songId] ?? 0
         defer { inFlight.remove(songId) }
 
         let fm = FileManager.default
@@ -261,7 +264,9 @@ actor CacheStore {
                       duration.isNumeric, duration.seconds.isFinite, duration.seconds > 0,
                       !isPreviewDuration(expected: expected, actual: duration.seconds) else { return }
             }
-            guard !Task.isCancelled, index[songId] == nil else { return }
+            guard !Task.isCancelled,
+                  (generations[songId] ?? 0) == startGeneration,
+                  index[songId] == nil else { return }
             let filename = Self.safeFilename(songId: songId, ext: ext)
             try storeFile(from: staged, songId: songId, filename: filename, capBytes: capBytes ?? CacheSizeCap.current.rawValue)
         } catch {
@@ -305,7 +310,29 @@ actor CacheStore {
         index.count
     }
 
+    func remove(songId: String) {
+        generations[songId] = (generations[songId] ?? 0) &+ 1
+        if let entry = index.removeValue(forKey: songId) {
+            let fileURL = directory.appendingPathComponent(entry.filename)
+            try? FileManager.default.removeItem(at: fileURL)
+            persistIndex()
+        }
+    }
+
+    func remove(for song: Song) {
+        let unifiedKey = AudioCacheKey.identityKey(for: song)
+        remove(songId: unifiedKey)
+        if unifiedKey != song.id {
+            remove(songId: song.id)
+        }
+    }
+
     func clearAll() {
+        // 在途预取的 key 可能尚未进入 index/generations，必须一并提升代次，
+        // 否则清理完成后旧预取仍会把音频提交回缓存。
+        for key in Set(index.keys).union(generations.keys).union(inFlight) {
+            generations[key] = (generations[key] ?? 0) &+ 1
+        }
         let fm = FileManager.default
         if let files = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
             for file in files where file.lastPathComponent != "index.json" {

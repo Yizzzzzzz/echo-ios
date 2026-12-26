@@ -356,6 +356,18 @@ extension ButtonStyle where Self == EchoBorderlessCapsuleButtonStyle {
     }
 }
 
+@MainActor
+private struct EchoPresentedSemanticResetModifier: ViewModifier {
+    @EnvironmentObject private var theme: ThemeManager
+
+    func body(content: Content) -> some View {
+        content
+            .foregroundStyle(Color.primary)
+            .tint(theme.safeTintColor)
+            .buttonStyle(.automatic)
+    }
+}
+
 extension View {
     func echoAccessibilityStroke<S: InsettableShape>(
         in shape: S,
@@ -394,10 +406,9 @@ extension View {
     }
 
     /// 重置播放器根视图 `.foregroundStyle(.white)` 与 `.buttonStyle(.plain)` 对 sheet/popover 的透传，
-    /// 保证浅色/深色模式下文本、图标与控件均使用系统语义色。
+    /// 保留系统半透明玻璃弹窗材质，并注入高对比度安全强调色，确保浅色深字、深色浅字清晰可读。
+    @MainActor
     func echoPresentedSemanticReset() -> some View {
-        foregroundStyle(Color.primary)
-            .buttonStyle(.automatic)
-            .presentationBackground(Color(uiColor: .systemBackground))
+        modifier(EchoPresentedSemanticResetModifier())
     }
 }

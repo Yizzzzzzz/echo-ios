@@ -1,7 +1,7 @@
 import SwiftUI
 
-struct SettingsEntrySpec: Identifiable {
-    static let autoSkipKeywords = ["自动跳过", "播放时自动跳过不喜欢", "播放失败时自动跳过"]
+struct SettingsEntrySpec: Identifiable, Equatable {
+    static let autoSkipKeywords = ["自动跳过", "播放失败时自动跳过", "播放时自动跳过不喜欢"]
     static let playerPage = SettingsEntrySpec(
         "播放页", icon: "play.square",
         keywords: ["常亮", "工具栏", "按钮大小"] + autoSkipKeywords
@@ -27,12 +27,12 @@ struct SettingsEntrySpec: Identifiable {
     }
 }
 
-private struct SettingsSectionSpec: Identifiable {
+struct SettingsSectionSpec: Identifiable, Equatable {
     let id: String
-    let title: String?
+    let title: String
     let items: [SettingsEntrySpec]
 
-    init(id: String, title: String? = nil, items: [SettingsEntrySpec]) {
+    init(id: String, title: String, items: [SettingsEntrySpec]) {
         self.id = id
         self.title = title
         self.items = items
@@ -41,22 +41,17 @@ private struct SettingsSectionSpec: Identifiable {
 
 @MainActor
 struct SettingsView: View {
-    /// 每次从「我的」重新打开设置 sheet 时刷新 token，用于回顶与清空搜索；
-    /// 从子页返回设置根页时 token 不变，保留当前滚动位置。
-    var presentationToken: UUID = UUID()
-
     @EnvironmentObject private var theme: ThemeManager
     @AppStorage(CrashAndSafeModeManager.developerModeKey) private var developerMode = false
     @State private var query = ""
-    @State private var lastScrolledToken: UUID?
 
-    private var sections: [SettingsSectionSpec] {
+    nonisolated static func sections(developerMode: Bool) -> [SettingsSectionSpec] {
         var list: [SettingsSectionSpec] = [
-            SettingsSectionSpec(id: "accounts", items: [
+            SettingsSectionSpec(id: "accounts", title: "账号与音源", items: [
                 SettingsEntrySpec("第三方平台登录", icon: "person.crop.circle", keywords: ["账号", "网易云", "QQ", "酷狗", "B站", "登录", "Cookie"]),
                 SettingsEntrySpec("自定义音源", icon: "waveform", keywords: ["脚本", "LX", "音源", "GD"])
             ]),
-            SettingsSectionSpec(id: "general", items: [
+            SettingsSectionSpec(id: "general", title: "常规", items: [
                 SettingsEntrySpec("通用", icon: "gearshape", keywords: ["搜索历史", "快捷入口", "开发模式", "安全模式", "密度", "紧凑", "舒适", "触觉", "震动", "反馈"])
             ]),
             SettingsSectionSpec(id: "playback", title: "播放", items: [
@@ -65,26 +60,26 @@ struct SettingsView: View {
                 .playerPage,
                 SettingsEntrySpec("歌词", icon: "text.quote", keywords: ["逐字", "翻译", "字号", "歌词"])
             ]),
-            SettingsSectionSpec(id: "appearance", items: [
+            SettingsSectionSpec(id: "appearance", title: "外观", items: [
                 SettingsEntrySpec("主题设置", icon: "paintpalette", keywords: ["外观", "深色", "浅色", "种子色", "颜色", "封面取色", "配色"]),
                 SettingsEntrySpec("背景", icon: "photo", keywords: ["壁纸", "背景图", "模糊", "封面背景", "动态背景"]),
                 SettingsEntrySpec("首页与启动", icon: "house", keywords: ["启动页", "首页分组", "引导"])
             ]),
-            SettingsSectionSpec(id: "storage", items: [
+            SettingsSectionSpec(id: "storage", title: "存储与数据", items: [
                 SettingsEntrySpec("下载管理", icon: "arrow.down.to.line", keywords: ["下载", "队列", "命名模板"]),
-                SettingsEntrySpec("存储与缓存", icon: "internaldrive", keywords: ["缓存", "清理", "LRU", "空间"])
+                SettingsEntrySpec("存储与缓存", icon: "internaldrive", keywords: ["缓存", "清理", "LRU", "空间"]),
+                SettingsEntrySpec("备份与恢复", icon: "arrow.triangle.2.circlepath", keywords: ["同步", "GitHub", "WebDAV", "加密", "密码", "echo-config", "封面映射"])
             ]),
-            SettingsSectionSpec(id: "sync", items: [
-                SettingsEntrySpec("备份与恢复", icon: "arrow.triangle.2.circlepath", keywords: ["同步", "GitHub", "WebDAV", "加密", "密码", "echo-config", "封面映射"]),
+            SettingsSectionSpec(id: "social", title: "互动", items: [
                 SettingsEntrySpec("一起听", icon: "cloud", keywords: ["房间", "邀请", "同步播放"])
             ]),
-            SettingsSectionSpec(id: "update", items: [
+            SettingsSectionSpec(id: "about", title: "关于", items: [
                 SettingsEntrySpec("软件更新", icon: "arrow.down.circle", keywords: ["版本", "更新日志", "检查更新"])
             ])
         ]
 
         if developerMode {
-            list.append(SettingsSectionSpec(id: "developer", items: [
+            list.append(SettingsSectionSpec(id: "developer", title: "开发与诊断", items: [
                 SettingsEntrySpec("应用日志", icon: "doc.text.magnifyingglass", keywords: ["日志", "Logger", "诊断"]),
                 SettingsEntrySpec("崩溃记录", icon: "exclamationmark.octagon", keywords: ["崩溃", "Crash", "异常"]),
                 SettingsEntrySpec("安全模式", icon: "shield.lefthalf.filled", keywords: ["安全模式", "故障", "重置", "诊断包"])
@@ -93,66 +88,43 @@ struct SettingsView: View {
         return list
     }
 
-    var body: some View {
-        let filteredSections = sections.compactMap { section -> (SettingsSectionSpec, [SettingsEntrySpec])? in
-            let visible = section.items.filter { $0.matches(query) }
+    nonisolated static func filteredSections(
+        query: String,
+        developerMode: Bool
+    ) -> [(section: SettingsSectionSpec, items: [SettingsEntrySpec])] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let all = sections(developerMode: developerMode)
+        guard !trimmed.isEmpty else {
+            return all.map { ($0, $0.items) }
+        }
+        return all.compactMap { section in
+            if section.title.localizedCaseInsensitiveContains(trimmed) {
+                return (section, section.items)
+            }
+            let visible = section.items.filter { $0.matches(trimmed) }
             return visible.isEmpty ? nil : (section, visible)
         }
-        let topAnchorId = sections.first?.items.first?.id
-        ScrollViewReader { proxy in
-            List {
-                if filteredSections.isEmpty {
-                    ContentUnavailableView.search(text: query)
-                } else {
-                    ForEach(filteredSections, id: \.0.id) { section, visible in
-                        if let title = section.title {
-                            Section(title) {
-                                ForEach(visible) { item in
-                                    entry(item)
-                                        .id(item.id)
-                                }
-                            }
-                        } else {
-                            Section {
-                                ForEach(visible) { item in
-                                    entry(item)
-                                        .id(item.id)
-                                }
-                            }
+    }
+
+    var body: some View {
+        let filtered = Self.filteredSections(query: query, developerMode: developerMode)
+        List {
+            if filtered.isEmpty {
+                ContentUnavailableView.search(text: query)
+            } else {
+                ForEach(filtered, id: \.section.id) { section, visible in
+                    Section(section.title) {
+                        ForEach(visible) { item in
+                            entry(item)
                         }
                     }
                 }
             }
-            .listStyle(.insetGrouped)
-            .navigationTitle("设置")
-            .navigationBarTitleDisplayMode(.large)
-            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索设置或关键词")
-            .onAppear {
-                resetToTopIfNewPresentation(proxy: proxy, topAnchorId: topAnchorId)
-            }
-            .onChange(of: presentationToken) { _, _ in
-                resetToTopIfNewPresentation(proxy: proxy, topAnchorId: topAnchorId)
-            }
         }
-    }
-
-    private func resetToTopIfNewPresentation(proxy: ScrollViewProxy, topAnchorId: String?) {
-        guard lastScrolledToken != presentationToken else { return }
-        lastScrolledToken = presentationToken
-        query = ""
-        guard let topAnchorId else { return }
-        scrollToTopWithoutAnimation(proxy: proxy, id: topAnchorId)
-        DispatchQueue.main.async {
-            scrollToTopWithoutAnimation(proxy: proxy, id: topAnchorId)
-        }
-    }
-
-    private func scrollToTopWithoutAnimation(proxy: ScrollViewProxy, id: String) {
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            proxy.scrollTo(id, anchor: .top)
-        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("设置")
+        .navigationBarTitleDisplayMode(.large)
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索设置或关键词")
     }
 
     @ViewBuilder

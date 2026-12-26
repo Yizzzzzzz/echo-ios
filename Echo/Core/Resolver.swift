@@ -644,6 +644,68 @@ enum FixedAudioSourceStore {
     }
 }
 
+/// 手动切换音源结果评估模型（纯值可单测，用于用户可见 Toast 反馈）。
+enum SourceSwitchOutcome: Equatable, Sendable {
+    case switched(sourceName: String)
+    case restoredAuto(sourceName: String)
+    case fellBack(requested: FixedAudioSource, actualSourceName: String)
+    case failed(requested: FixedAudioSource, reason: String)
+    case unsupported(reason: String)
+
+    var toastMessage: String {
+        switch self {
+        case .switched(let name):
+            return "已切换音源：\(name)"
+        case .restoredAuto(let name):
+            return "已恢复自动竞速：\(name)"
+        case .fellBack(let requested, let actual):
+            return "\(requested.displayName)暂无可用音源，已回退：\(actual)"
+        case .failed(let requested, let reason):
+            return "切换至\(requested.displayName)失败：\(reason)"
+        case .unsupported(let reason):
+            return reason
+        }
+    }
+
+    static func evaluate(
+        requested: FixedAudioSource,
+        resolved: ResolvedAudio
+    ) -> SourceSwitchOutcome {
+        let display = resolved.sourceName.isEmpty ? "未知音源" : resolved.sourceName
+        switch requested {
+        case .auto:
+            return .restoredAuto(sourceName: display)
+        case .direct:
+            if resolved.playbackSource?.kind == .direct {
+                return .switched(sourceName: display)
+            }
+            return .fellBack(requested: requested, actualSourceName: display)
+        case .kugou, .kuwo, .netease, .migu, .qq:
+            if let target = requested.targetPlatform,
+               resolved.playbackSource?.kind != .gd,
+               let resolvedPlatform = resolved.playbackSource?.targetPlatform,
+               resolvedPlatform == target {
+                return .switched(sourceName: display)
+            }
+            return .fellBack(requested: requested, actualSourceName: display)
+        }
+    }
+
+    static func failure(
+        requested: FixedAudioSource,
+        error: Error?,
+        songPlatform: Platform
+    ) -> SourceSwitchOutcome {
+        if let resolverError = error as? ResolverError, resolverError == .previewOnly {
+            return .failed(requested: requested, reason: "仅获取到试听片段")
+        }
+        if requested == .direct && songPlatform != .netease && songPlatform != .kugou && songPlatform != .bilibili {
+            return .failed(requested: requested, reason: "\(songPlatform.displayName)暂不支持原平台直链")
+        }
+        return .failed(requested: requested, reason: "暂无可用音源")
+    }
+}
+
 private struct Match: Sendable {
     let song: Song
     let exact: Bool
@@ -680,7 +742,17 @@ struct Resolver: Sendable {
     var prober: AudioDurationProber?
 
     static let pinTimeout: Duration = .milliseconds(3500)
+    static let manualPinTimeout: Duration = .seconds(10)
     static let maxPreviewRetryRounds = 2
+
+    static func supportsDirectPlayback(for platform: Platform) -> Bool {
+        switch platform {
+        case .netease, .kugou, .bilibili:
+            return true
+        case .kuwo, .migu, .qq:
+            return false
+        }
+    }
 
     func resolve(
         _ song: Song,
@@ -821,6 +893,7 @@ struct Resolver: Sendable {
                 quality: quality,
                 ledger: ledger,
                 mode: mode,
+                isManual: pinEntry.manual,
                 isEpochCurrent: isEpochCurrent
             ) {
                 if mode == .normal && !pinEntry.manual {
@@ -913,7 +986,7 @@ struct Resolver: Sendable {
         return audio
     }
 
-    // MARK: - Pinned Source Resolution (3.5s)
+    // MARK: - Pinned Source Resolution (auto 3.5s / manual 10s)
 
     private func resolvePinnedWithTimeout(
         _ song: Song,
@@ -921,9 +994,11 @@ struct Resolver: Sendable {
         quality: String,
         ledger: PlaybackAttemptLedger,
         mode: ResolveMode,
+        isManual: Bool,
         isEpochCurrent: @escaping @Sendable () -> Bool
     ) async -> ResolvedAudio? {
-        await withTaskGroup(of: ResolvedAudio?.self) { group in
+        let timeout = isManual ? Self.manualPinTimeout : Self.pinTimeout
+        return await withTaskGroup(of: ResolvedAudio?.self) { group in
             group.addTask {
                 await resolvePinnedSource(
                     song,
@@ -931,15 +1006,66 @@ struct Resolver: Sendable {
                     quality: quality,
                     ledger: ledger,
                     mode: mode,
+                    isManual: isManual,
                     isEpochCurrent: isEpochCurrent
                 )
             }
             group.addTask {
-                try? await Task.sleep(for: Self.pinTimeout)
+                try? await Task.sleep(for: timeout)
                 return nil
             }
             defer { group.cancelAll() }
             return await group.next() ?? nil
+        }
+    }
+
+    private func resolveCandidateDirectAndScripts(
+        candidate: Song,
+        expectedDuration: TimeInterval?,
+        quality: String,
+        scripts: [LxScript],
+        scriptLimit: Int,
+        cross: Bool,
+        sourceOverride: PlaybackSource?,
+        ledger: PlaybackAttemptLedger,
+        isEpochCurrent: @escaping @Sendable () -> Bool
+    ) async -> ResolvedAudio? {
+        let supportsNative = candidate.platform == .kugou || candidate.platform == .netease
+        if !supportsNative {
+            guard !scripts.isEmpty else { return nil }
+            return await firstSuccess(scripts, limit: scriptLimit) { script in
+                await scriptAudio(
+                    script, candidate, quality, ledger, cross: cross,
+                    expectedDuration: expectedDuration, isEpochCurrent: isEpochCurrent
+                )
+            }
+        }
+        if scripts.isEmpty {
+            return await native(
+                candidate, quality, ledger, expectedDuration: expectedDuration,
+                skipProbe: false, sourceOverride: sourceOverride, isEpochCurrent: isEpochCurrent
+            )
+        }
+        return await withTaskGroup(of: ResolvedAudio?.self) { group in
+            defer { group.cancelAll() }
+            group.addTask {
+                await native(
+                    candidate, quality, ledger, expectedDuration: expectedDuration,
+                    skipProbe: false, sourceOverride: sourceOverride, isEpochCurrent: isEpochCurrent
+                )
+            }
+            group.addTask {
+                await firstSuccess(scripts, limit: scriptLimit) { script in
+                    await scriptAudio(
+                        script, candidate, quality, ledger, cross: cross,
+                        expectedDuration: expectedDuration, isEpochCurrent: isEpochCurrent
+                    )
+                }
+            }
+            for await result in group {
+                if let result { return result }
+            }
+            return nil
         }
     }
 
@@ -949,10 +1075,12 @@ struct Resolver: Sendable {
         quality: String,
         ledger: PlaybackAttemptLedger,
         mode: ResolveMode,
+        isManual: Bool,
         isEpochCurrent: @escaping @Sendable () -> Bool
     ) async -> ResolvedAudio? {
         let scripts = await engine.scripts.filter(\.enabled)
-        let scriptLimit = mode == .prefetch ? 1 : 3
+        let scriptLimit = mode == .prefetch ? 1 : 4
+        let candidateScripts = isManual ? scripts : Array(scripts.prefix(3))
 
         switch source.kind {
         case .direct:
@@ -970,14 +1098,17 @@ struct Resolver: Sendable {
         case .cross:
             guard let platform = source.targetPlatform else { return nil }
             if song.platform == platform && source.trackId.isEmpty {
-                if let audio = await native(song, quality, ledger, expectedDuration: song.duration,
-                                            skipProbe: false, isEpochCurrent: isEpochCurrent) {
-                    return audio
-                }
-                return await firstSuccess(scripts, limit: scriptLimit) { script in
-                    await scriptAudio(script, song, quality, ledger, cross: false,
-                                      expectedDuration: song.duration, isEpochCurrent: isEpochCurrent)
-                }
+                return await resolveCandidateDirectAndScripts(
+                    candidate: song,
+                    expectedDuration: song.duration,
+                    quality: quality,
+                    scripts: scripts,
+                    scriptLimit: scriptLimit,
+                    cross: false,
+                    sourceOverride: nil,
+                    ledger: ledger,
+                    isEpochCurrent: isEpochCurrent
+                )
             }
             let keyword = song.title + " " + song.artist
             let results = (try? await search.search(platform: platform, keyword: keyword, includeCovers: false)) ?? []
@@ -990,24 +1121,23 @@ struct Resolver: Sendable {
                     ranked = Array(ranked.prefix(1))
                 }
             } else {
-                ranked = Array(ranked.prefix(2))
+                ranked = Array(ranked.prefix(isManual ? 3 : 2))
             }
             for candidate in ranked {
                 if Task.isCancelled || !isEpochCurrent() { return nil }
                 let crossTag = PlaybackSource(kind: .cross, platform: candidate.platform.sourceCode, trackId: candidate.preferredTrackKey)
-                if candidate.platform == .kugou || candidate.platform == .netease {
-                    if let audio = await native(candidate, quality, ledger, expectedDuration: song.duration,
-                                                skipProbe: false, sourceOverride: crossTag, isEpochCurrent: isEpochCurrent) {
-                        return audio
-                    }
-                }
-                if !scripts.isEmpty {
-                    if let audio = await firstSuccess(Array(scripts.prefix(3)), limit: scriptLimit, resolve: { script in
-                        await scriptAudio(script, candidate, quality, ledger, cross: true,
-                                          expectedDuration: song.duration, isEpochCurrent: isEpochCurrent)
-                    }) {
-                        return audio
-                    }
+                if let audio = await resolveCandidateDirectAndScripts(
+                    candidate: candidate,
+                    expectedDuration: song.duration,
+                    quality: quality,
+                    scripts: candidateScripts,
+                    scriptLimit: scriptLimit,
+                    cross: true,
+                    sourceOverride: crossTag,
+                    ledger: ledger,
+                    isEpochCurrent: isEpochCurrent
+                ) {
+                    return audio
                 }
             }
             return nil
@@ -1044,6 +1174,14 @@ struct Resolver: Sendable {
         )
     }
 
+    static func formatScriptSourceName(scriptName: String, platform: Platform) -> String {
+        let base = scriptName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let platformName = platform.displayName
+        if base.isEmpty { return platformName }
+        if base.localizedCaseInsensitiveContains(platformName) { return base }
+        return "\(base) · \(platformName)"
+    }
+
     private func scriptAudio(
         _ script: LxScript,
         _ song: Song,
@@ -1060,8 +1198,9 @@ struct Resolver: Sendable {
         let source = cross
             ? PlaybackSource(kind: .cross, platform: song.platform.sourceCode, trackId: song.preferredTrackKey)
             : PlaybackSource(kind: .imported, platform: song.platform.sourceCode)
+        let displayName = Self.formatScriptSourceName(scriptName: script.name, platform: song.platform)
         return await validateCandidate(
-            accepted.withSource(source),
+            accepted.withSourceName(displayName).withSource(source),
             expectedDuration: expectedDuration,
             ledger: ledger,
             skipProbe: false,

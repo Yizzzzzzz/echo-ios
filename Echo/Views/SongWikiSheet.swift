@@ -18,16 +18,26 @@ struct SongWikiSheet: View {
         NavigationStack {
             Group {
                 if song.platform != .netease {
-                    ContentUnavailableView(
-                        "该来源暂无百科",
-                        systemImage: "book.closed",
-                        description: Text("当前歌曲来自\(song.platform.displayName)，暂仅支持网易云音乐歌曲百科。")
-                    )
+                    ContentUnavailableView {
+                        Label {
+                            Text("该来源暂无百科")
+                        } icon: {
+                            Image(systemName: "book.closed")
+                                .foregroundStyle(Color.primary.opacity(0.82))
+                        }
+                    } description: {
+                        Text("当前歌曲来自\(song.platform.displayName)，暂仅支持网易云音乐歌曲百科。")
+                    }
                 } else if isLoading {
                     ProgressView("正在加载歌曲百科…")
                 } else if let errorMessage {
                     ContentUnavailableView {
-                        Label("该来源暂无百科", systemImage: "exclamationmark.triangle")
+                        Label {
+                            Text("该来源暂无百科")
+                        } icon: {
+                            Image(systemName: "exclamationmark.triangle")
+                                .foregroundStyle(Color.primary.opacity(0.82))
+                        }
                     } description: {
                         Text(errorMessage)
                     } actions: {
@@ -37,7 +47,14 @@ struct SongWikiSheet: View {
                 } else if let detail {
                     wikiContent(detail)
                 } else {
-                    ContentUnavailableView("该来源暂无百科", systemImage: "book.closed")
+                    ContentUnavailableView {
+                        Label {
+                            Text("该来源暂无百科")
+                        } icon: {
+                            Image(systemName: "book.closed")
+                                .foregroundStyle(Color.primary.opacity(0.82))
+                        }
+                    }
                 }
             }
             .navigationTitle("歌曲百科")

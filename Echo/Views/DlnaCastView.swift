@@ -267,7 +267,7 @@ struct DlnaCastView: View {
                         .background(EchoSurfaceTokens.level2, in: Capsule())
                 } else {
                     Image(systemName: "play.circle")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.primary.opacity(0.82))
                 }
             }
             .padding(14)
