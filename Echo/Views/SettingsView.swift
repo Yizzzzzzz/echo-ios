@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct SettingsEntrySpec: Identifiable, Equatable {
     static let autoSkipKeywords = ["自动跳过", "播放失败时自动跳过", "播放时自动跳过不喜欢"]
@@ -41,6 +42,7 @@ struct SettingsSectionSpec: Identifiable, Equatable {
 
 @MainActor
 struct SettingsView: View {
+    @Environment(\.compactSidebar) private var compactSidebar
     @EnvironmentObject private var theme: ThemeManager
     @AppStorage(CrashAndSafeModeManager.developerModeKey) private var developerMode = false
     @State private var query = ""
@@ -52,7 +54,7 @@ struct SettingsView: View {
                 SettingsEntrySpec("自定义音源", icon: "waveform", keywords: ["脚本", "LX", "音源", "GD"])
             ]),
             SettingsSectionSpec(id: "general", title: "常规", items: [
-                SettingsEntrySpec("通用", icon: "gearshape", keywords: ["搜索历史", "快捷入口", "开发模式", "安全模式", "密度", "紧凑", "舒适", "触觉", "震动", "反馈"])
+                SettingsEntrySpec("通用", icon: "gearshape", keywords: ["搜索历史", "快捷入口", "开发模式", "安全模式", "密度", "紧凑", "舒适", "触觉", "震动", "反馈", "旋转", "横屏", "竖屏", "屏幕方向"])
             ]),
             SettingsSectionSpec(id: "playback", title: "播放", items: [
                 SettingsEntrySpec("音质设置", icon: "hifispeaker", keywords: ["无损", "FLAC", "320k", "128k", "试听", "下载音质"]),
@@ -123,8 +125,12 @@ struct SettingsView: View {
         }
         .listStyle(.insetGrouped)
         .navigationTitle("设置")
-        .navigationBarTitleDisplayMode(.large)
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索设置或关键词")
+        .navigationBarTitleDisplayMode(compactSidebar ? .inline : .large)
+        .searchable(
+            text: $query,
+            placement: .navigationBarDrawer(displayMode: compactSidebar ? .automatic : .always),
+            prompt: "搜索设置或关键词"
+        )
     }
 
     @ViewBuilder
@@ -218,6 +224,7 @@ private struct GeneralSettingsView: View {
     @AppStorage(EchoAppStorageKeys.recordSearchHistory) private var recordSearchHistory = true
     @AppStorage(EchoAppStorageKeys.listDensity) private var listDensityRaw = EchoListDensity.comfortable.rawValue
     @AppStorage(EchoAppStorageKeys.hapticsEnabled) private var hapticsEnabled = true
+    @AppStorage(EchoAppStorageKeys.allowLandscapeRotation) private var allowLandscapeRotation = true
     @AppStorage(CrashAndSafeModeManager.developerModeKey) private var developerMode = false
 
     var body: some View {
@@ -234,6 +241,18 @@ private struct GeneralSettingsView: View {
                 Text("界面与交互")
             } footer: {
                 Text("列表密度影响歌曲行高与间距；开启触觉反馈后，播放、暂停、切歌与收藏等关键操作将触发轻触震动。")
+            }
+            if UIDevice.current.userInterfaceIdiom == .phone {
+                Section {
+                    Toggle("允许横屏旋转", isOn: $allowLandscapeRotation)
+                        .onChange(of: allowLandscapeRotation) { _, _ in
+                            EchoOrientationController.applyCurrentPreference()
+                        }
+                } header: {
+                    Text("屏幕方向")
+                } footer: {
+                    Text("关闭后应用将锁定竖屏；开启后跟随设备方向，不会改变系统控制中心的屏幕旋转锁定。")
+                }
             }
             Section("搜索") {
                 Toggle("记录搜索历史", isOn: $recordSearchHistory)

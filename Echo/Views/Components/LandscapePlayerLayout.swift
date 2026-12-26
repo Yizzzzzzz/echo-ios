@@ -1,11 +1,13 @@
 import SwiftUI
 
-/// 全部坐标相对安全区左上角。普通与沉浸共用分栏线，歌词不因封面放大而重新排版。
+/// 全部坐标相对安全区左上角。普通横屏左右严格 50/50，沉浸横屏保持 44/56。
 struct LandscapePlayerLayout {
     let leftWidth: CGFloat
+    let immersiveLeftWidth: CGFloat
     let leftHeight: CGFloat
     let viewportHeight: CGFloat
     let lyrics: CGRect
+    let immersiveLyrics: CGRect
     let navigation: CGRect
     let identity: CGRect
     let progress: CGRect
@@ -20,8 +22,10 @@ struct LandscapePlayerLayout {
     }
 
     init(size: CGSize, controlSize: PlayerControlSize) {
-        let column = size.width * (size.width < 640 ? 0.45 : 0.44)
+        let column = (size.width * 0.5).rounded(.down)
+        let immersiveColumn = (size.width * 0.44).rounded(.down)
         leftWidth = column
+        immersiveLeftWidth = immersiveColumn
         // 最矮一档为三行 44pt、进度 48pt、封面 52pt 和六段 3pt 间距。
         let h = max(250, size.height)
         leftHeight = h
@@ -40,7 +44,7 @@ struct LandscapePlayerLayout {
         let rowHeight = max(52, progress.minY - gap - rowTop)
         let horizontal = rowHeight < 206
         sideBySide = horizontal
-        let side = horizontal ? min(rowHeight, width * 0.48) : min(rowHeight - 60 - gap, width * 0.86)
+        let side = horizontal ? min(rowHeight, width * 0.48) : min(rowHeight - 60 - gap, width * 0.82)
         let x = horizontal ? inset : (column - side) / 2
         let y = rowTop + (rowHeight - side - (horizontal ? 0 : 60 + gap)) / 2
         cover = HeroCoverFrame(
@@ -51,14 +55,33 @@ struct LandscapePlayerLayout {
             ? CGRect(x: inset + side + 10, y: rowTop, width: width - side - 10, height: rowHeight)
             : CGRect(x: inset, y: y + side + gap, width: width, height: 60)
 
-        let focusSide = min(width, max(1, size.height - 56))
+        let focusInset = min(16, max(4, immersiveColumn * 0.04))
+        let focusWidth = max(1, immersiveColumn - focusInset * 2)
+        let focusSide = min(focusWidth, max(1, size.height - 56))
         focusedCover = HeroCoverFrame(
-            rect: CGRect(x: (column - focusSide) / 2, y: (size.height - focusSide) / 2,
+            rect: CGRect(x: (immersiveColumn - focusSide) / 2, y: (size.height - focusSide) / 2,
                          width: focusSide, height: focusSide),
             cornerRadius: 28, shadowOpacity: 0.38, shadowRadius: 28, shadowY: 14
         )
         let margin: CGFloat = size.width < 700 ? 12 : 20
-        lyrics = CGRect(x: column + margin, y: gap, width: size.width - column - margin * 2, height: max(0, size.height - gap * 2))
+        lyrics = CGRect(
+            x: column + margin, y: gap,
+            width: max(0, size.width - column - margin * 2),
+            height: max(0, size.height - gap * 2)
+        )
+        immersiveLyrics = CGRect(
+            x: immersiveColumn + margin, y: gap,
+            width: max(0, size.width - immersiveColumn - margin * 2),
+            height: max(0, size.height - gap * 2)
+        )
+    }
+
+    func leftColumnWidth(immersive: Bool) -> CGFloat {
+        immersive ? immersiveLeftWidth : leftWidth
+    }
+
+    func lyricsRect(immersive: Bool) -> CGRect {
+        immersive ? immersiveLyrics : lyrics
     }
 
     func columnHeight(immersive: Bool) -> CGFloat {
@@ -66,8 +89,10 @@ struct LandscapePlayerLayout {
     }
 
     // The background's local origin is the top left of the right column.
-    func lyricsColumnTarget(at point: CGPoint) -> ImmersiveTransition.TapTarget {
-        lyrics.contains(CGPoint(x: point.x + leftWidth, y: point.y)) ? .lyrics : .blank
+    func lyricsColumnTarget(at point: CGPoint, immersive: Bool = false) -> ImmersiveTransition.TapTarget {
+        let activeLeft = leftColumnWidth(immersive: immersive)
+        let activeLyrics = lyricsRect(immersive: immersive)
+        return activeLyrics.contains(CGPoint(x: point.x + activeLeft, y: point.y)) ? .lyrics : .blank
     }
 
     func canDismiss(from start: CGPoint, translation: CGSize) -> Bool {

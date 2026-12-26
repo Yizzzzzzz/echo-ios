@@ -14,9 +14,17 @@ final class LandscapePlayerLayoutTests: XCTestCase {
             let safe = CGRect(x: leading, y: 0, width: w - leading - trailing, height: h - bottom)
             for control in PlayerControlSize.allCases {
                 let layout = LandscapePlayerLayout(size: safe.size, controlSize: control)
-                XCTAssertGreaterThanOrEqual(layout.leftWidth, safe.width * 0.42)
-                XCTAssertLessThanOrEqual(layout.leftWidth, safe.width * 0.45)
+                // Q4=B：普通横屏左右严格 50/50，沉浸横屏保持 44/56。
+                XCTAssertEqual(layout.leftWidth, (safe.width * 0.5).rounded(.down))
+                XCTAssertLessThanOrEqual(abs(layout.leftWidth - (safe.width - layout.leftWidth)), 1)
+                XCTAssertEqual(layout.immersiveLeftWidth, (safe.width * 0.44).rounded(.down))
+                XCTAssertEqual(layout.leftColumnWidth(immersive: false), layout.leftWidth)
+                XCTAssertEqual(layout.leftColumnWidth(immersive: true), layout.immersiveLeftWidth)
+                XCTAssertEqual(layout.lyricsRect(immersive: false), layout.lyrics)
+                XCTAssertEqual(layout.lyricsRect(immersive: true), layout.immersiveLyrics)
                 XCTAssertGreaterThan(layout.lyrics.minX, layout.leftWidth)
+                XCTAssertGreaterThan(layout.immersiveLyrics.minX, layout.immersiveLeftWidth)
+                XCTAssertGreaterThan(layout.immersiveLyrics.width, layout.lyrics.width)
                 let left = [layout.navigation, layout.cover.rect, layout.identity, layout.progress,
                             layout.controls, layout.toolbar]
                 for (index, rect) in left.enumerated() {
@@ -25,11 +33,12 @@ final class LandscapePlayerLayoutTests: XCTestCase {
                         XCTAssertFalse(rect.intersects(other), "\(safe) \(rect) \(other)")
                     }
                 }
-                for rect in left + [layout.focusedCover.rect, layout.lyrics] {
+                for rect in left + [layout.focusedCover.rect, layout.lyrics, layout.immersiveLyrics] {
                     XCTAssertTrue(safe.contains(rect.offsetBy(dx: leading, dy: 0)))
                     XCTAssertFalse(rect.isEmpty)
                 }
                 XCTAssertGreaterThan(layout.focusedCover.rect.width, layout.cover.rect.width)
+                XCTAssertLessThanOrEqual(layout.focusedCover.rect.maxX, layout.immersiveLeftWidth)
                 XCTAssertLessThanOrEqual(layout.focusedCover.rect.maxX, layout.leftWidth)
                 XCTAssertTrue(layout.cover.rect.contains(layout.expandButton))
                 XCTAssertGreaterThanOrEqual(layout.expandButton.width, 44)
@@ -64,14 +73,17 @@ final class LandscapePlayerLayoutTests: XCTestCase {
     func testRightColumnBackgroundExcludesLyricsIncludingLineGaps() {
         for height: CGFloat in [354, 790] {
             let layout = LandscapePlayerLayout(size: CGSize(width: 1024, height: height), controlSize: .medium)
-            let rect = layout.lyrics.offsetBy(dx: -layout.leftWidth, dy: 0)
-            for y in stride(from: rect.minY + 1, to: rect.maxY, by: 1) {
-                XCTAssertEqual(layout.lyricsColumnTarget(at: CGPoint(x: rect.midX, y: y)), .lyrics)
+            for immersive in [false, true] {
+                let left = layout.leftColumnWidth(immersive: immersive)
+                let rect = layout.lyricsRect(immersive: immersive).offsetBy(dx: -left, dy: 0)
+                for y in stride(from: rect.minY + 1, to: rect.maxY, by: 1) {
+                    XCTAssertEqual(layout.lyricsColumnTarget(at: CGPoint(x: rect.midX, y: y), immersive: immersive), .lyrics)
+                }
+                for x in [rect.minX - 1, rect.maxX + 1] {
+                    XCTAssertEqual(layout.lyricsColumnTarget(at: CGPoint(x: x, y: rect.midY), immersive: immersive), .blank)
+                }
+                XCTAssertEqual(layout.lyricsColumnTarget(at: CGPoint(x: rect.midX, y: 0), immersive: immersive), .blank)
             }
-            for x in [rect.minX - 1, rect.maxX + 1] {
-                XCTAssertEqual(layout.lyricsColumnTarget(at: CGPoint(x: x, y: rect.midY)), .blank)
-            }
-            XCTAssertEqual(layout.lyricsColumnTarget(at: CGPoint(x: rect.midX, y: 0)), .blank)
         }
     }
 

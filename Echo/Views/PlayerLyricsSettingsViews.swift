@@ -40,12 +40,22 @@ struct PlayerPageSettingsView: View {
             }
 
             Section {
+                if store.backdrop != .off {
+                    PlayerCoverBackgroundLayer(
+                        coverURL: player.currentSong.flatMap { library.displaySong($0).coverURL },
+                        fallbackColors: [.indigo, .orange]
+                    )
+                    .frame(height: 120)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
                 Toggle("模糊封面", isOn: $store.backdrop.blurEnabled)
                 if store.backdrop.blurEnabled {
                     VStack {
                         LabeledContent("模糊强度", value: "\(Int(store.coverBlurAmount.rounded()))")
-                        Slider(value: $store.coverBlurAmount, in: 0...500, step: 5)
+                        Slider(value: $store.coverBlurAmount, in: 0...100, step: 1)
                     }
+                }
+                if store.backdrop != .off {
                     VStack {
                         LabeledContent("压暗程度", value: "\(Int((store.coverBlurDarken * 100).rounded()))%")
                         Slider(value: $store.coverBlurDarken, in: 0...0.8, step: 0.05)

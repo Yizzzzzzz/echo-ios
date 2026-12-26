@@ -246,18 +246,24 @@ final class NlaTests: XCTestCase {
                        "63f75c890b05405e6e1f047072642b40949dab5912aa9c0ae6f2e654dff943dd.json")
         XCTAssertNotEqual(storage.cacheFile("bilibili:BV1:p1"), storage.cacheFile("bilibili:BV1:p2"))
         let original = try source()
-        XCTAssertEqual(original.fingerprint, "25705770f5a415ef904c2e6ab38874c88ed88cdd77aaaaa6f9b090e9dcb4211e")
+        XCTAssertEqual(original.fingerprint, "22e7250abbd9e5df524f226248c70070534a12ddb2e907665d1f6cea240179cb")
         let rows = [
             LyricLine(id: 0, time: 1.230, text: " 你好 ", words: []),
             LyricLine(id: 1, time: 1.9, text: " ", words: []),
             LyricLine(id: 2, time: 2, text: "Hello", words: [])
         ]
-        XCTAssertEqual(try NlaSource(key: "song", lyrics: rows).fingerprint, original.fingerprint)
+        XCTAssertNotEqual(try NlaSource(key: "song", lyrics: rows).fingerprint, original.fingerprint)
     }
 
-    func testProtectTimedLyricsEvenIfOnlyOneRowHasWords() throws {
+    func testRealignTimedLyricsPreservesOriginal() throws {
         let lines = try source().overlay(yrc)
-        XCTAssertThrowsError(try NlaSource(key: "song", lyrics: lines))
+        let timed = try NlaSource(key: "song", lyrics: lines)
+        XCTAssertTrue(timed.hadOriginalWordTiming)
+        let changed = try timed.overlay(yrc.replacingOccurrences(of: "1300", with: "1320"))
+        XCTAssertEqual(changed[0].words[0].time, 1.32, accuracy: 0.001)
+        XCTAssertEqual(timed.original[0].words[0].time, 1.3, accuracy: 0.001)
+        XCTAssertEqual(changed[0].translation, "Hi")
+        XCTAssertEqual(changed[0].romanization, "ni hao")
         XCTAssertThrowsError(try NlaSource(key: " ", lyrics: lines))
         XCTAssertThrowsError(try NlaSource(key: "song", lyrics: []))
     }

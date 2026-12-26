@@ -37,6 +37,9 @@ enum PlayerBackdrop: String {
     }
 }
 
+enum CustomBackgroundContentMode: String { case fill, fitBlurred }
+enum BackgroundFocus: String { case center, top, bottom }
+
 @MainActor
 final class BackgroundSettingsStore: ObservableObject {
     static let shared = BackgroundSettingsStore()
@@ -49,39 +52,72 @@ final class BackgroundSettingsStore: ObservableObject {
         static let darken = "echo.bg.coverBlur.darken"
     }
 
+    static func strength(_ defaults: UserDefaults) -> Double {
+        let marker = Keys.amount + ".v2Migrated"
+        let old = defaults.object(forKey: Keys.amount) as? Double
+        let value = old.map { defaults.bool(forKey: marker) ? $0 : $0 / 2 } ?? 50
+        let result = min(100, max(0, value.rounded()))
+        defaults.set(result, forKey: Keys.amount)
+        defaults.set(true, forKey: marker)
+        return result
+    }
+
+    @Published var contentMode: CustomBackgroundContentMode {
+        didSet { defaults.set(contentMode.rawValue, forKey: "echo.bg.contentMode") }
+    }
+    @Published var focus: BackgroundFocus {
+        didSet { defaults.set(focus.rawValue, forKey: "echo.bg.alignment") }
+    }
+    @Published private(set) var edgeImage: UIImage?
     @Published var opacity: Double {
-        didSet { UserDefaults.standard.set(opacity, forKey: Keys.opacity) }
+        didSet { defaults.set(opacity, forKey: Keys.opacity) }
     }
     @Published var blurRadius: Double {
-        didSet { UserDefaults.standard.set(blurRadius, forKey: Keys.blurRadius) }
+        didSet { defaults.set(blurRadius, forKey: Keys.blurRadius) }
     }
     @Published var dimming: Double {
-        didSet { UserDefaults.standard.set(dimming, forKey: Keys.dimming) }
+        didSet { defaults.set(dimming, forKey: Keys.dimming) }
     }
     @Published var backdrop: PlayerBackdrop {
-        didSet { UserDefaults.standard.set(backdrop.rawValue, forKey: PlayerBackdrop.key) }
+        didSet { defaults.set(backdrop.rawValue, forKey: PlayerBackdrop.key) }
     }
     @Published var coverBlurAmount: Double {
-        didSet { UserDefaults.standard.set(coverBlurAmount, forKey: Keys.amount) }
+        didSet {
+            let value = min(100, max(0, coverBlurAmount.rounded()))
+            if value != coverBlurAmount { coverBlurAmount = value }
+            defaults.set(value, forKey: Keys.amount)
+        }
     }
     @Published var coverBlurDarken: Double {
-        didSet { UserDefaults.standard.set(coverBlurDarken, forKey: Keys.darken) }
+        didSet { defaults.set(coverBlurDarken, forKey: Keys.darken) }
     }
-    @Published private(set) var customImage: UIImage?
+    @Published private(set) var customImage: UIImage? {
+        didSet {
+            edgeImage = nil
+            guard let image = customImage else { return }
+            Task { [weak self] in
+                let result = await PlayerBackdropImageCache.shared.edges(image)
+                if self?.customImage === image { self?.edgeImage = result }
+            }
+        }
+    }
 
     private let imageURL: URL
+    private let defaults: UserDefaults
 
-    init() {
-        let defaults = UserDefaults.standard
+    init(defaults: UserDefaults = .standard, directory: URL? = nil) {
+        self.defaults = defaults
+        contentMode = CustomBackgroundContentMode(rawValue: defaults.string(forKey: "echo.bg.contentMode") ?? "") ?? .fill
+        focus = BackgroundFocus(rawValue: defaults.string(forKey: "echo.bg.alignment") ?? "") ?? .center
         self.opacity = defaults.object(forKey: Keys.opacity) as? Double ?? 0.6
         self.blurRadius = defaults.object(forKey: Keys.blurRadius) as? Double ?? 12
         self.dimming = defaults.object(forKey: Keys.dimming) as? Double ?? 0.25
         self.backdrop = PlayerBackdrop.restore(from: defaults)
-        self.coverBlurAmount = min(500, max(0, defaults.object(forKey: Keys.amount) as? Double ?? 100))
+        self.coverBlurAmount = Self.strength(defaults)
         self.coverBlurDarken = min(0.8, max(0, defaults.object(forKey: Keys.darken) as? Double ?? 0.2))
 
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let dir = docs.appendingPathComponent("EchoBackground", isDirectory: true)
+        let dir = directory ?? docs.appendingPathComponent("EchoBackground", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.imageURL = dir.appendingPathComponent("custom_background.jpg")
         loadSavedImage()
@@ -106,7 +142,9 @@ final class BackgroundSettingsStore: ObservableObject {
         blurRadius = 12
         dimming = 0.25
         backdrop = .blur
-        coverBlurAmount = 100
+        contentMode = .fill
+        focus = .center
+        coverBlurAmount = 50
         coverBlurDarken = 0.2
     }
 
@@ -126,14 +164,16 @@ final class BackgroundSettingsStore: ObservableObject {
         guard longest > maxDimension, longest > 0 else { return image }
         let scale = maxDimension / longest
         let targetSize = CGSize(width: (size.width * scale).rounded(), height: (size.height * scale).rounded())
-        let renderer = UIGraphicsImageRenderer(size: targetSize)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
         return renderer.image { _ in
             image.draw(in: CGRect(origin: .zero, size: targetSize))
         }
     }
 }
 
-/// 播放页模糊背景离线预渲染缓存：在后台线程完成降采样 + CoreImage 高斯模糊 + 压暗，
+/// 播放页模糊背景离线预渲染缓存：在后台线程完成降采样 + CoreImage 高斯模糊，
 /// 播放器展开/收起过渡及静止态直接单次贴图，消除实时大半径 `.blur` GPU 卡顿。
 final class PlayerBackdropImageCache: @unchecked Sendable {
     static let shared = PlayerBackdropImageCache()
@@ -150,26 +190,37 @@ final class PlayerBackdropImageCache: @unchecked Sendable {
         memory.totalCostLimit = 24 * 1024 * 1024
     }
 
-    private func cacheKey(url: URL, blurAmount: Double, darken: Double) -> String {
-        let effectiveBlur = url.isFileURL ? min(64, blurAmount) : blurAmount
-        return "\(url.absoluteString)|b\(effectiveBlur)|d\(darken)"
+    private func cacheKey(url: URL, blurAmount: Double) -> String {
+        "\(url.absoluteString)|b\(Int(blurAmount.rounded()))"
     }
 
-    func memoryImage(for url: URL, blurAmount: Double, darken: Double) -> UIImage? {
-        let key = cacheKey(url: url, blurAmount: blurAmount, darken: darken) as NSString
-        return memory.object(forKey: key)
+    static func radius(_ amount: Double) -> CGFloat {
+        min(28, max(0, CGFloat(amount.rounded()) * 0.28))
     }
 
-    func prewarm(url: URL?, blurAmount: Double, darken: Double) {
-        guard let url else { return }
-        if memoryImage(for: url, blurAmount: blurAmount, darken: darken) != nil { return }
-        Task.detached(priority: .utility) {
-            _ = await self.blurredImage(for: url, blurAmount: blurAmount, darken: darken)
+    func edges(_ source: UIImage) async -> UIImage? {
+        await withCheckedContinuation { continuation in
+            renderQueue.async {
+                continuation.resume(returning: self.renderBlurredBackdrop(source: source, blurAmount: 70))
+            }
         }
     }
 
-    func blurredImage(for url: URL, blurAmount: Double, darken: Double) async -> UIImage? {
-        let key = cacheKey(url: url, blurAmount: blurAmount, darken: darken)
+    func memoryImage(for url: URL, blurAmount: Double) -> UIImage? {
+        let key = cacheKey(url: url, blurAmount: blurAmount) as NSString
+        return memory.object(forKey: key)
+    }
+
+    func prewarm(url: URL?, blurAmount: Double) {
+        guard let url else { return }
+        if memoryImage(for: url, blurAmount: blurAmount) != nil { return }
+        Task.detached(priority: .utility) {
+            _ = await self.blurredImage(for: url, blurAmount: blurAmount)
+        }
+    }
+
+    func blurredImage(for url: URL, blurAmount: Double) async -> UIImage? {
+        let key = cacheKey(url: url, blurAmount: blurAmount)
         if let hit = memory.object(forKey: key as NSString) {
             return hit
         }
@@ -195,9 +246,7 @@ final class PlayerBackdropImageCache: @unchecked Sendable {
                     self.renderQueue.async {
                         let image = self.renderBlurredBackdrop(
                             source: source,
-                            isLocal: url.isFileURL,
-                            blurAmount: blurAmount,
-                            darken: darken
+                            blurAmount: blurAmount
                         )
                         continuation.resume(returning: image)
                     }
@@ -216,9 +265,7 @@ final class PlayerBackdropImageCache: @unchecked Sendable {
 
     private func renderBlurredBackdrop(
         source: UIImage,
-        isLocal: Bool,
-        blurAmount: Double,
-        darken: Double
+        blurAmount: Double
     ) -> UIImage? {
         let maxSide: CGFloat = 220
         let size = source.size
@@ -236,12 +283,9 @@ final class PlayerBackdropImageCache: @unchecked Sendable {
         }
         guard let cgSource = downsampled.cgImage else { return nil }
         let inputImage = CIImage(cgImage: cgSource)
-        let effectiveStrength = isLocal ? min(64, blurAmount) : blurAmount
-        // 映射到小图空间（~220px）的合理高斯模糊半径，视觉与原全屏模糊一致且开销极低。
-        let radius = max(0, min(28, CGFloat(effectiveStrength) * 0.14))
-
+        let radius = Self.radius(blurAmount)
         let outputCI: CIImage
-        if radius > 0.5 {
+        if radius > 0.05 {
             guard let clampFilter = CIFilter(name: "CIAffineClamp"),
                   let blurFilter = CIFilter(name: "CIGaussianBlur") else { return nil }
             clampFilter.setValue(inputImage, forKey: kCIInputImageKey)
@@ -258,17 +302,6 @@ final class PlayerBackdropImageCache: @unchecked Sendable {
             return nil
         }
         let blurredUI = UIImage(cgImage: blurredCG, scale: 1, orientation: .up)
-        let clampedDarken = max(0, min(0.85, darken))
-        let finalImage: UIImage
-        if clampedDarken > 0.001 {
-            finalImage = UIGraphicsImageRenderer(size: targetSize, format: format).image { ctx in
-                blurredUI.draw(in: CGRect(origin: .zero, size: targetSize))
-                UIColor.black.withAlphaComponent(clampedDarken).setFill()
-                ctx.fill(CGRect(origin: .zero, size: targetSize))
-            }
-        } else {
-            finalImage = blurredUI
-        }
-        return finalImage.preparingForDisplay() ?? finalImage
+        return blurredUI.preparingForDisplay() ?? blurredUI
     }
 }

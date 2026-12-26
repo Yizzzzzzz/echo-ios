@@ -433,3 +433,54 @@ extension View {
         modifier(EchoPresentedSemanticResetModifier())
     }
 }
+
+struct EchoGlassActionButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceTransparency) private var reduce
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.controlSize) private var size
+    @EnvironmentObject private var theme: ThemeManager
+    var prominent = false
+
+    static func padding(for size: ControlSize) -> CGSize {
+        switch size {
+        case .mini: return CGSize(width: 6, height: 3)
+        case .small: return CGSize(width: 9, height: 5)
+        default: return CGSize(width: 12, height: 7)
+        }
+    }
+
+    func makeBody(configuration: Configuration) -> some View {
+        let solid = reduce || contrast == .increased
+        let tint: Color = configuration.role == .destructive ? .red :
+            (prominent ? theme.safeTintColor : .primary)
+        let emphasis = configuration.role == .destructive || prominent
+        let fill = tint.opacity((emphasis ? 0.26 : 0.12) * (enabled ? 1 : 0.5))
+        let inset = Self.padding(for: size)
+        let label = configuration.label
+            .foregroundStyle(configuration.role == .destructive ? Color.red : Color.primary)
+            .opacity(enabled ? 1 : 0.42)
+            .padding(.horizontal, inset.width).padding(.vertical, inset.height)
+            .contentShape(Capsule())
+        Group {
+            if solid {
+                label.background(fill, in: Capsule()).background(Color(uiColor: .systemBackground), in: Capsule())
+            } else {
+                #if compiler(>=6.2)
+                if #available(iOS 26, *) {
+                    label.glassEffect(.regular.tint(fill).interactive(enabled), in: .capsule)
+                } else {
+                    label.background(fill, in: Capsule()).background(.regularMaterial, in: Capsule())
+                }
+                #else
+                label.background(fill, in: Capsule()).background(.regularMaterial, in: Capsule())
+                #endif
+            }
+        }
+        .overlay(Capsule().stroke(tint.opacity(enabled ? (solid ? 1 : (scheme == .dark ? 0.38 : 0.28)) : 0.16),
+                                  lineWidth: solid ? 1 : 0.75))
+        .shadow(color: .black.opacity(0.12), radius: 2, y: 1)
+        .scaleEffect(enabled && configuration.isPressed ? 0.96 : 1)
+    }
+}

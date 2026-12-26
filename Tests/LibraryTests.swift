@@ -7,6 +7,22 @@ final class LibraryTests: XCTestCase {
              artist: "Artist \(number)", album: nil, coverURL: nil, duration: 60, raw: ["key": "value"])
     }
 
+    func testSelectAllOnlyAffectsVisibleResults() {
+        let hidden = song(3)
+        let visible = [song(1), song(2)]
+        var selection = Set([hidden.id, visible[0].id])
+        let partial = VisibleSongSelection(songs: visible, selection: selection)
+        XCTAssertFalse(partial.all)
+        XCTAssertEqual(partial.selected, [visible[0].id])
+        partial.toggle(&selection)
+        let full = VisibleSongSelection(songs: visible, selection: selection)
+        XCTAssertTrue(full.all)
+        XCTAssertFalse(full.selected.contains(hidden.id))
+        full.toggle(&selection)
+        XCTAssertEqual(selection, [hidden.id])
+        XCTAssertFalse(VisibleSongSelection(songs: [], selection: selection).all)
+    }
+
     func testMergeUsesIDBeforeNameAndPreservesManualOrder() throws {
         let a = song(1), b = song(2), c = song(1, platform: .kuwo)
         let first = UserPlaylist(name: "Mix", songs: [a])

@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import SwiftUI
+import UIKit
 
 @main
 @MainActor
@@ -47,6 +48,7 @@ struct EchoApp: App {
                 playerManager.attachLibraryStore(libraryStore)
                 playerManager.attachDownloadStore(downloadStore)
                 playerManager.attachLocalMusicStore(localMusicStore)
+                ListenTogetherManager.shared.attachPlayer(playerManager)
                 if !safeModeManager.shouldEnterSafeMode {
                     safeModeManager.markLaunchHealthy()
                     LogStore.shared.log("Echo 启动完成", level: .info, category: "App")
@@ -78,6 +80,7 @@ struct EchoApp: App {
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
+                    ListenTogetherManager.shared.foreground()
                     prewarmPlayerBackdrop(for: currentCoverURL)
                     themeManager.applyColorSchemePreference()
                     if !safeModeManager.shouldEnterSafeMode {
@@ -132,8 +135,7 @@ struct EchoApp: App {
         if bg.backdrop.blurEnabled {
             PlayerBackdropImageCache.shared.prewarm(
                 url: url,
-                blurAmount: bg.coverBlurAmount,
-                darken: bg.coverBlurDarken
+                blurAmount: bg.coverBlurAmount
             )
         } else {
             Task.detached(priority: .utility) {
@@ -203,12 +205,15 @@ private struct MainTabView: View {
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var theme: ThemeManager
+    @State private var showInvitationRoom = false
     @ObservedObject private var router = AppDeepLinkRouter.shared
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @AppStorage(EchoAppStorageKeys.onboardingCompleted) private var onboardingCompleted = false
     @AppStorage(EchoAppStorageKeys.hideHomeTab) private var hideHomeTab = false
+    @AppStorage(EchoAppStorageKeys.allowLandscapeRotation) private var allowLandscapeRotation = true
     @State private var selectedTab: Int = EchoStartTab.resolveInitialTab()
+    @State private var lastNonSettingsTab: Int = EchoStartTab.resolveInitialTab()
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var playerOverlay = PlayerOverlayCoordinator()
@@ -223,6 +228,31 @@ private struct MainTabView: View {
         hideHomeTab ? tabs.filter { $0.index != 0 } : tabs
     }
 
+    private var sidebarTabs: [TabItemSpec] {
+        visibleTabs + [
+            TabItemSpec(
+                index: AdaptiveLayoutMetrics.settingsTabIndex,
+                title: "设置",
+                icon: "gearshape",
+                activeIcon: "gearshape.fill"
+            )
+        ]
+    }
+
+    private var compactTabSelection: Binding<Int> {
+        Binding(
+            get: {
+                AdaptiveLayoutMetrics.resolvedSelection(
+                    selectedTab: selectedTab,
+                    lastNonSettingsTab: lastNonSettingsTab,
+                    hasSidebar: false,
+                    hideHome: hideHomeTab
+                )
+            },
+            set: { selectedTab = $0 }
+        )
+    }
+
     private var currentCoverURL: URL? {
         player.currentSong.flatMap { library.displaySong($0).coverURL }
     }
@@ -232,11 +262,25 @@ private struct MainTabView: View {
         ZStack {
             GeometryReader { geometry in
                 let metrics = AdaptiveLayoutMetrics(geometry, accessibilitySize: dynamicTypeSize.isAccessibilitySize)
-                if metrics.sidebarWidth > 0 {
-                    wideLayout(metrics)
-                        .environment(\.compactSidebar, metrics.iconsOnly)
-                } else {
-                    compactLayout
+                let hasSidebar = metrics.sidebarWidth > 0
+                Group {
+                    if hasSidebar {
+                        wideLayout(metrics)
+                            .environment(\.compactSidebar, metrics.compactChrome)
+                    } else {
+                        compactLayout
+                    }
+                }
+                .onChange(of: hasSidebar) { _, visible in
+                    let resolved = AdaptiveLayoutMetrics.resolvedSelection(
+                        selectedTab: selectedTab,
+                        lastNonSettingsTab: lastNonSettingsTab,
+                        hasSidebar: visible,
+                        hideHome: hideHomeTab
+                    )
+                    if resolved != selectedTab {
+                        selectedTab = resolved
+                    }
                 }
             }
             .allowsHitTesting(!playerOverlay.isPresented)
@@ -261,7 +305,21 @@ private struct MainTabView: View {
                 selectedTab = 1
                 return
             }
-            UserDefaults.standard.set(newTab, forKey: EchoStartTab.lastTabKey)
+            if newTab != AdaptiveLayoutMetrics.settingsTabIndex {
+                lastNonSettingsTab = newTab
+                UserDefaults.standard.set(newTab, forKey: EchoStartTab.lastTabKey)
+            }
+        }
+        .onChange(of: allowLandscapeRotation) { _, allowed in
+            if !allowed && UIDevice.current.userInterfaceIdiom == .phone
+                && selectedTab == AdaptiveLayoutMetrics.settingsTabIndex {
+                selectedTab = AdaptiveLayoutMetrics.resolvedSelection(
+                    selectedTab: selectedTab,
+                    lastNonSettingsTab: lastNonSettingsTab,
+                    hasSidebar: false,
+                    hideHome: hideHomeTab
+                )
+            }
         }
         .onChange(of: player.currentSong?.id) { _, id in
             if id == nil {
@@ -293,12 +351,21 @@ private struct MainTabView: View {
                 set: { if !$0 { router.pendingInvite = nil } }
             ),
             presenting: router.pendingInvite
-        ) { _ in
-            Button("知道了", role: .cancel) {
-                router.pendingInvite = nil
+        ) { invite in
+            Button("加入房间") {
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(150))
+                    showInvitationRoom = true
+                    await ListenTogetherManager.shared.joinRoom(roomId: invite.roomId, joinSecret: invite.joinSecret,
+                                                                overrideBaseUrl: invite.baseUrl)
+                }
             }
-        } message: { _ in
-            Text("一起听功能以后再做，当前版本先保留入口。安卓端可正常使用一起听，iOS 端实现后将支持加入房间。")
+            Button("取消", role: .cancel) {}
+        } message: { invite in
+            Text("\(invite.inviterNickname ?? "好友") 邀请你加入房间 \(invite.roomId)\n服务器：\(invite.baseUrl ?? ListenTogetherManager.shared.effectiveBaseURL)")
+        }
+        .sheet(isPresented: $showInvitationRoom) {
+            NavigationStack { ListenTogetherView(fromPlayer: true) }
         }
         .alert(
             "无法播放",
@@ -369,7 +436,7 @@ private struct MainTabView: View {
     private var compactLayout: some View {
         #if compiler(>=6.2)
         if #available(iOS 26, *) {
-            TabView(selection: $selectedTab) {
+            TabView(selection: compactTabSelection) {
                 if !hideHomeTab {
                     Tab("首页", systemImage: "house", value: 0) {
                         compactTabPage { DiscoverView() }
@@ -394,7 +461,7 @@ private struct MainTabView: View {
     }
 
     private var legacyCompactTabView: some View {
-        TabView(selection: $selectedTab) {
+        TabView(selection: compactTabSelection) {
             if !hideHomeTab {
                 legacyCompactTabPage(tab: 0) { DiscoverView() }
                     .tabItem { Label("首页", systemImage: "house") }
@@ -437,7 +504,7 @@ private struct MainTabView: View {
                     if player.currentSong != nil {
                         miniPlayer()
                             .frame(maxWidth: 560)
-                            .padding(.bottom, metrics.iconsOnly ? 2 : 10)
+                            .padding(.bottom, metrics.compactChrome ? 2 : 10)
                     }
                 }
         }
@@ -451,58 +518,61 @@ private struct MainTabView: View {
             }
             SearchView(isActive: selectedTab == 1).tabVisibility(selectedTab == 1)
             MineView().tabVisibility(selectedTab == 2)
+            NavigationStack {
+                SettingsView()
+            }
+            .tabVisibility(selectedTab == AdaptiveLayoutMetrics.settingsTabIndex)
         }
     }
 
     private func sidebar(_ metrics: AdaptiveLayoutMetrics) -> some View {
-        let compact = metrics.iconsOnly
-        return ScrollView(showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 8) {
-                if !compact {
-                    Text("Echo")
-                        .font(.title2.weight(.bold))
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                }
-
-                ForEach(visibleTabs, id: \.index) { item in
-                    let active = selectedTab == item.index
-                    Button {
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            selectedTab = item.index
-                        }
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: active ? item.activeIcon : item.icon)
-                                .font(.body.weight(active ? .semibold : .regular))
-                                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-                                .frame(width: 28)
-                            if !compact {
-                                Text(item.title)
+        let showsLabels = metrics.sidebarShowsLabels
+        let compact = metrics.compactChrome
+        return GeometryReader { railGeo in
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: showsLabels ? .leading : .center, spacing: 8) {
+                    ForEach(sidebarTabs, id: \.index) { item in
+                        let active = selectedTab == item.index
+                        Button {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                selectedTab = item.index
+                            }
+                        } label: {
+                            HStack(spacing: showsLabels ? (compact ? 8 : 12) : 0) {
+                                Image(systemName: active ? item.activeIcon : item.icon)
                                     .font(.body.weight(active ? .semibold : .regular))
-                                Spacer(minLength: 0)
+                                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                                    .frame(width: compact ? 22 : 26)
+                                if showsLabels {
+                                    Text(item.title)
+                                        .font((compact ? Font.subheadline : Font.body).weight(active ? .semibold : .regular))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.85)
+                                    Spacer(minLength: 0)
+                                }
                             }
-                        }
-                        .foregroundStyle(active ? theme.accentColor : .primary)
-                        .padding(.horizontal, compact ? 0 : 14)
-                        .padding(.vertical, compact ? 0 : 10)
-                        .frame(maxWidth: .infinity, minHeight: AdaptiveLayoutMetrics.minimumTarget)
-                        .background {
-                            if active {
-                                Capsule().fill(Color(.secondarySystemFill))
+                            .foregroundStyle(active ? theme.accentColor : .primary)
+                            .padding(.horizontal, showsLabels ? (compact ? 10 : 14) : 0)
+                            .padding(.vertical, showsLabels ? (compact ? 8 : 10) : 0)
+                            .frame(maxWidth: .infinity, minHeight: AdaptiveLayoutMetrics.minimumTarget)
+                            .background {
+                                if active {
+                                    Capsule().fill(Color(.secondarySystemFill))
+                                }
                             }
+                            .contentShape(Rectangle())
                         }
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(item.title)
+                        .accessibilityAddTraits(active ? .isSelected : [])
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(item.title)
-                    .accessibilityAddTraits(active ? .isSelected : [])
                 }
+                .padding(.horizontal, showsLabels ? (compact ? 8 : 12) : 8)
+                .padding(.vertical, 8)
+                .frame(minHeight: railGeo.size.height, alignment: .center)
             }
-            .padding(.horizontal, compact ? 8 : 12)
-            .padding(.vertical, 8)
+            .scrollBounceBehavior(.basedOnSize)
         }
-        .scrollBounceBehavior(.basedOnSize)
         .frame(width: metrics.sidebarWidth)
         .background(EchoSurfaceTokens.level1.ignoresSafeArea())
     }

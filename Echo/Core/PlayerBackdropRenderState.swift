@@ -8,7 +8,11 @@ final class PlayerBackdropRenderState: ObservableObject {
         let mode: PlayerBackdrop
         let url: URL?
         let blur: Double
-        let darken: Double
+
+        @MainActor
+        static func current(_ store: BackgroundSettingsStore, url: URL?) -> Self {
+            Self(mode: store.backdrop, url: url, blur: store.coverBlurAmount)
+        }
     }
 
     private static let log = Logger(subsystem: "com.kangkang.echo", category: "PlayerBackdrop")
@@ -17,13 +21,13 @@ final class PlayerBackdropRenderState: ObservableObject {
     private var coverArrived = false
     private(set) var failed: Request?
     @Published private var rendered: (key: Request, image: UIImage)?
-    private let cached: (URL, Double, Double) -> UIImage?
-    private let load: @MainActor (URL, Double, Double) async -> UIImage?
+    private let cached: (URL, Double) -> UIImage?
+    private let load: @MainActor (URL, Double) async -> UIImage?
     private let retryDelays: [Duration]
 
-    init(cached: @escaping (URL, Double, Double) -> UIImage? = PlayerBackdropImageCache.shared.memoryImage,
-         load: @escaping @MainActor (URL, Double, Double) async -> UIImage? = { url, blur, darken in
-             await PlayerBackdropImageCache.shared.blurredImage(for: url, blurAmount: blur, darken: darken)
+    init(cached: @escaping (URL, Double) -> UIImage? = PlayerBackdropImageCache.shared.memoryImage,
+         load: @escaping @MainActor (URL, Double) async -> UIImage? = { url, blur in
+             await PlayerBackdropImageCache.shared.blurredImage(for: url, blurAmount: blur)
          },
          retryDelays: [Duration] = [.milliseconds(250), .seconds(1)]) {
         self.cached = cached
@@ -36,7 +40,7 @@ final class PlayerBackdropRenderState: ObservableObject {
     func image(for key: Request) -> UIImage? {
         guard key.mode == .blur, let url = key.url else { return nil }
         if let rendered, rendered.key == key { return rendered.image }
-        return cached(url, key.blur, key.darken)
+        return cached(url, key.blur)
     }
 
     // A foreground cover load can finish while the last failed attempt is
@@ -77,7 +81,7 @@ final class PlayerBackdropRenderState: ObservableObject {
             guard !Task.isCancelled, token == generation else { return }
             coverArrived = false
             let start = ProcessInfo.processInfo.systemUptime
-            let result = await load(url, key.blur, key.darken)
+            let result = await load(url, key.blur)
             guard !Task.isCancelled, token == generation, requested == key else {
                 Self.log.debug("render cancelled or superseded")
                 return

@@ -360,6 +360,9 @@ final class AudioPlayerManager: ObservableObject {
 
     @Published var playMode = PlayMode.migrated(rawValue: UserDefaults.standard.string(forKey: "playback.mode")) {
         didSet {
+            guard playMode != oldValue else { return }
+            guard ListenTogetherManager.shared.permitLocalAction() else { playMode = oldValue; return }
+            ListenTogetherManager.shared.publish("PLAYBACK_MODE")
             UserDefaults.standard.set(playMode.rawValue, forKey: "playback.mode")
             history = ShuffleHistory()
         }
@@ -648,6 +651,7 @@ final class AudioPlayerManager: ObservableObject {
     // MARK: - Playback Controls
 
     func play(song: Song, in newQueue: [Song]? = nil) {
+        guard ListenTogetherManager.shared.permitLocalAction() else { return }
         if let newQueue, !newQueue.isEmpty {
             isPrivateFMActive = false
             privateFMFetcher = nil
@@ -679,6 +683,7 @@ final class AudioPlayerManager: ObservableObject {
 
     /// 007 私人FM连续播放模式：入队播放，播到末尾自动续拉
     func startPrivateFM(initialSongs: [Song], fetchMore: @escaping @Sendable () async -> [Song]) {
+        guard ListenTogetherManager.shared.permitLocalAction() else { return }
         guard let first = initialSongs.first else { return }
         history = ShuffleHistory()
         var seen = Set<String>()
@@ -723,6 +728,7 @@ final class AudioPlayerManager: ObservableObject {
             let previousEnd = self.queue.count
             self.queue.append(contentsOf: additions)
             self.store.saveQueue(self.queue)
+            ListenTogetherManager.shared.publish("SET_QUEUE")
             guard shouldAdvance else { return }
             // 跳过不喜欢：只在新追加区间内找第一首可播，全部被排除则再续拉一批。
             let excluded = self.excludedDislikedIds
@@ -743,21 +749,26 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     func moveQueue(from offsets: IndexSet, to destination: Int) {
+        guard ListenTogetherManager.shared.permitLocalAction() else { return }
         guard let id = currentSong?.id else { return }
         queue.move(fromOffsets: offsets, toOffset: destination)
         currentIndex = queue.firstIndex { $0.id == id }
         store.saveQueue(queue)
+        ListenTogetherManager.shared.publish("SET_QUEUE")
     }
 
     func clearQueueKeepingCurrent() {
+        guard ListenTogetherManager.shared.permitLocalAction() else { return }
         guard let song = currentSong else { return }
         queue = [song]
         currentIndex = 0
         history = ShuffleHistory()
         store.saveQueue(queue)
+        ListenTogetherManager.shared.publish("SET_QUEUE")
     }
 
     func enqueue(_ song: Song, next: Bool) {
+        guard ListenTogetherManager.shared.permitLocalAction() else { return }
         guard let index = currentIndex else { play(song: song); return }
         guard song.id != currentSong?.id else { return }
         var position = index
@@ -769,6 +780,7 @@ final class AudioPlayerManager: ObservableObject {
         currentIndex = position
         queue.insert(song, at: next ? position + 1 : queue.count)
         store.saveQueue(queue)
+        ListenTogetherManager.shared.publish("SET_QUEUE")
     }
 
     func togglePlayPause() {
@@ -789,11 +801,13 @@ final class AudioPlayerManager: ObservableObject {
     /// (already paused) local player. Internal local-only paths use
     /// pauseLocal() so interruptions/failures never pause the TV.
     func pause() {
+        guard ListenTogetherManager.shared.permitLocalAction() else { return }
         if DlnaCastManager.shared.isCasting {
             Task { await DlnaCastManager.shared.pauseRemote() }
             return
         }
         pauseLocal()
+        ListenTogetherManager.shared.publish("PAUSE")
     }
 
     func pauseLocal() {
@@ -816,11 +830,13 @@ final class AudioPlayerManager: ObservableObject {
 
     /// Resumes playback; while casting this resumes the renderer.
     func resume() {
+        guard ListenTogetherManager.shared.permitLocalAction() else { return }
         if DlnaCastManager.shared.isCasting {
             Task { await DlnaCastManager.shared.playRemote() }
             return
         }
         resumeLocal()
+        ListenTogetherManager.shared.publish("PLAY")
     }
 
     func resumeLocal() {
@@ -938,6 +954,7 @@ final class AudioPlayerManager: ObservableObject {
         preservePlayState: Bool = false
     ) {
         guard currentSong != nil else { return }
+        guard (preservePosition && preservePlayState) || ListenTogetherManager.shared.permitLocalAction() else { return }
         let targetPosition = preservePosition ? max(0, livePlaybackTime()) : 0
         let shouldAutoplay = preservePlayState ? (isCastDisplayActive ? isPlaying : wantsPlayback) : true
         if DlnaCastManager.shared.isCasting {
@@ -969,6 +986,7 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     func next() {
+        guard ListenTogetherManager.shared.permitLocalAction() else { return }
         EchoHaptics.impact(.light)
         if DlnaCastManager.shared.isCasting {
             Task { await DlnaCastManager.shared.castNext() }
@@ -1018,6 +1036,7 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     func previous() {
+        guard ListenTogetherManager.shared.permitLocalAction() else { return }
         EchoHaptics.impact(.light)
         if DlnaCastManager.shared.isCasting {
             Task { await DlnaCastManager.shared.castPrevious() }
@@ -1207,12 +1226,15 @@ final class AudioPlayerManager: ObservableObject {
 
     /// Seeks; while casting this seeks the renderer.
     func seek(to time: TimeInterval) {
+        guard ListenTogetherManager.shared.permitLocalAction() else { return }
         if DlnaCastManager.shared.isCasting {
             guard time.isFinite else { return }
             Task { await DlnaCastManager.shared.seek(to: time) }
             return
         }
+        guard time.isFinite else { return }
         seekLocal(to: time)
+        ListenTogetherManager.shared.publish("SEEK", position: time)
     }
 
     func seekLocal(to time: TimeInterval) {
@@ -1225,11 +1247,11 @@ final class AudioPlayerManager: ObservableObject {
     private func seekPendingPosition(_ position: Double, on item: AVPlayerItem) {
         let length = item.duration.seconds
         let target = length.isFinite && length > 0 && position >= length ? 0 : position
-        seekReadyItem(item, to: target, restoring: true)
+        seekReadyItem(item, to: target, restoring: position)
     }
 
     // The item alone cannot distinguish two seeks on the same track.
-    private func seekReadyItem(_ item: AVPlayerItem, to target: Double, restoring: Bool = false,
+    private func seekReadyItem(_ item: AVPlayerItem, to target: Double, restoring: Double? = nil,
                                repeatTrack: Bool = false) {
         itemInitialObservedTime = nil
         let seekID = UUID()
@@ -1244,11 +1266,15 @@ final class AudioPlayerManager: ObservableObject {
             Task { @MainActor in
                 guard let self, self.lyricSeekID == seekID, let item, self.player.currentItem === item else { return }
                 self.lyricSeekID = nil
-                if restoring { self.pendingPosition = nil }
+                self.pendingPosition = LTWSync.pendingAfterSeek(self.pendingPosition, completed: restoring)
+                if let latest = self.pendingPosition, self.duration > 0, item.status == .readyToPlay {
+                    self.seekPendingPosition(latest, on: item)
+                    return
+                }
                 guard !self.isCastDisplayActive else { return }
                 self.currentTime = self.livePlaybackTime()
                 self.syncPlayback()
-                if (restoring || (repeatTrack && finished)), self.wantsPlayback, self.player.currentItem === item {
+                if (restoring != nil || (repeatTrack && finished)), self.wantsPlayback, self.player.currentItem === item {
                     self.resumeLocal()
                 }
             }
@@ -1256,7 +1282,12 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     func removeFromQueue(at offsets: IndexSet) {
-        defer { store.saveQueue(queue) }
+        guard ListenTogetherManager.shared.permitLocalAction() else { return }
+        var replacingTrack = false
+        defer {
+            store.saveQueue(queue)
+            if !replacingTrack { ListenTogetherManager.shared.publish("SET_QUEUE") }
+        }
         guard let currentId = currentSong?.id else {
             queue.remove(atOffsets: offsets)
             return
@@ -1274,6 +1305,7 @@ final class AudioPlayerManager: ObservableObject {
                 stop()
                 return
             }
+            replacingTrack = true
             currentIndex = index
             if DlnaCastManager.shared.isCasting {
                 startCurrentSong(autoplay: false, userInitiated: false)
@@ -1366,11 +1398,65 @@ final class AudioPlayerManager: ObservableObject {
         updateNowPlayingPlaybackState()
     }
 
+    func roomStreamURLs(for song: Song) async -> [URL] {
+        let quality = QualitySettings.effectivePlayQuality(isCellularOnly: NetworkPathObserver.shared.isCellularOnly)
+        guard let audio = try? await resolver.resolve(song, quality: quality.rawValue, mode: .prefetch,
+                                                      isListenTogetherActive: true) else { return [] }
+        return LTWMedia.candidates([audio.url] + audio.backupURLs)
+    }
+
+    func clearRoomQueue() {
+        queue = []
+        store.saveQueue(queue)
+        stop()
+    }
+
+    // Remote changes use local transport methods so asynchronous AVPlayer callbacks
+    // cannot turn a received play/pause/seek back into a member request.
+    func applyRoom(queue songs: [Song], index: Int, mode: PlayMode, links: [URL],
+                   restart: Bool, target: Double, playing: Bool) {
+        guard songs.indices.contains(index) else { return }
+        let changed = currentSong?.id != songs[index].id
+        if playMode != mode { playMode = mode }
+        if queue.map(\.id) != songs.map(\.id) {
+            var existing: [String: Song] = [:]
+            for song in queue { existing[song.id] = song }
+            queue = songs.map { existing[$0.id] ?? $0 }
+            history = ShuffleHistory()
+            store.saveQueue(queue)
+        }
+        currentIndex = index
+        if ListenTogetherManager.shared.isListener {
+            isPrivateFMActive = false
+            privateFMFetcher = nil
+            pendingFMAdvance = false
+        }
+        if restart || (player.currentItem == nil && loadTask == nil) {
+            startCurrentSong(autoplay: playing, position: target, userInitiated: false,
+                             preserveLyrics: !changed, roomLinks: links)
+            return
+        }
+        if LTWSync.shouldSeek(pendingPosition ?? currentTime, target) {
+            if canSeek { seekLocal(to: target) }
+            else {
+                pendingPosition = target
+                if let item = player.currentItem, item.status == .readyToPlay, duration > 0 {
+                    // Supersede the previous seek. Its completion is ignored via lyricSeekID.
+                    seekPendingPosition(target, on: item)
+                }
+            }
+        }
+        if playing != wantsPlayback {
+            if playing { resumeLocal() } else { pauseLocal() }
+        }
+    }
+
     // MARK: - Internal Loading
 
     private func startCurrentSong(autoplay: Bool = true, position: Double = 0, bypassCache: Bool = false,
                                   userInitiated: Bool = true, afterFailure: Bool = false,
-                                  preserveLyrics: Bool = false, invalidateAudioCache: Bool = false) {
+                                  preserveLyrics: Bool = false, invalidateAudioCache: Bool = false,
+                                  roomLinks: [URL] = []) {
         guard let song = currentSong else { return }
         let previousArtwork = preserveLyrics ? cachedArtwork : nil
         tapCircuit.reset(for: song.id)
@@ -1417,14 +1503,22 @@ final class AudioPlayerManager: ObservableObject {
         }
         if !preserveLyrics {
             fetchLyrics(for: song)
-        } else if song.isBiliSubtitleEligible && lyricSourceStatus.loadState == .loading {
-            // resetItem cancels any pending CC fetch, including on an audio retry.
+        } else if lyricSourceStatus.loadState == .loading {
+            // resetItem cancels any pending lyric fetch, including on an audio retry.
             fetchLyrics(for: song, sourceOverride: manualLyricSourceOverride)
         }
 
         initiatedByUser = userInitiated
         attempts = PlaybackAttempts(scriptCount: LxScriptStore.shared.scripts.count)
         if position > 0 { pendingPosition = position }
+        if !preserveLyrics { ListenTogetherManager.shared.publish("SET_TRACK") }
+        if let first = roomLinks.first {
+            let headers = (song.platform == .bilibili || BiliStreamPolicy.isBiliStreamURL(first)) ? ["Referer": "https://www.bilibili.com/"] : [:]
+            let shared = ResolvedAudio(url: first, sourceName: "房间共享音频", headers: headers,
+                                       backupURLs: Array(roomLinks.dropFirst()))
+            loadAudio(song, backup: shared, bypassLoader: true)
+            return
+        }
         let localURL = localMusicStore?.localFileURL(for: song)
         localOnly = localURL != nil
         let hasManualPin = FixedAudioSourceStore.source(for: song) != .auto
@@ -1493,6 +1587,7 @@ final class AudioPlayerManager: ObservableObject {
                 ), !Task.isCancelled, self.generation == token, self.requestEpoch.isCurrent(epoch) else { return }
                 self.loadTask = nil
                 self.playingAudio = audio
+                ListenTogetherManager.shared.onResolvedAudio()
                 self.resolvedSourceName = audio.sourceName
                 if let pending = self.pendingSourceSwitch,
                    pending.generation == token,
@@ -1633,7 +1728,14 @@ final class AudioPlayerManager: ObservableObject {
         }
         let remaining = failed.backupURLs.filter { !attempts.urls.contains($0) }
         if let next = remaining.first {
-            loadAudio(song, backup: failed.replacingURL(next, backups: Array(remaining.dropFirst())))
+            loadAudio(song, backup: failed.replacingURL(next, backups: Array(remaining.dropFirst())),
+                      bypassLoader: failed.sourceName == "房间共享音频")
+            return
+        }
+        if failed.sourceName == "房间共享音频" {
+            attempts = PlaybackAttempts(scriptCount: LxScriptStore.shared.scripts.count)
+            loadAudio(song, download: downloadStore?.localFileURL(for: song.id),
+                      local: localMusicStore?.localFileURL(for: song), useCache: true, bypassNegativeCache: true)
             return
         }
         if !itemPlaybackConfirmed, let pin = failed.attemptedPin,
@@ -1666,7 +1768,7 @@ final class AudioPlayerManager: ObservableObject {
         if stage != .session && !isPendingSourceSwitch, let current = currentIndex {
             action = failureRun.exhaustedSource(
                 in: queue, current: current, mode: playMode, excluding: excludedDislikedIds,
-                enabled: EchoPlayerStorageKeys.isSkipFailedEnabled, wantsPlayback: wantsPlayback && !interrupted,
+                enabled: EchoPlayerStorageKeys.isSkipFailedEnabled && !ListenTogetherManager.shared.isListener, wantsPlayback: wantsPlayback && !interrupted,
                 privateFM: isPrivateFMActive, casting: isCastDisplayActive || DlnaCastManager.shared.isCasting
             )
         }
@@ -2132,6 +2234,12 @@ final class AudioPlayerManager: ObservableObject {
     // AVPlayerItem can become ready with an indefinite duration. Do not
     // promote a cache entry or pin a source until a useful duration arrives.
     private func validateDuration(of item: AVPlayerItem) -> Bool {
+        // Either the status or duration notification may arrive first.
+        let length = item.duration.seconds
+        if length.isFinite, length > 0, duration != length {
+            duration = length
+            updateNowPlayingPlaybackState()
+        }
         guard !itemReadyPreviewChecked else { return true }
         if playingAudio?.url.isFileURL == false, currentSong?.platform != .bilibili,
            let expected = currentSong?.duration, expected.isFinite, expected >= 60 {
@@ -2168,7 +2276,10 @@ final class AudioPlayerManager: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self, weak item] _ in
                 guard let self, let item, self.player.currentItem === item, item.status == .readyToPlay else { return }
-                _ = self.validateDuration(of: item)
+                guard self.validateDuration(of: item) else { return }
+                if let position = self.pendingPosition, self.duration > 0, self.lyricSeekID == nil {
+                    self.seekPendingPosition(position, on: item)
+                }
             }
             .store(in: &itemObservations)
         item.publisher(for: \.status)
@@ -2184,7 +2295,9 @@ final class AudioPlayerManager: ObservableObject {
                     }
                     self.deferPlayUntilReadyForTap = false
                     if let position = self.pendingPosition {
-                        if self.lyricSeekID == nil { self.seekPendingPosition(position, on: item) }
+                        if self.lyricSeekID == nil && (self.duration > 0 || !ListenTogetherManager.shared.isInRoom) {
+                            self.seekPendingPosition(position, on: item)
+                        }
                     } else if shouldStartAfterReady && self.wantsPlayback {
                         self.resumeLocal()
                     } else {
@@ -2211,6 +2324,10 @@ final class AudioPlayerManager: ObservableObject {
             .sink { [weak self, weak item] _ in
                 guard let self, let item, self.player.currentItem === item,
                       self.wantsPlayback, !self.interrupted else { return }
+                if ListenTogetherManager.shared.isListener {
+                    self.pauseLocal()
+                    return
+                }
                 guard !self.checkDeadline() else { self.seekLocal(to: 0); return }
                 if let timer = self.sleepTimer {
                     switch timer {
@@ -2247,6 +2364,7 @@ final class AudioPlayerManager: ObservableObject {
                 if self.playMode == .repeatOne, let song = self.currentSong,
                    (!EchoPlayerStorageKeys.isSkipDislikedEnabled || self.libraryStore?.isDisliked(song) != true) {
                     self.seekReadyItem(item, to: 0, repeatTrack: true)
+                    ListenTogetherManager.shared.publish("SEEK", position: 0)
                 } else {
                     self.advance(natural: true)
                 }

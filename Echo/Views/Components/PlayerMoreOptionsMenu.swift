@@ -294,7 +294,7 @@ enum PlayerMoreMenuBuilder {
 
         if let onShowLyricPreferences = actions.onShowLyricPreferences {
             items.append(UIAction(
-                title: "字号、歌词偏移与逐字对齐",
+                title: "调整歌词行为",
                 image: UIImage(systemName: "textformat.size")
             ) { _ in
                 onShowLyricPreferences()
@@ -574,47 +574,42 @@ struct LyricOffsetControlView: View {
                         player.setLyricOffset(0)
                     }
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.tint)
-                    .buttonStyle(.plain)
+                    .buttonStyle(EchoGlassActionButtonStyle())
                 }
             }
 
-            HStack(spacing: 10) {
-                Button {
-                    EchoHaptics.impact(.light)
-                    player.adjustLyricOffset(bySteps: -AudioPlayerManager.lyricOffsetHalfSecondSteps)
-                } label: {
-                    Label("-0.5 秒", systemImage: "minus")
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
-                        .foregroundStyle(.primary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .background(EchoSurfaceTokens.level2, in: Capsule(style: .continuous))
-                        .contentShape(Capsule(style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .disabled(!canDecrease)
-                .opacity(canDecrease ? 1 : 0.4)
-                .accessibilityLabel("歌词提前 0.5 秒")
+            EchoGlassContainer(spacing: 10) {
+                HStack(spacing: 10) {
+                    Button {
+                        EchoHaptics.impact(.light)
+                        player.adjustLyricOffset(bySteps: -AudioPlayerManager.lyricOffsetHalfSecondSteps)
+                    } label: {
+                        Label("-0.5 秒", systemImage: "minus")
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity)
+                            .contentShape(Capsule(style: .continuous))
+                    }
+                    .buttonStyle(EchoGlassActionButtonStyle())
+                    .disabled(!canDecrease)
+                    .accessibilityLabel("歌词提前 0.5 秒")
 
-                Button {
-                    EchoHaptics.impact(.light)
-                    player.adjustLyricOffset(bySteps: AudioPlayerManager.lyricOffsetHalfSecondSteps)
-                } label: {
-                    Label("+0.5 秒", systemImage: "plus")
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
-                        .foregroundStyle(.primary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .background(EchoSurfaceTokens.level2, in: Capsule(style: .continuous))
-                        .contentShape(Capsule(style: .continuous))
+                    Button {
+                        EchoHaptics.impact(.light)
+                        player.adjustLyricOffset(bySteps: AudioPlayerManager.lyricOffsetHalfSecondSteps)
+                    } label: {
+                        Label("+0.5 秒", systemImage: "plus")
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity)
+                            .contentShape(Capsule(style: .continuous))
+                    }
+                    .buttonStyle(EchoGlassActionButtonStyle())
+                    .disabled(!canIncrease)
+                    .accessibilityLabel("歌词延后 0.5 秒")
                 }
-                .buttonStyle(.plain)
-                .disabled(!canIncrease)
-                .opacity(canIncrease ? 1 : 0.4)
-                .accessibilityLabel("歌词延后 0.5 秒")
             }
 
             Text(player.lyricSourceStatus.detailLineText)

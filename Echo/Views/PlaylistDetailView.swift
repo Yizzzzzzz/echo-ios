@@ -60,6 +60,23 @@ private struct FavoritesPlaylistArtwork: View {
     }
 }
 
+struct VisibleSongSelection {
+    let ids: Set<String>
+    let selected: Set<String>
+    var all: Bool { !ids.isEmpty && ids == selected }
+
+    init(songs: [Song], selection: Set<String>) {
+        let visible = Set(songs.map(\.id))
+        ids = visible
+        selected = selection.intersection(visible)
+    }
+
+    func toggle(_ selection: inout Set<String>) {
+        if all { selection.subtract(ids) }
+        else { selection.formUnion(ids) }
+    }
+}
+
 @MainActor
 struct PlaylistDetailView: View {
     private enum Source {
@@ -192,8 +209,12 @@ struct PlaylistDetailView: View {
         }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
                 if mode.isEditing {
+                    let visible = VisibleSongSelection(songs: songs, selection: selected)
+                    Button(visible.all ? "取消全选" : "全选") {
+                        visible.toggle(&selected)
+                    }.disabled(visible.ids.isEmpty)
                     Button("完成") { finish() }
                 } else {
                     actions
@@ -316,7 +337,7 @@ struct PlaylistDetailView: View {
 
     private var actions: some View {
         Menu {
-            Button(canMove ? "选择或调整顺序" : "选择歌曲") { mode = .active }
+            Button("选择") { mode = .active }
                 .disabled(allSongs.isEmpty)
             Picker("排序", selection: $sort) {
                 ForEach(availableSorts, id: \.self) { Text($0.rawValue).tag($0) }
@@ -338,6 +359,7 @@ struct PlaylistDetailView: View {
     }
 
     private func batch(_ songs: [Song]) -> some View {
+        let selected = VisibleSongSelection(songs: songs, selection: self.selected).selected
         let targets = library.playlists.filter { $0.id != playlistId }
         return HStack {
             Text("已选 \(selected.count)")

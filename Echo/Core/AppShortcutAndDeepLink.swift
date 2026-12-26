@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import OSLog
 import UIKit
 import UserNotifications
 
@@ -143,8 +144,137 @@ final class AppDeepLinkRouter: ObservableObject {
     }
 }
 
+/// 控制应用内横屏旋转开关（仅限 iPhone；iPad 自由旋转），不改变系统控制中心旋转锁。
+@MainActor
+enum EchoOrientationController {
+    private static let log = Logger(subsystem: "com.kangkang.echo", category: "Orientation")
+    private static var needsReapplyOnBecomeActive = false
+
+    static var allowLandscape: Bool {
+        get {
+            UserDefaults.standard.object(forKey: EchoAppStorageKeys.allowLandscapeRotation) as? Bool ?? true
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: EchoAppStorageKeys.allowLandscapeRotation)
+            applyCurrentPreference()
+        }
+    }
+
+    nonisolated static func supportedOrientations(
+        allowLandscape: Bool,
+        idiom: UIUserInterfaceIdiom
+    ) -> UIInterfaceOrientationMask {
+        guard idiom == .phone else { return .all }
+        return allowLandscape ? .allButUpsideDown : .portrait
+    }
+
+    static func supportedOrientations() -> UIInterfaceOrientationMask {
+        supportedOrientations(
+            allowLandscape: allowLandscape,
+            idiom: UIDevice.current.userInterfaceIdiom
+        )
+    }
+
+    nonisolated static func scenePriority(_ state: UIScene.ActivationState) -> Int {
+        switch state {
+        case .foregroundActive: return 0
+        case .foregroundInactive: return 1
+        case .background: return 2
+        case .unattached: return 3
+        @unknown default: return 4
+        }
+    }
+
+    nonisolated static func formatGeometryUpdateFailure(
+        _ error: Error,
+        sceneState: UIScene.ActivationState
+    ) -> String {
+        let nsError = error as NSError
+        return "屏幕方向切换请求失败（sceneState=\(sceneState.rawValue), domain=\(nsError.domain), code=\(nsError.code)）：\(nsError.localizedDescription)"
+    }
+
+    static func handleGeometryUpdateFailure(
+        _ error: Error,
+        sceneState: UIScene.ActivationState,
+        scheduleRetry: Bool = true,
+        logger: ((String) -> Void)? = nil
+    ) {
+        let message = formatGeometryUpdateFailure(error, sceneState: sceneState)
+        log.warning("\(message, privacy: .public)")
+        if let logger {
+            logger(message)
+        } else {
+            LogStore.shared.log(message, level: .warning, category: "Orientation")
+        }
+        if scheduleRetry && !allowLandscape && UIDevice.current.userInterfaceIdiom == .phone {
+            needsReapplyOnBecomeActive = true
+        }
+    }
+
+    static func reapplyIfNeededOnSceneActive() {
+        guard needsReapplyOnBecomeActive else { return }
+        needsReapplyOnBecomeActive = false
+        guard !allowLandscape, UIDevice.current.userInterfaceIdiom == .phone else { return }
+        applyCurrentPreference(scheduleRetryOnFailure: false)
+    }
+
+    static func applyCurrentPreference(scheduleRetryOnFailure: Bool = true) {
+        let allow = allowLandscape
+        let idiom = UIDevice.current.userInterfaceIdiom
+        let mask = supportedOrientations(allowLandscape: allow, idiom: idiom)
+        if allow {
+            needsReapplyOnBecomeActive = false
+        }
+        let scenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .sorted { scenePriority($0.activationState) < scenePriority($1.activationState) }
+        for windowScene in scenes {
+            for window in windowScene.windows {
+                var visited = Set<ObjectIdentifier>()
+                notifyOrientationUpdate(from: window.rootViewController, visited: &visited)
+            }
+            if idiom == .phone && !allow {
+                let state = windowScene.activationState
+                let preferences = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: mask)
+                windowScene.requestGeometryUpdate(preferences) { error in
+                    Task { @MainActor in
+                        EchoOrientationController.handleGeometryUpdateFailure(
+                            error,
+                            sceneState: state,
+                            scheduleRetry: scheduleRetryOnFailure
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private static func notifyOrientationUpdate(
+        from controller: UIViewController?,
+        visited: inout Set<ObjectIdentifier>
+    ) {
+        guard let controller else { return }
+        let id = ObjectIdentifier(controller)
+        guard visited.insert(id).inserted else { return }
+        controller.setNeedsUpdateOfSupportedInterfaceOrientations()
+        for child in controller.children {
+            notifyOrientationUpdate(from: child, visited: &visited)
+        }
+        if let presented = controller.presentedViewController {
+            notifyOrientationUpdate(from: presented, visited: &visited)
+        }
+    }
+}
+
 /// 106 SwiftUI App 生命周期保守接入 UIApplicationDelegate
 final class EchoAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+    func application(
+        _ application: UIApplication,
+        supportedInterfaceOrientationsFor window: UIWindow?
+    ) -> UIInterfaceOrientationMask {
+        EchoOrientationController.supportedOrientations()
+    }
+
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
@@ -188,6 +318,12 @@ final class EchoAppDelegate: NSObject, UIApplicationDelegate, UNUserNotification
 }
 
 final class EchoSceneDelegate: NSObject, UIWindowSceneDelegate {
+    func sceneDidBecomeActive(_ scene: UIScene) {
+        Task { @MainActor in
+            EchoOrientationController.reapplyIfNeededOnSceneActive()
+        }
+    }
+
     func windowScene(
         _ windowScene: UIWindowScene,
         performActionFor shortcutItem: UIApplicationShortcutItem,

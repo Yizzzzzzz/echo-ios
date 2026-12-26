@@ -729,6 +729,16 @@ struct FullPlayerView: View {
                     if isOverlayInteractiveDismiss { finishInteractiveDismiss(commit: false) }
                     resetCoverDrag()
                     resetEdgeDrag()
+                } else {
+                    // 横→竖清理沉浸态，确保竖屏回到正常左对齐歌词/封面态。
+                    if immersion.immersive || immersion.running {
+                        immersion.setPortrait(false)
+                    }
+                    lyricsToken += 1
+                    lyricsPhase = lyricsPhase.settledPage
+                    lyricsProgress = isShowingLyrics ? 1 : 0
+                    resetCoverDrag()
+                    resetEdgeDrag()
                 }
             }
             .onChange(of: isShowingLyrics && !isLandscape && !isImmersive, initial: true) { _, inLyrics in
@@ -938,6 +948,7 @@ struct FullPlayerView: View {
             bottomOffsetY: 0,
             showsHeader: !landscape,
             showsBottom: !landscape,
+            centered: landscape,
             isActive: visibility.active,
             onImmersiveBlankTap: landscape && isImmersive ? { exitImmersion(on: .blank) } : nil,
             onReturnDragChanged: { dx in
@@ -1092,6 +1103,8 @@ struct FullPlayerView: View {
 
     private func landscapeLayout(size: CGSize, effectsSettled: Bool) -> some View {
         let layout = LandscapePlayerLayout(size: size, controlSize: controlSize)
+        let activeLeftWidth = layout.leftColumnWidth(immersive: isImmersive)
+        let activeLyrics = layout.lyricsRect(immersive: isImmersive)
         let chrome = PlayerChromeTransitionModifier(
             driver: effectiveDriver, fallback: activePresentation, useDriver: usesOverlayDriver,
             reduceMotion: reduceMotion, applyOffset: false
@@ -1100,19 +1113,19 @@ struct FullPlayerView: View {
             if isImmersive {
                 // 背景只处理歌词栏外侧，避免行间点击穿透后退出沉浸。
                 Color.clear.contentShape(Rectangle())
-                    .frame(width: size.width - layout.leftWidth, height: size.height)
-                    .onTapGesture { point in exitImmersion(on: layout.lyricsColumnTarget(at: point)) }
-                    .offset(x: layout.leftWidth)
+                    .frame(width: size.width - activeLeftWidth, height: size.height)
+                    .onTapGesture { point in exitImmersion(on: layout.lyricsColumnTarget(at: point, immersive: true)) }
+                    .offset(x: activeLeftWidth)
                     .accessibilityHidden(true)
             }
 
-            // 歌词在动画读取器之外，切换沉浸不改变实例、视口或激活状态。
+            // 歌词在动画读取器之外，普通横屏 50/50、沉浸横屏 44/56。
             lyricsLayout(
-                size: layout.lyrics.size, isCompact: size.height < 720, landscape: true,
+                size: activeLyrics.size, isCompact: size.height < 720, landscape: true,
                 coverOpacity: 0, chrome: 1, content: 1, offset: 0
             )
             .modifier(chrome)
-            .landscapeFrame(layout.lyrics)
+            .landscapeFrame(activeLyrics)
 
             let column = landscapeColumn(layout, chrome: chrome, effectsSettled: effectsSettled)
             if layout.leftHeight > size.height {
@@ -1120,7 +1133,7 @@ struct FullPlayerView: View {
                     column
                 }
                 .scrollDisabled(isImmersive)
-                .frame(width: layout.leftWidth, height: size.height)
+                .frame(width: activeLeftWidth, height: size.height)
             } else {
                 column
             }
@@ -1133,7 +1146,8 @@ struct FullPlayerView: View {
     private func landscapeColumn(
         _ layout: LandscapePlayerLayout, chrome: PlayerChromeTransitionModifier, effectsSettled: Bool
     ) -> some View {
-        AnimatableProgressReader(progress: immersion.progress) { value in
+        let activeLeftWidth = layout.leftColumnWidth(immersive: isImmersive)
+        return AnimatableProgressReader(progress: immersion.progress) { value in
             let presentation = ImmersiveTransition.Presentation(
                 layout: layout, progress: immersion.running ? value : immersion.progress, reduceMotion: reduceMotion
             )
@@ -1175,13 +1189,13 @@ struct FullPlayerView: View {
                     .foregroundStyle(playerSecondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
-                    .frame(width: layout.leftWidth, height: 24)
-                    .position(x: layout.leftWidth / 2, y: layout.viewportHeight - 14)
+                    .frame(width: layout.immersiveLeftWidth, height: 24)
+                    .position(x: layout.immersiveLeftWidth / 2, y: layout.viewportHeight - 14)
                     .opacity(presentation.hintOpacity)
                     .allowsHitTesting(false)
                     .accessibilityHidden(!isImmersive)
             }
-            .frame(width: layout.leftWidth, height: layout.columnHeight(immersive: isImmersive))
+            .frame(width: activeLeftWidth, height: layout.columnHeight(immersive: isImmersive), alignment: .topLeading)
             .coordinateSpace(name: "LandscapeControls")
             .transaction { transaction in
                 // 手动插值仅在沉浸动画期间接管，保留 Overlay Driver 的展开和收起动画。

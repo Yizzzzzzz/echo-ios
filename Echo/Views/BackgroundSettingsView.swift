@@ -8,27 +8,36 @@ struct BackgroundSettingsView: View {
     @State private var selectedItem: PhotosPickerItem?
     @State private var statusMessage = ""
 
+    static func previewScale(width: CGFloat, screen: CGSize) -> CGFloat {
+        min(width / max(1, screen.width), 240 / max(1, screen.height))
+    }
+
     var body: some View {
         List {
             Section {
-                if let image = store.customImage {
-                    ZStack {
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(height: 150)
-                            .blur(radius: store.blurRadius * 0.4)
-                            .overlay(Color.black.opacity(store.dimming))
-                            .opacity(store.opacity)
-                            .clipped()
-                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        Text("当前背景预览")
-                            .font(.caption.weight(.medium))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(.ultraThinMaterial, in: Capsule())
+                if store.customImage != nil {
+                    GeometryReader { geo in
+                        let screen = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+                            .first { $0.activationState == .foregroundActive }?.keyWindow?.bounds.size
+                            ?? UIScreen.main.bounds.size
+                        let scale = Self.previewScale(width: geo.size.width, screen: screen)
+                        AppBackgroundLayer(previewScale: scale)
+                            .frame(width: screen.width * scale, height: screen.height * scale)
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-                    .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+                    .frame(height: 240)
+                    Picker("显示方式", selection: $store.contentMode) {
+                        Text("充满屏幕").tag(CustomBackgroundContentMode.fill)
+                        Text("完整显示").tag(CustomBackgroundContentMode.fitBlurred)
+                    }.pickerStyle(.segmented)
+                    if store.contentMode == .fill {
+                        Picker("裁切焦点", selection: $store.focus) {
+                            Text("居中").tag(BackgroundFocus.center)
+                            Text("偏上").tag(BackgroundFocus.top)
+                            Text("偏下").tag(BackgroundFocus.bottom)
+                        }.pickerStyle(.segmented)
+                    }
                 }
 
                 PhotosPicker(selection: $selectedItem, matching: .images) {
@@ -172,25 +181,44 @@ extension View {
 struct AppBackgroundLayer: View {
     @ObservedObject private var store = BackgroundSettingsStore.shared
 
+    var previewScale: CGFloat? = nil
+    private var anchor: Alignment {
+        switch store.focus {
+        case .center: return .center
+        case .top: return .top
+        case .bottom: return .bottom
+        }
+    }
+
     var body: some View {
         GeometryReader { proxy in
+            let size = proxy.size
             ZStack {
                 EchoSurfaceTokens.level0
                 if let image = store.customImage {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: proxy.size.width, height: proxy.size.height)
-                        .blur(radius: store.blurRadius)
-                        .opacity(store.opacity)
-                        .overlay(Color.black.opacity(store.dimming))
-                        .clipped()
+                    ZStack {
+                        if store.contentMode == .fill {
+                            Image(uiImage: image).resizable().scaledToFill()
+                                .frame(width: size.width, height: size.height, alignment: anchor)
+                        } else {
+                            if let edge = store.edgeImage {
+                                Image(uiImage: edge).resizable().scaledToFill()
+                                    .frame(width: size.width, height: size.height)
+                                    .overlay(Color.black.opacity(0.22))
+                            }
+                            Image(uiImage: image).resizable().scaledToFit()
+                        }
+                    }
+                    .frame(width: size.width, height: size.height)
+                    .clipped()
+                    .blur(radius: store.blurRadius * (previewScale ?? 1))
+                    .opacity(store.opacity)
+                    .overlay(Color.black.opacity(store.dimming))
                 }
             }
-            .frame(width: proxy.size.width, height: proxy.size.height)
             .clipped()
         }
-        .ignoresSafeArea()
+        .ignoresSafeArea(edges: previewScale == nil ? .all : [])
     }
 }
 
@@ -212,7 +240,7 @@ struct PlayerCoverBackgroundLayer: View {
     }
 
     private var request: PlayerBackdropRenderState.Request {
-        .init(mode: store.backdrop, url: coverURL, blur: store.coverBlurAmount, darken: store.coverBlurDarken)
+        .current(store, url: coverURL)
     }
 
     private var cachedPalette: CoverColorPalette? { colors.cachedPalette(for: coverURL) }
@@ -249,6 +277,9 @@ struct PlayerCoverBackgroundLayer: View {
                         .scaledToFill()
                         .frame(width: proxy.size.width, height: proxy.size.height)
                         .clipped()
+                }
+                if store.backdrop != .off {
+                    Color.black.opacity(min(0.85, max(0, store.coverBlurDarken)))
                 }
             }
             .frame(width: proxy.size.width, height: proxy.size.height)

@@ -41,6 +41,7 @@ struct NlaArtifact: Sendable {
 
 struct NlaSource: Sendable {
     let key: String
+    let hadOriginalWordTiming: Bool
     let original: [LyricLine]
     let lines: [NlaLine]
     let fingerprint: String
@@ -56,7 +57,7 @@ struct NlaSource: Sendable {
     init(key: String, lyrics: [LyricLine]) throws {
         self.key = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !self.key.isEmpty else { throw NlaError("缺少歌曲标识") }
-        guard !lyrics.contains(where: \.hasWordTiming) else { throw NlaError("当前歌词已有逐字时间，无需本地对齐") }
+        hadOriginalWordTiming = lyrics.contains(where: \.hasWordTiming)
         original = lyrics
         let rows = lyrics.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         guard !rows.isEmpty else { throw NlaError("当前歌曲没有可对齐的歌词文本") }
@@ -75,7 +76,7 @@ struct NlaSource: Sendable {
             let text = texts[i].components(separatedBy: .newlines).joined(separator: " ")
             return NlaLine(text: text, start: start, end: max(start + 1, end))
         }
-        let normalized = starts.indices.map { "\(starts[$0])|\(texts[$0])" }.joined(separator: "\n")
+        let normalized = lines.map { "\($0.start)|\($0.end)|\($0.text)" }.joined(separator: "\n")
         fingerprint = nlaSHA256(Data(normalized.utf8))
     }
 

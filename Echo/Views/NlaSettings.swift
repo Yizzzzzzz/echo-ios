@@ -111,6 +111,10 @@ struct NlaSongActions: View {
 
     private var explanation: String {
         if !nla.enabled { return "未开启。开启后可对当前歌曲生成逐字时间（需先在设置中下载模型）。" }
+        if nla.source?.hadOriginalWordTiming == true && !loading {
+            return nla.applied ? "正在显示本地对齐结果，撤销后将恢复原始逐字歌词。" :
+                "当前歌词已有逐字时间，若与音频不同步可重新对齐，随时可撤销恢复原逐字。"
+        }
         if nla.applied { return "当前歌曲已生成逐字对齐并在显示中。" }
         if loading { return "正在获取歌词…" }
         if nla.source == nil { return nla.unavailable }
@@ -127,21 +131,23 @@ struct NlaSongActions: View {
                     Text(nla.status).font(.caption).fixedSize(horizontal: false, vertical: true)
                 }
             }
-            HStack {
-                if nla.busy {
-                    if nla.canCancel { Button("取消", role: .cancel) { nla.cancel() } }
-                } else if !nla.enabled {
-                    Button("开启逐字对齐") { nla.setEnabled(true, player: player) }
-                } else if !loading, nla.source != nil {
-                    Button(nla.applied ? "重新对齐" : "对齐当前歌曲") {
-                        nla.align(player)
-                    }
-                    if nla.applied {
-                        Button("撤销对齐", role: .destructive) { nla.remove(player, all: false) }
+            EchoGlassContainer(spacing: 8) {
+                HStack {
+                    if nla.busy {
+                        if nla.canCancel { Button("取消", role: .cancel) { nla.cancel() } }
+                    } else if !nla.enabled {
+                        Button("开启逐字对齐") { nla.setEnabled(true, player: player) }
+                    } else if !loading, nla.source != nil {
+                        Button(nla.applied ? "重新对齐" : (nla.source?.hadOriginalWordTiming == true ? "重新对齐当前歌曲" : "对齐当前歌曲")) {
+                            nla.align(player)
+                        }
+                        if nla.applied {
+                            Button("撤销对齐", role: .destructive) { nla.remove(player, all: false) }
+                        }
                     }
                 }
+                .buttonStyle(EchoGlassActionButtonStyle(prominent: !nla.busy))
             }
-            .buttonStyle(.bordered)
             .controlSize(.small)
         }
         .onAppear { nla.refreshSidecar(player) }

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// 111 / 112 一起听协议模型与预设服务器（对齐安卓 ListenTogetherServiceAddress / protocol）
 enum ListenTogetherServerPreset: String, CaseIterable, Identifiable {
@@ -8,15 +9,15 @@ enum ListenTogetherServerPreset: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    /// 用户自建默认服务器
+    /// 用户自建服务器
     static let defaultUserWorkersURL = "https://neriplayer-ltw.b2691809956.workers.dev"
     /// 安卓代码 ListenTogetherServiceAddress.kt 中的原作者服务器
     static let authorLegacyURL = "https://neriplayer.hancat.work"
 
     var displayName: String {
         switch self {
-        case .userWorkers: return "默认服务器（自建 Workers）"
-        case .authorLegacy: return "原作者服务器（neriplayer.hancat.work）"
+        case .userWorkers: return "自建 Workers"
+        case .authorLegacy: return "原作者服务器（默认）"
         case .custom: return "自定义服务器"
         }
     }
@@ -30,158 +31,360 @@ enum ListenTogetherServerPreset: String, CaseIterable, Identifiable {
     }
 }
 
-struct LTWTrack: Codable, Equatable, Identifiable, Sendable {
-    var id: String { stableKey }
-    let stableKey: String
-    let title: String
-    let artist: String
-    let album: String?
-    let durationMs: Int64?
-    let coverUrl: String?
-    let channelId: String?
-
-    init(
-        stableKey: String,
-        title: String,
-        artist: String,
-        album: String? = nil,
-        durationMs: Int64? = nil,
-        coverUrl: String? = nil,
-        channelId: String? = nil
-    ) {
-        self.stableKey = stableKey
-        self.title = title
-        self.artist = artist
-        self.album = album
-        self.durationMs = durationMs
-        self.coverUrl = coverUrl
-        self.channelId = channelId
-    }
-
-    init(song: Song) {
-        self.stableKey = song.id
-        self.title = song.title
-        self.artist = song.artist
-        self.album = song.album
-        self.durationMs = song.duration.map { Int64(($0 * 1000).rounded()) }
-        self.coverUrl = song.coverURL?.absoluteString
-        self.channelId = song.platform.rawValue
-    }
-
-    func toSong() -> Song {
-        let parts = stableKey.split(separator: ":", maxSplits: 1).map(String.init)
-        let platform = Platform(rawValue: channelId ?? parts.first ?? "") ?? .netease
-        let platformId = parts.count > 1 ? parts[1] : stableKey
-        return Song(
-            platform: platform,
-            platformId: platformId,
-            title: title,
-            artist: artist,
-            album: album,
-            coverURL: coverUrl.flatMap(URL.init(string:)),
-            duration: durationMs.map { Double($0) / 1000.0 },
-            raw: [:]
-        )
+enum LTWIdentity {
+    static func nickname(_ raw: String, host: Bool = false) -> String {
+        let clean = raw.replacingOccurrences(of: #"[^\p{script=Han}A-Za-z0-9]"#, with: "", options: .regularExpression)
+        // Worker checks JavaScript String.length before applying its Unicode regex.
+        var result = ""
+        for scalar in clean.unicodeScalars {
+            guard result.utf16.count + (scalar.value > 0xffff ? 2 : 1) <= 24 else { break }
+            result.unicodeScalars.append(scalar)
+        }
+        return result.isEmpty ? (host ? "Echo房主" : "Echo听众") : result
     }
 }
 
-struct LTWMember: Codable, Equatable, Identifiable, Sendable {
-    var id: String { userUuid }
+struct LTWMemberSecrets {
+    let defaults: UserDefaults
     let userUuid: String
-    let nickname: String
-    let role: String?
-    let online: Bool?
+    private var key: String { "echo.ltw.members." + userUuid }
+
+    subscript(server: String, room: String) -> String? {
+        get { defaults.dictionary(forKey: key)?[scope(server, room)] as? String }
+        nonmutating set {
+            var entries = defaults.dictionary(forKey: key) ?? [:]
+            entries[scope(server, room)] = newValue
+            defaults.set(entries, forKey: key)
+        }
+    }
+
+    private func scope(_ server: String, _ room: String) -> String {
+        let base = ListenTogetherInviteParser.normalizeBaseUrl(server) ?? server
+        return room.uppercased() + "|" + base
+    }
+
+    func clear() { defaults.removeObject(forKey: key) }
+}
+
+enum LTWMedia {
+    static func webURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else { return false }
+        let name = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]."))
+        guard !name.isEmpty, !name.contains("%"), name != "localhost",
+              !name.hasSuffix(".localhost"), !name.hasSuffix(".local") else { return false }
+        if name.contains(":") {
+            // Accept global unicast only. This also excludes IPv4-mapped local addresses.
+            var address = in6_addr()
+            guard inet_pton(AF_INET6, name, &address) == 1 else { return false }
+            return withUnsafeBytes(of: address) { ($0[0] & 0xe0) == 0x20 }
+        }
+        // inet_aton also recognizes shortened, hexadecimal and integer IPv4 literals.
+        var address = in_addr()
+        if inet_aton(name, &address) == 1 {
+            let ip = UInt32(bigEndian: address.s_addr)
+            let a = ip >> 24
+            let b = (ip >> 16) & 255
+            return ![0, 10, 127].contains(a) && a < 224 &&
+                !(a == 100 && (64...127).contains(b)) && !(a == 169 && b == 254) &&
+                !(a == 172 && (16...31).contains(b)) && !(a == 192 && b == 168)
+        }
+        return name.contains(".")
+    }
+
+    static func candidates(_ urls: [URL]) -> [URL] {
+        var result: [URL] = []
+        for url in urls where webURL(url) && !result.contains(url) {
+            result.append(url)
+            if result.count == 3 { break }
+        }
+        return result
+    }
+}
+
+struct LTWTrack: Codable, Equatable, Sendable, Identifiable {
+    var stableKey: String
+    var channelId: String
+    var audioId: String
+    var subAudioId: String?
+    var playlistContextId: String?
+    var mediaUri: String?
+    var streamUrl: String?
+    var streamUrls: [String]
+    var name: String
+    var artist: String
+    var album: String?
+    var durationMs: Int64
+    var coverUrl: String?
+
+    var id: String { stableKey }
+    var title: String { name }
+    var links: [URL] {
+        LTWMedia.candidates(([streamUrl].compactMap { $0 } + streamUrls).compactMap { URL(string: $0) })
+    }
+
+    func sanitized(shareLinks: Bool) -> Self {
+        var copy = self
+        copy.mediaUri = nil
+        copy.streamUrls = shareLinks ? links.map(\.absoluteString) : []
+        copy.streamUrl = copy.streamUrls.first
+        copy.coverUrl = toSong().coverURL?.absoluteString
+        return copy
+    }
+
+    init(song: Song, streamURLs: [URL] = []) {
+        let local = song.raw["localFile"] != nil || song.platformId.hasPrefix("local-")
+        channelId = local ? "local" : song.raw["ltwChannel"] ?? song.platform.rawValue
+        audioId = song.platform == .bilibili ? (song.biliBV ?? song.platformId) : song.platformId
+        subAudioId = song.platform == .bilibili ? song.biliCID.map { String($0) } : song.raw["subAudioId"]
+        playlistContextId = song.raw["playlistContextId"]
+        let suffix = channelId == "bilibili" ? subAudioId : (channelId == "youtubeMusic" ? playlistContextId : nil)
+        stableKey = [channelId, audioId, suffix].compactMap { $0 }.joined(separator: ":")
+        mediaUri = nil
+        streamUrls = LTWMedia.candidates(streamURLs).map(\.absoluteString)
+        streamUrl = streamUrls.first
+        name = song.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "未知歌曲" : song.title
+        artist = song.artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "未知歌手" : song.artist
+        album = song.album
+        durationMs = Int64(min(86_400, max(0, song.duration ?? 0)) * 1000)
+        coverUrl = song.coverURL.flatMap { LTWMedia.webURL($0) ? $0.absoluteString : nil }
+    }
+
+    func toSong() -> Song {
+        var raw = ["ltwChannel": channelId, "audioId": audioId]
+        raw["subAudioId"] = subAudioId
+        raw["playlistContextId"] = playlistContextId
+        let cover = coverUrl.flatMap { URL(string: $0) }.flatMap { LTWMedia.webURL($0) ? $0 : nil }
+        let code = channelId.hasPrefix("lx-") ? String(channelId.dropFirst(3)) : channelId
+        return Song(platform: Platform.from(sourceCode: code) ?? .netease, platformId: audioId,
+                    title: name, artist: artist, album: album, coverURL: cover,
+                    duration: durationMs > 0 ? Double(durationMs) / 1000 : nil, raw: raw)
+    }
+}
+
+extension LTWTrack {
+    // Worker rejects an entire control event if even one queued song is local.
+    static func cloudQueue(_ songs: [Song], index: Int, urls: [URL]) -> (tracks: [Self], index: Int)? {
+        guard songs.indices.contains(index) else { return nil }
+        var tracks: [Self] = []
+        var current: Int?
+        for (offset, song) in songs.enumerated() {
+            let track = Self(song: song, streamURLs: offset == index ? urls : [])
+            guard track.channelId != "local", !track.audioId.isEmpty else { continue }
+            if offset == index { current = tracks.count }
+            tracks.append(track)
+        }
+        guard let current else { return nil }
+        let limit = LTWQueueMutationApplier.maxQueueSize
+        let start = max(0, current - limit + 1)
+        return (Array(tracks.dropFirst(start).prefix(limit)), current - start)
+    }
+
+    // Older workers sometimes provide only the singular streamUrl.
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        stableKey = try values.decode(String.self, forKey: .stableKey)
+        channelId = try values.decode(String.self, forKey: .channelId)
+        audioId = try values.decode(String.self, forKey: .audioId)
+        subAudioId = try values.decodeIfPresent(String.self, forKey: .subAudioId)
+        playlistContextId = try values.decodeIfPresent(String.self, forKey: .playlistContextId)
+        mediaUri = try values.decodeIfPresent(String.self, forKey: .mediaUri)
+        streamUrl = try values.decodeIfPresent(String.self, forKey: .streamUrl)
+        streamUrls = try values.decodeIfPresent([String].self, forKey: .streamUrls) ?? []
+        name = try values.decode(String.self, forKey: .name)
+        artist = try values.decode(String.self, forKey: .artist)
+        album = try values.decodeIfPresent(String.self, forKey: .album)
+        durationMs = try values.decodeIfPresent(Int64.self, forKey: .durationMs) ?? 0
+        coverUrl = try values.decodeIfPresent(String.self, forKey: .coverUrl)
+    }
+}
+
+struct LTWRoomSettings: Codable, Equatable, Sendable {
+    var allowMemberControl: Bool = true
+    var autoPauseOnMemberChange: Bool = true
+    var shareAudioLinks: Bool = true
+}
+
+struct LTWMember: Codable, Equatable, Sendable, Identifiable {
+    var userUuid: String
+    var nickname: String
+    var userId: String?
+    var role: String
+    var joinedAt: Int64
+
+    var id: String { userUuid }
 }
 
 struct LTWPlaybackState: Codable, Equatable, Sendable {
     var state: String
-    var positionMs: Int64
-    var repeatMode: String?
+    var basePositionMs: Int64
+    var baseTimestampMs: Int64
+    var playbackRate: Double
+    var repeatMode: Int?
     var shuffleEnabled: Bool?
-    var updatedAtMs: Int64?
-}
 
-struct LTWRoomState: Codable, Equatable, Sendable {
-    var version: Int64
-    var roomId: String?
-    var hostUserUuid: String?
-    var allowMemberControl: Bool?
-    var currentIndex: Int
-    var track: LTWTrack?
-    var queue: [LTWTrack]
-    var members: [LTWMember]
-    var playback: LTWPlaybackState
-
-    init(
-        version: Int64 = 0,
-        roomId: String? = nil,
-        hostUserUuid: String? = nil,
-        allowMemberControl: Bool? = true,
-        currentIndex: Int = -1,
-        track: LTWTrack? = nil,
-        queue: [LTWTrack] = [],
-        members: [LTWMember] = [],
-        playback: LTWPlaybackState = LTWPlaybackState(state: "paused", positionMs: 0, repeatMode: nil, shuffleEnabled: nil, updatedAtMs: nil)
-    ) {
-        self.version = version
-        self.roomId = roomId
-        self.hostUserUuid = hostUserUuid
-        self.allowMemberControl = allowMemberControl
-        self.currentIndex = currentIndex
-        self.track = track
-        self.queue = queue
-        self.members = members
-        self.playback = playback
+    func expectedPositionMs(nowMs: Int64) -> Int64 {
+        let elapsed = state == "playing" ? max(0, Double(nowMs) - Double(baseTimestampMs)) : 0
+        return Int64(min(86_400_000, max(0, Double(basePositionMs) + elapsed * playbackRate)))
     }
 }
 
+struct LTWRoomState: Codable, Equatable, Sendable {
+    var roomId: String
+    var version: Int64
+    var schemaVersion: Int
+    var controllerUserUuid: String?
+    var controllerUserId: String?
+    var controllerHeartbeatAt: Int64?
+    var settings: LTWRoomSettings
+    var members: [LTWMember]
+    var queue: [LTWTrack]
+    var currentIndex: Int
+    var track: LTWTrack?
+    var playback: LTWPlaybackState
+    var controllerOfflineSince: Int64?
+    var roomStatus: String
+    var closedReason: String?
+    var updatedAt: Int64
+}
+
+struct LTWCause: Codable, Equatable, Sendable {
+    var userUuid: String?
+    var userId: String?
+    var nickname: String?
+    var eventId: String?
+    var type: String?
+}
+
+struct LTWAppliedEvent: Codable, Equatable, Sendable {
+    var type: String
+    var roomId: String?
+    var version: Int64?
+    var state: LTWRoomState?
+    var expectedPositionMs: Int64?
+    var nowMs: Int64?
+    var causedBy: LTWCause?
+}
+
+struct LTWControlEvent: Codable, Equatable, Sendable {
+    var type: String
+    var eventId: String?
+    var clientTimeMs: Int64?
+    var clientInstanceId: String?
+    var clientSequence: Int64?
+    var positionMs: Int64?
+    var currentIndex: Int?
+    var nextIndex: Int?
+    var track: LTWTrack?
+    var queue: [LTWTrack]?
+    var roomSettings: LTWRoomSettings?
+    var shouldPlay: Bool?
+    var state: String?
+    var repeatMode: Int?
+    var shuffleEnabled: Bool?
+    var queueMutation: LTWQueueMutation?
+    var requestTrackStableKey: String?
+    var forceRefresh: Bool?
+    var finishedTrackStableKey: String?
+}
+
 struct LTWInitialSnapshot: Codable, Equatable, Sendable {
-    let queue: [LTWTrack]
-    let currentIndex: Int
-    let track: LTWTrack?
-    let playback: LTWPlaybackState
-    let allowMemberControl: Bool
+    var queue: [LTWTrack]
+    var currentIndex: Int
+    var track: LTWTrack?
+    var settings: LTWRoomSettings
+    var isPlaying: Bool
+    var positionMs: Int64
+    var repeatMode: Int
+    var shuffleEnabled: Bool
+    var shuffleRestoreQueue: [LTWTrack]?
 }
 
-struct LTWCreateRoomRequest: Codable, Sendable {
-    let userUuid: String
-    let nickname: String
-    let initialSnapshot: LTWInitialSnapshot
+struct LTWCreateRoomRequest: Codable, Equatable, Sendable {
+    var userUuid: String
+    var nickname: String
+    var initialSnapshot: LTWInitialSnapshot
 }
 
-struct LTWJoinRoomRequest: Codable, Sendable {
-    let userUuid: String
-    let nickname: String
-    let memberSecret: String?
-    let joinSecret: String?
+struct LTWJoinRoomRequest: Codable, Equatable, Sendable {
+    var userUuid: String
+    var nickname: String
+    var memberSecret: String?
+    var joinSecret: String?
 }
-
-struct LTWLeaveRoomRequest: Codable, Sendable {}
 
 struct LTWRoomResponse: Codable, Equatable, Sendable {
-    let roomId: String
-    let token: String?
-    let joinSecret: String?
-    let memberSecret: String?
-    let role: String?
-    let state: LTWRoomState?
+    var ok: Bool
+    var roomId: String?
+    var userUuid: String?
+    var userId: String?
+    var nickname: String?
+    var role: String?
+    var memberSecret: String?
+    var joinSecret: String?
+    var autoPauseOnJoin: Bool?
+    var token: String?
+    var state: LTWRoomState?
+    var wsUrl: String?
+    var error: String?
 }
 
 struct LTWStateResponse: Codable, Equatable, Sendable {
-    let state: LTWRoomState?
-}
-
-struct LTWLeaveRoomResponse: Codable, Equatable, Sendable {
-    let ok: Bool?
+    var ok: Bool
+    var state: LTWRoomState?
+    var expectedPositionMs: Int64?
+    var serverNowMs: Int64?
+    var autoPauseOnJoin: Bool?
+    var error: String?
 }
 
 struct LTWControlResponse: Codable, Equatable, Sendable {
-    let ok: Bool?
-    let state: LTWRoomState?
-    let committedEventId: String?
+    var ok: Bool
+    var applied: LTWAppliedEvent?
+    var error: String?
 }
 
-// MARK: - 112 队列变更与控制确认（简化移植 ListenTogetherQueueMutationApplier / ControlAcknowledgement）
+struct LTWLeaveRoomResponse: Codable, Equatable, Sendable {
+    var ok: Bool
+    var applied: LTWAppliedEvent?
+    var error: String?
+}
+
+struct LTWSocketEnvelope: Codable, Equatable, Sendable {
+    var type: String
+    var sessionId: String?
+    var userUuid: String?
+    var userId: String?
+    var nickname: String?
+    var role: String?
+    var autoPauseOnJoin: Bool?
+    var state: LTWRoomState?
+    var expectedPositionMs: Int64?
+    var nowMs: Int64?
+    var t: Int64?
+    var ok: Bool?
+    var result: LTWControlResponse?
+    var message: String?
+    var roomId: String?
+    var version: Int64?
+    var causedBy: LTWCause?
+    var track: LTWTrack?
+    var queue: [LTWTrack]?
+    var positionMs: Int64?
+    var currentIndex: Int?
+    var requestTrackStableKey: String?
+    var shouldPlay: Bool?
+    var stateName: String?
+    var repeatMode: Int?
+    var shuffleEnabled: Bool?
+    var queueMutation: LTWQueueMutation?
+    var clientTimeMs: Int64?
+    var clientInstanceId: String?
+    var clientSequence: Int64?
+    var requestSequence: Int64?
+}
+
+struct LTWLeaveRoomRequest: Codable, Sendable {}
 
 struct LTWQueueReference: Codable, Equatable, Hashable, Sendable {
     let stableKey: String
@@ -193,25 +396,14 @@ struct LTWQueueOperation: Codable, Equatable, Sendable {
     let target: LTWQueueReference?
     let anchor: LTWQueueReference?
     let placement: String? // "prepend" | "before" | "append"
-    let track: LTWTrack?
+    var track: LTWTrack?
     let order: [LTWQueueReference]?
 }
 
 struct LTWQueueMutation: Codable, Equatable, Sendable {
     let baseRoomVersion: Int64
-    let operations: [LTWQueueOperation]
+    var operations: [LTWQueueOperation]
     let targetCurrent: LTWQueueReference?
-}
-
-struct LTWControlEvent: Codable, Equatable, Sendable {
-    let eventId: String
-    let type: String // PLAY, PAUSE, SEEK, SET_TRACK, SET_QUEUE, REQUEST_PLAY, REQUEST_PAUSE, REQUEST_SEEK, REQUEST_SET_QUEUE
-    let positionMs: Int64?
-    let currentIndex: Int?
-    let track: LTWTrack?
-    let queue: [LTWTrack]?
-    let queueMutation: LTWQueueMutation?
-    let allowMemberControl: Bool?
 }
 
 struct LTWQueueMutationResult: Equatable, Sendable {
@@ -222,7 +414,7 @@ struct LTWQueueMutationResult: Equatable, Sendable {
 
 enum LTWQueueMutationApplier {
     static let maxOperations = 64
-    static let maxQueueSize = 500
+    static let maxQueueSize = 2000
 
     static func apply(
         roomQueue: [LTWTrack],
@@ -308,8 +500,8 @@ enum LTWControlAcknowledgement {
     ) -> Bool {
         guard let state else { return false }
         if let mutation = event.queueMutation {
-            guard !event.eventId.isEmpty,
-                  event.eventId == committedEventId,
+            guard let id = event.eventId, !id.isEmpty,
+                  id == committedEventId,
                   state.version > mutation.baseRoomVersion else {
                 return false
             }
@@ -324,7 +516,7 @@ enum LTWControlAcknowledgement {
             return state.playback.state == "paused"
         case "SEEK":
             guard let target = event.positionMs else { return false }
-            return abs(state.playback.positionMs - target) <= seekDriftMs
+            return abs(state.playback.basePositionMs - target) <= seekDriftMs
         case "SET_TRACK":
             guard let key = event.track?.stableKey else { return false }
             return state.track?.stableKey == key
@@ -335,5 +527,30 @@ enum LTWControlAcknowledgement {
         default:
             return false
         }
+    }
+}
+
+
+enum LTWSync {
+    static func shouldFollow(listener: Bool, cause: LTWCause?, userUuid: String, committed: Bool) -> Bool {
+        listener || committed || cause?.type == "MEMBER_LEFT" ||
+            (cause != nil && cause?.userUuid != userUuid)
+    }
+
+    static func needsReload(changed: Bool, newLinks: Bool, resolved: Bool) -> Bool {
+        changed || (newLinks && !resolved)
+    }
+
+    static func pendingAfterSeek(_ pending: Double?, completed: Double?) -> Double? {
+        pending == completed ? nil : pending
+    }
+
+    static func shouldSeek(_ local: Double, _ target: Double) -> Bool {
+        abs(local - target) > 1.5
+    }
+
+    static func outgoing(_ type: String, host: Bool, allowed: Bool, applying: Bool) -> String? {
+        guard !applying, host || allowed else { return nil }
+        return host ? type : "REQUEST_" + type
     }
 }

@@ -26,6 +26,7 @@ struct LyricsView: View {
     var bottomOffsetY: CGFloat = 0
     var showsHeader = true
     var showsBottom = true
+    var centered = false
     var isActive = true
     var onImmersiveBlankTap: (() -> Void)? = nil
     var onReturnDragChanged: ((CGFloat) -> Void)? = nil
@@ -689,7 +690,7 @@ struct LyricsView: View {
 
             ScrollViewReader { proxy in
                 ScrollView(showsIndicators: false) {
-                    LazyVStack(alignment: .leading, spacing: lineSpacing) {
+                    LazyVStack(alignment: centered ? .center : .leading, spacing: lineSpacing) {
                         ForEach(Array(player.lyrics.enumerated()), id: \.element.id) { index, line in
                             LyricLineRowLeaf(
                                 line: line,
@@ -702,7 +703,8 @@ struct LyricsView: View {
                                 inactiveBlurEnabled: inactiveBlurEnabled,
                                 inactiveBlurRadius: inactiveBlurRadius,
                                 clearText: clearText,
-                                isActive: isActive
+                                isActive: isActive,
+                                centered: centered
                             ) {
                                 handleLineTap(line)
                             }
@@ -1016,6 +1018,7 @@ private struct LyricLineRowLeaf: View {
     let inactiveBlurRadius: Double
     let clearText: Bool
     let isActive: Bool
+    let centered: Bool
     let onTap: () -> Void
     @EnvironmentObject private var progress: PlaybackProgress
 
@@ -1033,6 +1036,7 @@ private struct LyricLineRowLeaf: View {
             inactiveBlurRadius: inactiveBlurRadius,
             clearText: clearText,
             isActive: isActive,
+            centered: centered,
             onTap: onTap
         )
         .equatable()
@@ -1053,6 +1057,7 @@ private struct LyricLineRow: View, Equatable {
     let inactiveBlurRadius: Double
     let clearText: Bool
     let isActive: Bool
+    let centered: Bool
     let onTap: () -> Void
 
     static func == (lhs: LyricLineRow, rhs: LyricLineRow) -> Bool {
@@ -1068,9 +1073,14 @@ private struct LyricLineRow: View, Equatable {
             && lhs.inactiveBlurRadius == rhs.inactiveBlurRadius
             && lhs.clearText == rhs.clearText
             && lhs.isActive == rhs.isActive
+            && lhs.centered == rhs.centered
     }
 
     var body: some View {
+        let horizontalAlignment: HorizontalAlignment = centered ? .center : .leading
+        let textAlignment: TextAlignment = centered ? .center : .leading
+        let frameAlignment: Alignment = centered ? .center : .leading
+        let scaleAnchor: UnitPoint = centered ? .center : .leading
         Button(action: onTap) {
             HStack(alignment: .top, spacing: 12) {
                 if isSelectingLines {
@@ -1079,7 +1089,7 @@ private struct LyricLineRow: View, Equatable {
                         .font(.title3)
                         .padding(.top, 2)
                 }
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: horizontalAlignment, spacing: 6) {
                     if active {
                         let useWordTimings = (displayMode == .original || displayMode == .bilingual) && !line.words.isEmpty
                         let displayText = activeDisplayText(useWordTimings: useWordTimings)
@@ -1089,28 +1099,29 @@ private struct LyricLineRow: View, Equatable {
                             displayText: displayText,
                             useWordTimings: useWordTimings,
                             fontSize: fontSize,
-                            animationEnabled: isActive && !isSelectingLines
+                            animationEnabled: isActive && !isSelectingLines,
+                            centered: centered
                         )
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(maxWidth: .infinity, alignment: frameAlignment)
                         .accessibilityElement(children: .ignore)
                         .accessibilityLabel(displayText)
                     } else {
                         primaryLyricText
                             .font(.system(size: fontSize, weight: .semibold))
-                            .multilineTextAlignment(.leading)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .multilineTextAlignment(textAlignment)
+                            .frame(maxWidth: .infinity, alignment: frameAlignment)
                     }
 
                     if let secondary = secondaryLineText, !secondary.isEmpty {
                         Text(secondary)
                             .font(.system(size: translationFontSize, weight: active ? .medium : .regular))
                             .foregroundStyle(active ? Color.white.opacity(0.82) : Color.white.opacity(0.32))
-                            .multilineTextAlignment(.leading)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .multilineTextAlignment(textAlignment)
+                            .frame(maxWidth: .infinity, alignment: frameAlignment)
                     }
                 }
             }
-            .scaleEffect(active && !isSelectingLines ? 1.02 : 1.0, anchor: .leading)
+            .scaleEffect(active && !isSelectingLines ? 1.02 : 1.0, anchor: scaleAnchor)
             .opacity(active || isSelectingLines ? 1.0 : 0.42)
             .blur(radius: (!active && !isSelectingLines && !clearText && inactiveBlurEnabled) ? inactiveBlurRadius : 0)
             .padding(.vertical, 4)
@@ -1172,6 +1183,7 @@ private struct CurrentLineSweepLeaf: View {
     let useWordTimings: Bool
     let fontSize: CGFloat
     let animationEnabled: Bool
+    let centered: Bool
 
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var progress: PlaybackProgress
@@ -1184,6 +1196,7 @@ private struct CurrentLineSweepLeaf: View {
             useWordTimings: useWordTimings,
             fontSize: fontSize,
             animationEnabled: animationEnabled,
+            centered: centered,
             isPlaying: player.isPlaying,
             clock: player.lyricClock,
             sampledTime: player.lyricClock.time(),
@@ -1203,6 +1216,7 @@ private struct SweepingLyricLineView: View {
     let useWordTimings: Bool
     let fontSize: CGFloat
     let animationEnabled: Bool
+    let centered: Bool
     let isPlaying: Bool
     let clock: LyricPlaybackClock
     let sampledTime: Double
@@ -1229,7 +1243,8 @@ private struct SweepingLyricLineView: View {
                 text: displayText,
                 fontSize: fontSize,
                 revealedUnits: revealed,
-                feather: feather
+                feather: feather,
+                centered: centered
             )
         }
     }
@@ -1298,15 +1313,16 @@ private struct SweepTextView: UIViewRepresentable {
     let fontSize: CGFloat
     let revealedUnits: Double
     let feather: CGFloat
+    let centered: Bool
 
     func makeUIView(context: Context) -> SweepTextUIView {
         let view = SweepTextUIView()
-        view.configure(text: text, fontSize: fontSize, revealedUnits: revealedUnits, feather: feather)
+        view.configure(text: text, fontSize: fontSize, revealedUnits: revealedUnits, feather: feather, centered: centered)
         return view
     }
 
     func updateUIView(_ uiView: SweepTextUIView, context: Context) {
-        uiView.configure(text: text, fontSize: fontSize, revealedUnits: revealedUnits, feather: feather)
+        uiView.configure(text: text, fontSize: fontSize, revealedUnits: revealedUnits, feather: feather, centered: centered)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: SweepTextUIView, context: Context) -> CGSize? {
@@ -1325,12 +1341,14 @@ private final class SweepTextUIView: UIView {
         let text: String
         let width: CGFloat
         let fontSize: CGFloat
+        let centered: Bool
     }
 
     private var text: String = ""
     private var fontSize: CGFloat = 24
     private var revealedUnits: Double = 0
     private var feather: CGFloat = 1.5
+    private var centered: Bool = false
 
     private var cachedKey: LayoutKey?
     private var cachedFrame: CTFrame?
@@ -1350,14 +1368,15 @@ private final class SweepTextUIView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configure(text: String, fontSize: CGFloat, revealedUnits: Double, feather: CGFloat) {
-        let layoutChanged = (self.text != text) || (self.fontSize != fontSize)
+    func configure(text: String, fontSize: CGFloat, revealedUnits: Double, feather: CGFloat, centered: Bool) {
+        let layoutChanged = (self.text != text) || (self.fontSize != fontSize) || (self.centered != centered)
         let visualChanged = abs(self.revealedUnits - revealedUnits) > 0.001 || abs(self.feather - feather) > 0.001
 
         self.text = text
         self.fontSize = fontSize
         self.revealedUnits = revealedUnits
         self.feather = feather
+        self.centered = centered
 
         if layoutChanged {
             cachedKey = nil
@@ -1379,14 +1398,14 @@ private final class SweepTextUIView: UIView {
 
     private func ensureLayout(forWidth width: CGFloat) {
         guard width > 0 else { return }
-        let key = LayoutKey(text: text, width: width, fontSize: fontSize)
+        let key = LayoutKey(text: text, width: width, fontSize: fontSize, centered: centered)
         if cachedKey == key, cachedFrame != nil {
             return
         }
 
         let font = UIFont.systemFont(ofSize: fontSize, weight: .bold)
         let paragraphStyle = NSMutableParagraphStyle()
-        paragraphStyle.alignment = .left
+        paragraphStyle.alignment = centered ? .center : .left
         let attributes: [NSAttributedString.Key: Any] = [
             .font: font,
             .foregroundColor: UIColor.white,
@@ -1463,12 +1482,15 @@ private final class SweepTextUIView: UIView {
             guard lineHeight > 0 else { continue }
 
             let originX = cachedOrigins[index].x
-            let solidEndX = max(originX, revealX - feather)
+            let lineCompleted = revealedUnits >= lineEndUnit
+            let lineFeather: CGFloat = lineCompleted ? 0 : feather
+            let effectiveRevealX = lineCompleted ? max(revealX, ceil(revealX) + 1) : revealX
+            let solidEndX = max(originX, effectiveRevealX - lineFeather)
             if solidEndX > originX {
                 solidRects.append(CGRect(x: originX, y: lineY, width: solidEndX - originX, height: lineHeight))
             }
-            if feather > 0.5 && revealX > solidEndX {
-                featherRects.append(CGRect(x: solidEndX, y: lineY, width: revealX - solidEndX, height: lineHeight))
+            if lineFeather > 0.5 && effectiveRevealX > solidEndX {
+                featherRects.append(CGRect(x: solidEndX, y: lineY, width: effectiveRevealX - solidEndX, height: lineHeight))
             }
         }
 

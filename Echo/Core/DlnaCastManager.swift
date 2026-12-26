@@ -147,6 +147,8 @@ final class DlnaCastManager: ObservableObject {
     @Published private(set) var isScanning = false
     @Published private(set) var discoveryLimited = false
     @Published private(set) var discoveryMessage: String?
+    @Published private(set) var scanDiagnostics: [String] = []
+    @Published private(set) var manualDiagnostics: [String] = []
     @Published private(set) var savedDevices: [DlnaSavedDevice] = []
     @Published private(set) var activeDevice: DlnaDevice?
     @Published private(set) var transportState: TransportState = .unknown
@@ -247,6 +249,7 @@ final class DlnaCastManager: ObservableObject {
         isScanning = true
         discoveryLimited = false
         discoveryMessage = nil
+        scanDiagnostics = []
         let saved = savedDevices
         scanTask = Task {
             async let verification: Void = self.verifySaved(saved, token: token)
@@ -258,9 +261,8 @@ final class DlnaCastManager: ObservableObject {
             isScanning = false
             discoveryLimited = result.limited && devices.isEmpty
             if devices.isEmpty, discoveryMessage == nil { discoveryMessage = result.message }
-            let packets = result.reports.reduce(0) { $0 + $1.packets }
-            let failures = result.reports.reduce(0) { $0 + $1.failures }
-            LogStore.shared.log("接口 \(result.reports.count)，发送失败 \(failures)，回应 \(packets)，有效地址 \(result.locations)，可用设备 \(devices.count)", category: "DLNA")
+            scanDiagnostics = result.diagnosticLines
+            LogStore.shared.log(result.diagnosticLines.joined(separator: " | "), category: "DLNA")
         }
     }
 
@@ -268,13 +270,16 @@ final class DlnaCastManager: ObservableObject {
         await withTaskGroup(of: (DlnaSavedDevice, DlnaDevice?).self) { group in
             for entry in saved {
                 group.addTask {
-                    let response = await DlnaDiscovery.fetch(entry.location, manual: true, timeout: 3)
-                    if case .success(let device) = response, entry.matches(device) { return (entry, device) }
+                    let outcome = await DlnaDiscovery.recoverSavedDevice(entry, timeout: 3)
+                    if case .matched(let device, _) = outcome { return (entry, device) }
                     return (entry, nil)
                 }
             }
             for await (entry, device) in group {
-                guard let device, savedDevices.contains(entry), !Task.isCancelled else { continue }
+                guard let device,
+                      !Task.isCancelled,
+                      token == deviceList.generation,
+                      savedDevices.contains(entry) else { continue }
                 receive(device, token: token)
             }
         }
@@ -283,6 +288,12 @@ final class DlnaCastManager: ObservableObject {
     private func receive(_ device: DlnaDevice, token: Int) {
         guard token == deviceList.generation else { return }
         deviceList.accept(device, generation: token)
+        if let saved = savedDevices.first(where: { $0.hasStableIdentity && $0.matches(device) }),
+           deviceList.current.devices.contains(where: { $0.id == device.id && $0.location == device.location }),
+           Self.applySavedUpdate(&savedDevices, replacing: saved, with: device) {
+            persistSaved()
+            DlnaDiscovery.log.info("saved device location updated via UDN match")
+        }
         devices = deviceList.current.devices
     }
 
@@ -290,9 +301,12 @@ final class DlnaCastManager: ObservableObject {
         manualRevision &+= 1
         let revision = manualRevision
         do {
-            let device = try await DlnaDiscovery.manualDevice(input: input)
+            let outcome = await DlnaDiscovery.manualDeviceWithDiagnostics(input: input)
             try Task.checkCancellation()
             guard revision == manualRevision else { throw CancellationError() }
+            manualDiagnostics = outcome.diagnostic.summaryLines
+            LogStore.shared.log(outcome.diagnostic.summaryLines.joined(separator: " | "), category: "DLNA")
+            let device = try outcome.result.get()
             reconnectRevision &+= 1
             if let old {
                 guard savedDevices.contains(old) else { throw CancellationError() }
@@ -316,22 +330,57 @@ final class DlnaCastManager: ObservableObject {
         let token = deviceList.generation
         reconnectRevision &+= 1
         let revision = reconnectRevision
-        let response = await DlnaDiscovery.fetch(entry.location, manual: true, timeout: 4)
-        guard !Task.isCancelled, token == deviceList.generation, revision == reconnectRevision,
+        let manualRev = manualRevision
+        let outcome = await DlnaDiscovery.recoverSavedDevice(entry, timeout: 4)
+        guard !Task.isCancelled,
+              token == deviceList.generation,
+              revision == reconnectRevision,
+              manualRev == manualRevision,
               savedDevices.contains(entry) else { return }
-        switch response {
-        case .success(let device) where entry.matches(device):
+        switch outcome {
+        case .matched(let device, let locationChanged):
+            if locationChanged || entry.name != device.name,
+               Self.applySavedUpdate(&savedDevices, replacing: entry, with: device) {
+                persistSaved()
+                DlnaDiscovery.log.info("reconnect updated saved device location via UDN match")
+            }
             deviceList.add(device)
             discoveryLimited = false
             discoveryMessage = nil
-        case .success:
+        case .mismatchedDevice:
             deviceList.forget(entry.id)
             discoveryMessage = "地址对应的设备已变化，请修改地址后重新验证。"
-        case .failure(let error):
+        case .failed(let error):
             deviceList.forget(entry.id)
             discoveryMessage = error.errorDescription
         }
         devices = deviceList.current.devices
+    }
+
+    /// 按原 UDN 原地更新已保存设备的动态描述地址与名称，并去重冲突项；
+    /// 若原条目已被删除或已被用户修改则拒绝覆盖。
+    @discardableResult
+    nonisolated static func applySavedUpdate(
+        _ savedDevices: inout [DlnaSavedDevice],
+        replacing entry: DlnaSavedDevice,
+        with device: DlnaDevice
+    ) -> Bool {
+        guard entry.hasStableIdentity,
+              entry.matches(device),
+              let index = savedDevices.firstIndex(of: entry) else { return false }
+        let updated = DlnaSavedDevice(device)
+        guard updated != entry else { return false }
+        savedDevices[index] = updated
+        var cleaned: [DlnaSavedDevice] = []
+        cleaned.reserveCapacity(savedDevices.count)
+        for (i, item) in savedDevices.enumerated() {
+            if i != index && (item.id == updated.id || item.location == updated.location) {
+                continue
+            }
+            cleaned.append(item)
+        }
+        savedDevices = cleaned
+        return true
     }
 
     func removeManualDevice(_ entry: DlnaSavedDevice) {
@@ -970,7 +1019,7 @@ final class DlnaCastManager: ObservableObject {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await URLSession.shared.data(for: request)
+            (data, response) = try await DlnaNetwork.directSession.data(for: request)
         } catch {
             throw DlnaError.deviceUnreachable(deviceName ?? url.host ?? "设备")
         }

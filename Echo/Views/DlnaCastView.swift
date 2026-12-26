@@ -20,6 +20,7 @@ struct DlnaCastView: View {
     @State private var isSeeking = false
     @State private var volumeValue: Double = 50
     @State private var isAdjustingVolume = false
+    @State private var showDiagnostics = false
 
     var body: some View {
         NavigationStack {
@@ -37,7 +38,10 @@ struct DlnaCastView: View {
                             .padding(12)
                             .background(PlayerSheetCard().clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous)))
                     }
-                    Text("投屏走局域网原样转发，不转码，音质和本机播放一致。手机需要和电视/音箱连同一个 Wi-Fi；投屏期间 Echo 会在后台保持转发，请不要划掉 App。自动搜索需要本地网络授权和组播能力。组播能力取决于安装包的实际签名和描述文件。")
+                    if !manager.scanDiagnostics.isEmpty || !manager.manualDiagnostics.isEmpty {
+                        diagnosticsSection
+                    }
+                    Text("投屏走局域网直连原样转发（绕过系统代理），不转码，音质和本机播放一致。手机需要和电视/音箱连同一个 Wi-Fi；投屏期间 Echo 会在后台保持转发，请不要划掉 App。首次搜索若弹出「本地网络」权限提示，请在授权后点击左上角重新搜索；若仍未发现，可尝试手动输入设备 IP。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -380,6 +384,35 @@ struct DlnaCastView: View {
                 manualError = (error as? LocalizedError)?.errorDescription ?? "添加失败，请检查 IP 后重试。"
             }
         }
+    }
+
+    private var diagnosticsSection: some View {
+        DisclosureGroup("搜索诊断", isExpanded: $showDiagnostics) {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(manager.scanDiagnostics.enumerated()), id: \.offset) { _, line in
+                    Text(line)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+                if !manager.manualDiagnostics.isEmpty {
+                    if !manager.scanDiagnostics.isEmpty {
+                        Divider().padding(.vertical, 2)
+                    }
+                    ForEach(Array(manager.manualDiagnostics.enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 6)
+        }
+        .font(.footnote.weight(.medium))
+        .padding(12)
+        .background(PlayerSheetCard().clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous)))
     }
 
     private static func timeLabel(_ seconds: TimeInterval) -> String {

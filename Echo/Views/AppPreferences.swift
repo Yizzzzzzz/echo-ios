@@ -54,6 +54,7 @@ enum EchoAppStorageKeys {
     static let mineCategoryOrder = "echo.mine.categoryOrder"
     static let listDensity = "echo.ui.listDensity"
     static let hapticsEnabled = "echo.ui.hapticsEnabled"
+    static let allowLandscapeRotation = "echo.ui.allowLandscapeRotation"
 }
 
 enum EchoListDensity: String, CaseIterable, Identifiable {
