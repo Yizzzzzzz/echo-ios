@@ -200,10 +200,15 @@ final class DownloadStore: ObservableObject {
         localFileURL(for: songId) != nil
     }
 
-    func localFileURL(for songId: String) -> URL? {
+    // 只取下载记录中的路径，供后台读取旁挂歌词，避免在主线程访问文件系统。
+    func completedFileURL(for songId: String) -> URL? {
         guard let item = items.first(where: { $0.id == songId && $0.status == .completed }),
               let filename = item.filename else { return nil }
-        let url = directory.appendingPathComponent(filename)
+        return directory.appendingPathComponent(filename)
+    }
+
+    func localFileURL(for songId: String) -> URL? {
+        guard let url = completedFileURL(for: songId) else { return nil }
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 

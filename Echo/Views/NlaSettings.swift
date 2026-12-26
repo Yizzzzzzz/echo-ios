@@ -1,0 +1,149 @@
+import SwiftUI
+
+@MainActor
+struct NlaSettingsSection: View {
+    @EnvironmentObject private var player: AudioPlayerManager
+    @ObservedObject var nla: NlaController
+
+    var body: some View {
+        Section {
+            Toggle("逐字歌词本地对齐（实验性）", isOn: Binding(
+                get: { nla.enabled }, set: { nla.setEnabled($0, player: player) }
+            ))
+            if nla.enabled {
+                NavigationLink {
+                    NlaModelManagement(nla: nla)
+                } label: {
+                    LabeledContent("模型与缓存", value: sizeText(nla.usage.total))
+                }
+            }
+        } footer: {
+            Text(nla.enabled ? "已开启手动入口。仅在手动操作时下载模型或对齐歌曲。" :
+                    "默认关闭 · 基于 NeriPlayer 的 nla-t-v1 模型（CC BY-NC-SA 4.0）")
+        }
+        .onAppear { if nla.enabled { nla.refreshUsage() } }
+    }
+}
+
+private func sizeText(_ bytes: Int) -> String {
+    ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+}
+
+@MainActor
+private struct NlaModelManagement: View {
+    @EnvironmentObject private var player: AudioPlayerManager
+    @ObservedObject var nla: NlaController
+    @AppStorage("echo.nla.downloadBase") private var base = NlaArtifact.primary
+    @State private var confirmingClear = false
+
+    var body: some View {
+        List {
+            Section("模型与缓存") {
+                LabeledContent("模型占用（已安装 \(nla.usage.installed) / 2）", value: sizeText(nla.usage.models))
+                LabeledContent("按歌缓存占用", value: sizeText(nla.usage.cache))
+                LabeledContent("总计占用", value: sizeText(nla.usage.total))
+                Button("清理占用", role: .destructive) { confirmingClear = true }
+                    .disabled(nla.busy || nla.usage.total == 0)
+                    .confirmationDialog("清理模型、发音表和所有歌曲的对齐缓存？", isPresented: $confirmingClear,
+                                        titleVisibility: .visible) {
+                        Button("清理占用", role: .destructive) { nla.remove(player, all: true) }
+                    }
+            }
+
+            Section {
+                TextField("模型下载地址（默认 Gitee）", text: $base, axis: .vertical)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.footnote)
+                HStack {
+                    Button("Gitee 源") { base = NlaArtifact.primary }.disabled(base == NlaArtifact.primary)
+                    Spacer()
+                    Button("三丰云备用源") { base = NlaArtifact.mirror }.disabled(base == NlaArtifact.mirror)
+                }
+                .buttonStyle(.borderless)
+                Button("下载并校验") { nla.download(base: base) }
+            } header: {
+                Text("模型下载地址（默认 Gitee）")
+            } footer: {
+                Text("只需下载模型与发音表（约 6.7 MB）。逐个校验大小与 SHA-256，失败可重试。三丰云备用源使用未加密的 HTTP。")
+            }
+            .disabled(nla.busy || !nla.enabled)
+
+            Section("逐字歌词本地对齐") {
+                NlaSongActions(nla: nla, quick: false)
+            }
+
+            Section("来源与许可") {
+                Text("NeriPlayer 逐字对齐模型 nla-t-v1，按原样下载。训练来源包括 GTSinger、M4Singer、FMA 与 ZIPA。")
+                Link("CC BY-NC-SA 4.0（署名、非商业性使用、相同方式共享）",
+                     destination: URL(string: "https://creativecommons.org/licenses/by-nc-sa/4.0/")!)
+                Text("iOS 版通过 SwiftPM 链接 ExecuTorch 1.5.1 和 XNNPACK（BSD-3-Clause）。")
+                Text("发音表来自 pypinyin、pinyin-data（MIT）、CMUdict（BSD 类）和 UniDic（BSD-3-Clause）。")
+                NavigationLink("查看上游署名与许可声明") {
+                    ScrollView {
+                        Text(notice).font(.footnote).textSelection(.enabled).padding()
+                    }
+                    .navigationTitle("署名与许可")
+                }
+            }
+            .font(.footnote)
+        }
+        .navigationTitle("逐字歌词对齐模型管理")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { nla.refreshUsage() }
+    }
+
+    private var notice: String {
+        guard let url = Bundle.main.url(forResource: "nla-NOTICE", withExtension: "txt"),
+              let text = try? String(contentsOf: url, encoding: .utf8) else { return "无法读取上游许可声明" }
+        return text
+    }
+}
+
+@MainActor
+struct NlaSongActions: View {
+    @EnvironmentObject private var player: AudioPlayerManager
+    @ObservedObject var nla: NlaController
+    let quick: Bool
+
+    private var loading: Bool { player.lyricSourceStatus.loadState == .loading }
+
+    private var explanation: String {
+        if !nla.enabled { return "未开启。开启后可对当前歌曲生成逐字时间（需先在设置中下载模型）。" }
+        if nla.applied { return "当前歌曲已生成逐字对齐并在显示中。" }
+        if loading { return "正在获取歌词…" }
+        if nla.source == nil { return nla.unavailable }
+        return "用本地模型生成逐字时间。无完整缓存时会临时拉取音频，对齐后自动删除，不进下载列表。"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if quick { Text("逐字歌词本地对齐").font(.subheadline.weight(.medium)) }
+            Text(explanation).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if !nla.status.isEmpty {
+                HStack {
+                    if nla.busy { ProgressView().controlSize(.small) }
+                    Text(nla.status).font(.caption).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            HStack {
+                if nla.busy {
+                    if nla.canCancel { Button("取消", role: .cancel) { nla.cancel() } }
+                } else if !nla.enabled {
+                    Button("开启逐字对齐") { nla.setEnabled(true, player: player) }
+                } else if !loading, nla.source != nil {
+                    Button(nla.applied ? "重新对齐" : "对齐当前歌曲") {
+                        nla.align(player)
+                    }
+                    if nla.applied {
+                        Button("撤销对齐", role: .destructive) { nla.remove(player, all: false) }
+                    }
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .onAppear { nla.refreshSidecar(player) }
+    }
+}

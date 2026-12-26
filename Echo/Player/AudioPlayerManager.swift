@@ -374,7 +374,14 @@ final class AudioPlayerManager: ObservableObject {
         didSet { if oldValue != lyricSourceKey { rebuildLyricObservers() } }
     }
     @Published private(set) var lyricSourceLabel: String = ""
-    @Published private(set) var lyricSourceStatus: LyricSourceStatus = .idle()
+    @Published private(set) var lyricSourceStatus: LyricSourceStatus = .idle() {
+        didSet {
+            // 取词结束且无源歌词时，允许命中下载旁挂歌词对应的本地对齐。
+            if nla.enabled && lyricSourceStatus.loadState == .empty && originalLyrics.isEmpty {
+                nla.sourceChanged(self)
+            }
+        }
+    }
     var lyricDefaultOffset: Double {
         lyricSourceKey.map { LyricDefaultOffsetStore.offset(for: $0) } ?? 0
     }
@@ -398,6 +405,33 @@ final class AudioPlayerManager: ObservableObject {
 
     @Published private(set) var moodChorusData: MoodChorusData?
     private var moodTask: Task<Void, Never>?
+    let nla = NlaController()
+    private(set) var originalLyrics: [LyricLine] = [] {
+        didSet {
+            lyrics = originalLyrics
+            nla.sourceChanged(self)
+        }
+    }
+
+    func displayAlignment(_ overlay: [LyricLine]?) {
+        lyrics = overlay ?? originalLyrics
+    }
+
+    func alignmentSidecar(for key: String) -> URL? {
+        guard originalLyrics.isEmpty, lyricSourceStatus.loadState == .empty,
+              !LyricsOverrideStore.hasOverride(for: key) else { return nil }
+        return downloadStore?.completedFileURL(for: key)?.deletingPathExtension().appendingPathExtension("lrc")
+    }
+
+    func alignmentAudio(for song: Song) -> NlaAudio {
+        NlaAudio(song: song,
+                 local: downloadStore?.localFileURL(for: song.id) ?? localMusicStore?.localFileURL(for: song),
+                 playing: playingAudio,
+                 quality: QualitySettings.effectivePlayQuality(isCellularOnly: NetworkPathObserver.shared.isCellularOnly).rawValue,
+                 biliCookie: PlatformCredentialStore.shared.loadCredentialIfEnabled(for: .bilibili),
+                 inRoom: ListenTogetherManager.shared.isInRoom)
+    }
+
     @Published private(set) var lyrics: [LyricLine] = [] {
         didSet { refreshMoodChorus(); rebuildLyricObservers() }
     }
@@ -1322,7 +1356,7 @@ final class AudioPlayerManager: ObservableObject {
         checkpoint()
         currentTime = 0
         duration = 0
-        lyrics = []
+        originalLyrics = []
         manualLyricSourceOverride = nil
         lyricSourceKey = nil
         lyricSourceLabel = ""
@@ -1367,7 +1401,7 @@ final class AudioPlayerManager: ObservableObject {
         loadOffset()
         if preserveLyrics { rebuildLyricObservers() }
         if !preserveLyrics {
-            lyrics = []
+            originalLyrics = []
             manualLyricSourceOverride = nil
             lyricSourceKey = nil
             lyricSourceLabel = ""
@@ -1780,7 +1814,7 @@ final class AudioPlayerManager: ObservableObject {
         let selection = LyricSelection(song: song, source: sourceOverride)
         if selection.subtitles == nil, let manual = selection.manualResult {
             let parsed = LyricsClient.filterCreditLines(manual.lines)
-            lyrics = parsed
+            originalLyrics = parsed
             lyricSourceKey = nil
             let status = LyricSourceStatus.resolved(
                 preferred: effectivePreferred,
@@ -1802,7 +1836,7 @@ final class AudioPlayerManager: ObservableObject {
         if isLocal && sourceOverride == nil {
             if let embedded, !embedded.isEmpty {
                 let parsed = LyricsClient.filterCreditLines(LocalMusicStore.parseEmbeddedLyrics(embedded))
-                lyrics = parsed
+                originalLyrics = parsed
                 lyricSourceKey = nil
                 let status = LyricSourceStatus.resolved(
                     preferred: effectivePreferred,
@@ -1815,7 +1849,7 @@ final class AudioPlayerManager: ObservableObject {
                 lyricSourceLabel = status.actualHitDisplay
                 sampleLyrics()
             } else {
-                lyrics = []
+                originalLyrics = []
                 lyricSourceKey = nil
                 let status = LyricSourceStatus.resolved(
                     preferred: effectivePreferred,
@@ -1832,7 +1866,7 @@ final class AudioPlayerManager: ObservableObject {
         }
 
         if lyricSourceKey == .bilibili || selection.subtitles != nil {
-            lyrics = []
+            originalLyrics = []
             lyricSourceKey = nil
             currentLyricIndex = nil
         }
@@ -1857,7 +1891,7 @@ final class AudioPlayerManager: ObservableObject {
                 let status: LyricSourceStatus
                 if !result.lines.isEmpty || selection.manual != nil {
                     let filtered = result.sourceKey == .bilibili ? result.lines : LyricsClient.filterCreditLines(result.lines)
-                    self.lyrics = filtered
+                    self.originalLyrics = filtered
                     self.lyricSourceKey = result.sourceKey
                     status = LyricSourceStatus.resolved(
                         preferred: effectivePreferred,
@@ -1868,7 +1902,7 @@ final class AudioPlayerManager: ObservableObject {
                     )
                 } else if let embedded, !embedded.isEmpty {
                     let filtered = LyricsClient.filterCreditLines(LocalMusicStore.parseEmbeddedLyrics(embedded))
-                    self.lyrics = filtered
+                    self.originalLyrics = filtered
                     self.lyricSourceKey = nil
                     status = LyricSourceStatus.resolved(
                         preferred: effectivePreferred,
@@ -1878,7 +1912,7 @@ final class AudioPlayerManager: ObservableObject {
                         lines: filtered
                     )
                 } else {
-                    self.lyrics = []
+                    self.originalLyrics = []
                     self.lyricSourceKey = nil
                     status = LyricSourceStatus.resolved(
                         preferred: effectivePreferred,
@@ -1902,7 +1936,7 @@ final class AudioPlayerManager: ObservableObject {
                 let status: LyricSourceStatus
                 if let embedded, !embedded.isEmpty {
                     let filtered = LyricsClient.filterCreditLines(LocalMusicStore.parseEmbeddedLyrics(embedded))
-                    self.lyrics = filtered
+                    self.originalLyrics = filtered
                     self.lyricSourceKey = nil
                     status = LyricSourceStatus.resolved(
                         preferred: effectivePreferred,
@@ -1917,7 +1951,7 @@ final class AudioPlayerManager: ObservableObject {
                     if live != self.currentTime { self.currentTime = live }
                     self.sampleLyrics()
                 } else {
-                    self.lyrics = []
+                    self.originalLyrics = []
                     self.lyricSourceKey = nil
                     status = LyricSourceStatus.resolved(
                         preferred: effectivePreferred,

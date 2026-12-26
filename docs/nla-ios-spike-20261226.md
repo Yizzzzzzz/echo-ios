@@ -71,3 +71,21 @@ od -An -tx1 -N8 nla-pron-v1.bin
 | iPhone 13 Release | 冷启动、热运行、连续三轮及播放中对齐。记录各阶段耗时、实时率、峰值和释放后内存、热状态及卡顿。3～5 分钟歌曲处理耗时低于音频时长，相对仅播放新增峰值 ≤ 200 MiB，内存无持续增长，无 serious 或 critical 热状态、内存警告或播放中断。长音频验证取消和回收。 |
 
 只有可复现构建、原模型或授权替代模型的真机运行记录、安卓金标准及跨端对照、iPhone 13 负载记录、可行的授权分发方案全部齐备且达标，才重新评审 Go。
+
+## 2026-12-26 追加记录 · 按用户决定集成第 3 项
+
+用户明确推翻本批暂缓集成的决定，要求接入原模型。上文保留当时的调查和验收条件。代码已接入，真机效果、跨端一致性和分发许可仍待验证。
+
+### 接入范围
+
+- `project.yml` 按 [ExecuTorch 官方 iOS 指南](https://docs.pytorch.org/executorch/stable/using-executorch-ios.html) 的 SPM 示例指定 `https://github.com/pytorch/executorch.git` 的 `swiftpm-1.5.1` 分支，使用 [XcodeGen 的多产品依赖语法](https://github.com/yonaskolb/XcodeGen/blob/master/Docs/ProjectSpec.md#dependency)，链接 `executorch` 和 `backend_xnnpack`，用 `-all_load` 保留静态注册。官网列出了这两个产品和 Swift 的 Module、Tensor 接口。未能取得分支提交哈希，尚未通过 Package.resolved 锁到具体修订。源码 v1.5.1 的提交不能代替 SPM 分支的提交。
+- 「设置 → 歌词 → 逐字歌词本地对齐（实验性）」默认关闭。开启后在「模型与缓存」管理下载、校验、占用、清理和本曲对齐。播放页「更多 → 字号、歌词偏移与逐字对齐」可就地开启、手动对齐、重算、撤销和取消。两个入口共享播放器任务，关面板继续，切歌、换词或关闭功能时取消对齐。开启或播放只复用匹配缓存。
+- 下载地址取自安卓 `NlaAlignmentManifest.kt`，默认 `https://gitee.com/a269180/echo-public/releases/download/v0.4.1`，手动切换三丰云 `http://43.226.36.54:18080/models/nla-v1`，支持自定义目录或 `{file}`。备用源使用明文 HTTP。两文件均按上表字节数与 SHA-256 校验，再原子写入 Application Support 下的 `nla-v1/models`。应用仅含上游声明 `nla-NOTICE.txt`，不内置模型、发音表或安卓 ABI 包。
+- 优先使用已下载、本地文件和完整播放缓存。缺失时取当前播放地址及备用地址，必要时调用 Resolver，临时音频限制 80 MiB、单次 180 秒，不进下载列表。AVAssetReader 分缓冲区解码，按首帧时间补静音，交给系统处理编码延迟。下混、16 kHz 重采样、20 秒块与 16 秒步长、Mel、forward、中心裁剪、NPR1 和 CTC 按上文契约实现。模型实际输出还须核对类型、形状、维序和有限性。
+- 取叠加前的有效歌词，设置入口可用下载旁挂歌词兜底。沿用安卓厘秒指纹，保留 CC 行尾和多行原文。无有效路径的行只保留行歌词，整首无有效逐字、源已有逐字、回读失败或取消均不写新缓存。按含分 P 的歌曲键在 `nla-v1/cache` 独立保存 YRC，读取时复查模型 ID、指纹和 `LyricsClient.parseYRC` 的文本、时间。只叠加词时间，编辑器仍读原始快照。
+
+### 已验证与待验证
+
+- Linux 上用缓存的 Swift 6.1.2 解析全部 Echo 和 Tests Swift 源文件，检查 YAML 结构。新增 25 项 XCTest，静态计数由 267 增至 292。临时 Linux harness 跑过新增 25 项，零失败。使用原项目 LyricLine 和 YRC 解析代码、FoundationNetworking，SHA-256 通过临时 OpenSSL 适配器提供。额外用 Swift 核验两份本地资源的大小和摘要，读真实 NPR1 验证中英日发音，以合成信号检查完整块 Mel 尾帧，以安卓合成 logits 示例回读 YRC。未运行原有 267 项或真实模型推理。
+- Grok Mac 待验证 XcodeGen 生成、SPM 分支解析和修订锁定、Swift 接口、模拟器与 arm64 Release 编译链接、XNNPACK 静态注册和两种未委托算子。若缺核，核实官方示例的 `kernels_optimized` 及实际所需内核。运行全套测试，验证下载重定向、断网重试、用量、清理、切歌和取消时的临时文件回收。
+- iPhone 13 待测解码时间零点、内存、负载、播放中并行对齐与释放。仍需上文安卓逐阶段金标准和抽听对照。发布前复核 NeriPlayer 模型 CC BY-NC-SA 4.0、发音表各项许可与独立声明、iOS 运行时及渠道授权。

@@ -169,6 +169,8 @@ struct LyricsSettingsView: View {
                 Text("普通歌曲优先使用 QQ 音乐 QRC 等逐字歌词。B站歌曲优先使用当前分 P 的 CC 字幕，未命中时再查找其他歌词。手动歌词优先，除非在本曲重新选择字幕。")
             }
 
+            NlaSettingsSection(nla: player.nla)
+
             Section {
                 Toggle("B站字幕作歌词", isOn: $biliSubtitleAsLyrics)
                 Picker("默认轨道", selection: $subtitleLanguage) {

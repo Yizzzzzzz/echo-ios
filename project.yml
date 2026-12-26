@@ -3,17 +3,27 @@ options:
   bundleIdPrefix: com.kangkang
   deploymentTarget:
     iOS: "17.0"
+packages:
+  ExecuTorch:
+    url: https://github.com/pytorch/executorch.git
+    branch: swiftpm-1.5.1
 targets:
   Echo:
     type: application
     platform: iOS
     sources: [Echo]
-    dependencies: [{sdk: MediaToolbox.framework}]
+    dependencies:
+      - sdk: MediaToolbox.framework
+      - package: ExecuTorch
+        # iOS 的通用 CPU 产品包含 portable 回退，供 expand_copy 和 split_with_sizes_copy 使用。
+        products: [executorch, backend_xnnpack, kernels_optimized]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.kangkang.echo
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
+        # ExecuTorch 后端和算子核依赖静态注册。
+        OTHER_LDFLAGS: "$(inherited) -all_load"
         SWIFT_VERSION: "5.0"
         CLANG_ENABLE_OBJC_ARC: YES
         SWIFT_OBJC_BRIDGING_HEADER: Echo/Player/EchoAudioTap.h

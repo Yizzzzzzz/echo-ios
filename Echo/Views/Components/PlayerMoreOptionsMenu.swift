@@ -294,7 +294,7 @@ enum PlayerMoreMenuBuilder {
 
         if let onShowLyricPreferences = actions.onShowLyricPreferences {
             items.append(UIAction(
-                title: "字号与歌词偏移",
+                title: "字号、歌词偏移与逐字对齐",
                 image: UIImage(systemName: "textformat.size")
             ) { _ in
                 onShowLyricPreferences()
@@ -647,6 +647,15 @@ struct LyricQuickPreferencesPopover: View {
     @AppStorage(EchoPlayerStorageKeys.translationFontSize) private var translationFontSize: Double = 15
 
     var body: some View {
+        ViewThatFits(in: .vertical) {
+            preferences.fixedSize(horizontal: false, vertical: true)
+            ScrollView { preferences }
+        }
+        .frame(width: 292)
+        .echoPresentedSemanticReset()
+    }
+
+    private var preferences: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
@@ -682,9 +691,12 @@ struct LyricQuickPreferencesPopover: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
+
+            if player.currentSong != nil {
+                Divider()
+                NlaSongActions(nla: player.nla, quick: true)
+            }
         }
         .padding(16)
-        .frame(width: 292)
-        .echoPresentedSemanticReset()
     }
 }

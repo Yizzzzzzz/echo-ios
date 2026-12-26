@@ -136,7 +136,7 @@ struct LyricsEditorSheet: View {
                     if let saved = LyricsOverrideStore.overrideText(for: song.id) {
                         lrcText = saved
                     } else {
-                        lrcText = LyricsClient.formatLRC(player.lyrics, preserveWords: true)
+                        lrcText = LyricsClient.formatLRC(player.originalLyrics, preserveWords: true)
                     }
                     originalText = lrcText
                 }
