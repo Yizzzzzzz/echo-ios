@@ -44,6 +44,7 @@ private enum SearchLinkDestination: Hashable {
 @MainActor
 struct SearchView: View {
     var isActive: Bool = true
+    @Environment(\.compactSidebar) private var compactSidebar
     @EnvironmentObject private var library: LibraryStore
     @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
@@ -135,42 +136,17 @@ struct SearchView: View {
                     .buttonStyle(.plain)
                 }
 
-                ScrollView {
-                    LazyVStack(spacing: 14) {
-                        EchoChips(items: Platform.searchOrder.map(\.displayName), selection: Binding(
-                            get: { selectedPlatform.displayName },
-                            set: { label in
-                                if let platform = Platform.searchOrder.first(where: { $0.displayName == label }) {
-                                    selectedPlatform = platform
-                                }
-                            }
-                        ), platforms: true)
-
-                        if recordHistory && !library.searchHistory.isEmpty && (focused || submittedQuery.isEmpty) {
-                            historySection
-                        }
-
-                        if submittedQuery.isEmpty {
-                            ContentUnavailableView(
-                                "搜索音乐",
-                                systemImage: "magnifyingglass",
-                                description: Text(selectedPlatform == .bilibili
-                                                  ? "在哔哩哔哩搜索视频或 UP 主，或粘贴 BV 号/链接"
-                                                  : "在 \(selectedPlatform.displayName) 搜索，或粘贴网易云/B站/QQ 链接")
-                            )
-                            .padding(.top, 24)
-                        } else {
-                            resultsView
-                        }
-                    }
-                    .padding(.vertical, 4)
-                }
-                .scrollDismissesKeyboard(.immediately)
+                searchContent
+            }
+            .background {
+                blankTapTarget
+                SearchNavigationTap(dismissKeyboard: dismissKeyboard)
+                    .allowsHitTesting(false)
             }
             .echoPageBackground()
             .echoTabNavigationBarBackground()
             .navigationTitle("搜索")
-            .navigationBarTitleDisplayMode(.large)
+            .navigationBarTitleDisplayMode(compactSidebar ? .inline : .large)
             .navigationDestination(item: $linkDestination) { dest in
                 switch dest {
                 case .neteasePlaylist(let id):
@@ -195,6 +171,7 @@ struct SearchView: View {
                     focused = false
                 }
             }
+            .onDisappear { focused = false }
             .onChange(of: selectedPlatform) { _, newPlatform in
                 let supported = SearchCategory.supported(for: newPlatform)
                 if !supported.contains(selectedCategory) {
@@ -218,6 +195,62 @@ struct SearchView: View {
                 Button("清空", role: .destructive) { library.clearSearchHistory() }
                 Button("取消", role: .cancel) {}
             }
+        }
+    }
+
+    private var dismissKeyboard: (() -> Void)? {
+        guard isActive && focused else { return nil }
+        return { focused = false }
+    }
+
+    // Only empty space receives the tap. Buttons, text input and row gestures
+    // stay in front, with no simultaneous tap gesture on the scroll view.
+    @ViewBuilder
+    private var blankTapTarget: some View {
+        if let dismissKeyboard {
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture(perform: dismissKeyboard)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private var searchContent: some View {
+        GeometryReader { geometry in
+            ScrollView {
+                LazyVStack(spacing: 14) {
+                    EchoChips(items: Platform.searchOrder.map(\.displayName), selection: Binding(
+                        get: { selectedPlatform.displayName },
+                        set: { label in
+                            if let platform = Platform.searchOrder.first(where: { $0.displayName == label }) {
+                                selectedPlatform = platform
+                            }
+                        }
+                    ), platforms: true)
+
+                    if recordHistory && !library.searchHistory.isEmpty && (focused || submittedQuery.isEmpty) {
+                        historySection
+                    }
+
+                    if submittedQuery.isEmpty {
+                        ContentUnavailableView(
+                            "搜索音乐",
+                            systemImage: "magnifyingglass",
+                            description: Text(selectedPlatform == .bilibili
+                                              ? "在哔哩哔哩搜索视频或 UP 主，或粘贴 BV 号/链接"
+                                              : "在 \(selectedPlatform.displayName) 搜索，或粘贴网易云/B站/QQ 链接")
+                        )
+                        .padding(.top, 24)
+                        .allowsHitTesting(false)
+                    } else {
+                        resultsView
+                    }
+                }
+                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity, minHeight: geometry.size.height, alignment: .top)
+                .background { blankTapTarget }
+            }
+            .scrollDismissesKeyboard(.immediately)
         }
     }
 
@@ -367,6 +400,7 @@ struct SearchView: View {
             } else if currentResultCount == 0 {
                 ContentUnavailableView.search(text: submittedQuery)
                     .padding(.top, 20)
+                    .allowsHitTesting(false)
             } else if hasMore {
                 Button("加载更多") { triggerSearch(reset: false) }
                     .buttonStyle(.echoBorderlessCapsule)
@@ -381,6 +415,7 @@ struct SearchView: View {
             HStack {
                 Text("搜索历史")
                     .font(.headline)
+                    .allowsHitTesting(false)
                 Spacer()
                 Button("清空") {
                     confirmingClearHistory = true
@@ -417,6 +452,9 @@ struct SearchView: View {
                     }
                 }
                 .buttonStyle(.plain)
+                .background(alignment: .leading) {
+                    blankTapTarget.containerRelativeFrame(.horizontal)
+                }
             }
         }
         .padding(.horizontal)
@@ -429,7 +467,7 @@ struct SearchView: View {
         case .neteaseSong(let id): return "识别到网易云歌曲 (ID: \(id))"
         case .neteasePlaylist(let id): return "识别到网易云歌单 (ID: \(id))"
         case .neteaseArtist(let id): return "识别到网易云歌手 (ID: \(id))"
-        case .bilibiliVideo(let bvid): return "识别到 B站视频 (\(bvid))"
+        case .bilibiliVideo(let bvid, _): return "识别到 B站视频 (\(bvid))"
         case .bilibiliUploader(let mid): return "识别到 B站 UP主 (UID: \(mid))"
         case .qqSong(let mid): return "识别到 QQ 音乐歌曲 (\(mid))"
         case .kugouShare: return "识别到酷狗分享链接（将按关键词搜索）"
@@ -465,11 +503,11 @@ struct SearchView: View {
                     linkNotice = "未能解析该网易云歌曲 (ID: \(id))，请检查链接是否有效。"
                 }
             }
-        case .bilibiliVideo(let bvid):
+        case .bilibiliVideo(let bvid, let page):
             Task { @MainActor in
                 isSearching = true
                 defer { isSearching = false }
-                if let song = try? await searchClient.fetchBiliVideoByBvid(bvid) {
+                if let song = try? await searchClient.fetchBiliVideoByBvid(bvid, page: page) {
                     playSelection(player, song: song)
                 } else {
                     linkNotice = "未能解析该 B站视频 (\(bvid))，请检查 BV 号是否有效。"

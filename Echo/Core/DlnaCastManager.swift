@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import OSLog
 import AVFoundation
 
 // MARK: - Metadata + pure helpers (unit-tested)
@@ -144,10 +145,9 @@ final class DlnaCastManager: ObservableObject {
 
     @Published private(set) var devices: [DlnaDevice] = []
     @Published private(set) var isScanning = false
-    /// Last scan could not send multicast (no entitlement in sideloaded
-    /// builds) or could not send at all; auto-discovery is unreliable and
-    /// the UI should push manual IP add + Local Network permission.
     @Published private(set) var discoveryLimited = false
+    @Published private(set) var discoveryMessage: String?
+    @Published private(set) var savedDevices: [DlnaSavedDevice] = []
     @Published private(set) var activeDevice: DlnaDevice?
     @Published private(set) var transportState: TransportState = .unknown
     @Published private(set) var position: TimeInterval = 0
@@ -174,7 +174,13 @@ final class DlnaCastManager: ObservableObject {
     private var trackEndedFired = false
     private var isTransitioning = false
     private var pollTick = 0
-    private var manualDevices: [DlnaDevice] = []
+    private var transportRevision = 0
+    private var seekRevision = 0
+    private static let savedKey = "echo.dlna.saved.v1"
+    private var deviceList = DlnaDeviceList()
+    private var scanTask: Task<Void, Never>?
+    private var manualRevision = 0
+    private var reconnectRevision = 0
 
     /// Incremented on every handover/stop; stale async work checks it.
     private var castGeneration = 0
@@ -190,6 +196,10 @@ final class DlnaCastManager: ObservableObject {
     private var interruptionObservation: AnyCancellable?
 
     init() {
+        if let data = UserDefaults.standard.data(forKey: Self.savedKey),
+           let saved = try? JSONDecoder().decode([DlnaSavedDevice].self, from: data) {
+            savedDevices = saved
+        }
         interruptionObservation = NotificationCenter.default
             .publisher(for: AVAudioSession.interruptionNotification)
             .receive(on: DispatchQueue.main)
@@ -231,43 +241,109 @@ final class DlnaCastManager: ObservableObject {
     // MARK: Discovery
 
     func scan() {
-        guard !isScanning else { return }
+        scanTask?.cancel()
+        let token = deviceList.begin()
+        devices = []
         isScanning = true
-        errorMessage = nil
-        Task {
-            let result = await DlnaDiscovery.scan()
-            var merged = result.devices
-            for manual in manualDevices where !merged.contains(where: { $0.id == manual.id }) {
-                merged.append(manual)
+        discoveryLimited = false
+        discoveryMessage = nil
+        let saved = savedDevices
+        scanTask = Task {
+            async let verification: Void = self.verifySaved(saved, token: token)
+            let result = await DlnaDiscovery.scan { [weak self] device in
+                self?.receive(device, token: token)
             }
-            devices = merged
+            await verification
+            guard !Task.isCancelled, token == deviceList.generation else { return }
             isScanning = false
-            discoveryLimited = result.allSendsFailed || result.multicastSendFailed
-            if merged.isEmpty {
-                if result.allSendsFailed {
-                    errorMessage = "自动搜索被系统限制了：这个安装方式拿不到组播权限，搜索请求发不出去。请在「设置 > 隐私与安全性 > 本地网络」里允许 Echo，并用下方「手动添加」输入电视/音箱的 IP——手动添加走单播，不受这个限制，更可靠。"
-                } else if result.multicastSendFailed {
-                    errorMessage = "自动搜索可能受限：这个安装方式拿不到组播权限，只能靠广播碰运气。请确认「设置 > 隐私与安全性 > 本地网络」已允许 Echo；搜不到时用下方「手动添加」输入设备 IP，更可靠。"
-                } else {
-                    errorMessage = "没有发现投屏设备。请确认电视/音箱已开机、开启 DLNA，并和手机在同一个 Wi-Fi 下；也可以手动添加设备 IP。"
+            discoveryLimited = result.limited && devices.isEmpty
+            if devices.isEmpty, discoveryMessage == nil { discoveryMessage = result.message }
+            let packets = result.reports.reduce(0) { $0 + $1.packets }
+            let failures = result.reports.reduce(0) { $0 + $1.failures }
+            LogStore.shared.log("接口 \(result.reports.count)，发送失败 \(failures)，回应 \(packets)，有效地址 \(result.locations)，可用设备 \(devices.count)", category: "DLNA")
+        }
+    }
+
+    private func verifySaved(_ saved: [DlnaSavedDevice], token: Int) async {
+        await withTaskGroup(of: (DlnaSavedDevice, DlnaDevice?).self) { group in
+            for entry in saved {
+                group.addTask {
+                    let response = await DlnaDiscovery.fetch(entry.location, manual: true, timeout: 3)
+                    if case .success(let device) = response, entry.matches(device) { return (entry, device) }
+                    return (entry, nil)
                 }
             }
+            for await (entry, device) in group {
+                guard let device, savedDevices.contains(entry), !Task.isCancelled else { continue }
+                receive(device, token: token)
+            }
         }
     }
 
-    func addManualDevice(input: String) async throws {
-        let device = try await DlnaDiscovery.manualDevice(input: input)
-        manualDevices.removeAll { $0.id == device.id }
-        manualDevices.append(device)
-        if !devices.contains(where: { $0.id == device.id }) {
-            devices.append(device)
-        }
-        errorMessage = nil
+    private func receive(_ device: DlnaDevice, token: Int) {
+        guard token == deviceList.generation else { return }
+        deviceList.accept(device, generation: token)
+        devices = deviceList.current.devices
     }
 
-    func removeManualDevice(_ device: DlnaDevice) {
-        manualDevices.removeAll { $0.id == device.id }
-        devices.removeAll { $0.id == device.id }
+    func addManualDevice(input: String, replacing old: DlnaSavedDevice? = nil) async throws {
+        manualRevision &+= 1
+        let revision = manualRevision
+        do {
+            let device = try await DlnaDiscovery.manualDevice(input: input)
+            try Task.checkCancellation()
+            guard revision == manualRevision else { throw CancellationError() }
+            reconnectRevision &+= 1
+            if let old {
+                guard savedDevices.contains(old) else { throw CancellationError() }
+                deviceList.forget(old.id)
+            }
+            savedDevices.removeAll { $0.id == old?.id || $0.id == device.id || $0.location == device.location }
+            savedDevices.append(DlnaSavedDevice(device))
+            persistSaved()
+            deviceList.add(device)
+            devices = deviceList.current.devices
+            discoveryLimited = false
+            discoveryMessage = nil
+            DlnaDiscovery.log.info("manual verification succeeded")
+        } catch {
+            DlnaDiscovery.log.info("manual verification failed")
+            throw error
+        }
+    }
+
+    func reconnect(_ entry: DlnaSavedDevice) async {
+        let token = deviceList.generation
+        reconnectRevision &+= 1
+        let revision = reconnectRevision
+        let response = await DlnaDiscovery.fetch(entry.location, manual: true, timeout: 4)
+        guard !Task.isCancelled, token == deviceList.generation, revision == reconnectRevision,
+              savedDevices.contains(entry) else { return }
+        switch response {
+        case .success(let device) where entry.matches(device):
+            deviceList.add(device)
+            discoveryLimited = false
+            discoveryMessage = nil
+        case .success:
+            deviceList.forget(entry.id)
+            discoveryMessage = "地址对应的设备已变化，请修改地址后重新验证。"
+        case .failure(let error):
+            deviceList.forget(entry.id)
+            discoveryMessage = error.errorDescription
+        }
+        devices = deviceList.current.devices
+    }
+
+    func removeManualDevice(_ entry: DlnaSavedDevice) {
+        guard savedDevices.contains(entry) else { return }
+        savedDevices.removeAll { $0.id == entry.id }
+        persistSaved()
+        deviceList.forget(entry.id)
+        devices = deviceList.current.devices
+    }
+
+    private func persistSaved() {
+        UserDefaults.standard.set(try? JSONEncoder().encode(savedDevices), forKey: Self.savedKey)
     }
 
     // MARK: Casting entry points (serialized)
@@ -414,7 +490,8 @@ final class DlnaCastManager: ObservableObject {
         var uriWasSet = false
         do {
             let streamURL = try await proxy.start(
-                source: .init(url: audio.url, headers: audio.headers, mimeType: mime))
+                source: .init(url: audio.url, headers: audio.headers, mimeType: mime),
+                rendererHost: device.avTransportControlURL.host ?? device.host)
             guard generation == castGeneration else { throw CancellationError() }
             let didl = DlnaSoap.didlLite(metadata: metadata, streamURL: streamURL, mimeType: mime)
             _ = try await soap(device.avTransportControlURL, device.avTransportServiceType,
@@ -474,9 +551,10 @@ final class DlnaCastManager: ObservableObject {
         Task { await refreshVolume(generation: generation) }
         if startPosition > 3 {
             // Best effort: many renderers need a moment before Seek works.
+            let initialSeek = seekRevision
             delayedSeekTask = Task {
                 try? await Task.sleep(nanoseconds: 1_200_000_000)
-                guard !Task.isCancelled, isCurrent(generation) else { return }
+                guard !Task.isCancelled, isCurrent(generation), initialSeek == seekRevision else { return }
                 await seek(to: startPosition)
             }
         }
@@ -539,6 +617,8 @@ final class DlnaCastManager: ObservableObject {
     func playRemote() async {
         guard let device = activeDevice, !isPlaying else { return }
         let generation = castGeneration
+        transportRevision &+= 1
+        defer { transportRevision &+= 1 }
         do {
             _ = try await soap(device.avTransportControlURL, device.avTransportServiceType,
                                "Play", [("InstanceID", "0"), ("Speed", "1")],
@@ -557,10 +637,15 @@ final class DlnaCastManager: ObservableObject {
     func pauseRemote() async {
         guard let device = activeDevice, isPlaying || transportState == .transitioning else { return }
         let generation = castGeneration
+        transportRevision &+= 1
+        defer { transportRevision &+= 1 }
         do {
             _ = try await soap(device.avTransportControlURL, device.avTransportServiceType,
                                "Pause", [("InstanceID", "0")], deviceName: device.name)
             guard isCurrent(generation) else { return }
+            if let player, player.isCastDisplayActive {
+                position = player.lyricClock.time()
+            }
             transportState = .paused
             player?.updateCastDisplay(position: position, duration: duration, playing: false)
         } catch {
@@ -573,6 +658,10 @@ final class DlnaCastManager: ObservableObject {
     func seek(to time: TimeInterval) async {
         guard let device = activeDevice, time.isFinite else { return }
         let generation = castGeneration
+        transportRevision &+= 1
+        defer { transportRevision &+= 1 }
+        seekRevision &+= 1
+        let revision = seekRevision
         let clamped = max(0, duration > 0 ? min(time, duration) : time)
         do {
             _ = try await soap(device.avTransportControlURL, device.avTransportServiceType,
@@ -580,14 +669,14 @@ final class DlnaCastManager: ObservableObject {
                                [("InstanceID", "0"), ("Unit", "REL_TIME"),
                                 ("Target", DlnaSoap.formatTime(clamped))],
                                deviceName: device.name)
-            guard isCurrent(generation) else { return }
+            guard isCurrent(generation), revision == seekRevision else { return }
             // UI position moves only on SOAP success; on failure the
             // slider snaps back to the renderer's real position.
             position = clamped
             maxPositionSeen = clamped
             player?.updateCastDisplay(position: clamped, duration: duration, playing: isPlaying)
         } catch {
-            if isCurrent(generation) {
+            if isCurrent(generation), revision == seekRevision {
                 errorMessage = (error as? LocalizedError)?.errorDescription ?? "快进/快退失败，设备可能不支持。"
             }
         }
@@ -683,36 +772,35 @@ final class DlnaCastManager: ObservableObject {
             return
         }
 
+        if let castingSongID, let song = player?.currentSong, song.id != castingSongID { return }
+        let revision = transportRevision
+        let load = player?.loadGeneration
+        @MainActor func stillCurrent() -> Bool {
+            isCurrent(generation) && !isTransitioning && revision == transportRevision
+                && load == player?.loadGeneration && !Task.isCancelled
+        }
         guard let info = try? await soap(device.avTransportControlURL,
                                          device.avTransportServiceType,
                                          "GetTransportInfo", [("InstanceID", "0")],
                                          deviceName: device.name),
-              isCurrent(generation) else {
-            return // transient network hiccup; keep last known state
-        }
+              stillCurrent() else { return }
         let state = TransportState(rawValue: info["CurrentTransportState"] ?? "") ?? .unknown
+        let pos = try? await soap(device.avTransportControlURL, device.avTransportServiceType,
+                                  "GetPositionInfo", [("InstanceID", "0")], deviceName: device.name)
+        guard stillCurrent() else { return }
         transportState = state
         if state == .playing { wasPlaying = true }
-
-        if let pos = try? await soap(device.avTransportControlURL,
-                                     device.avTransportServiceType,
-                                     "GetPositionInfo", [("InstanceID", "0")],
-                                     deviceName: device.name),
-           isCurrent(generation) {
-            if let rel = DlnaSoap.parseTime(pos["RelTime"]) {
-                position = rel
-                maxPositionSeen = max(maxPositionSeen, rel)
-            }
-            if let dur = DlnaSoap.parseTime(pos["TrackDuration"]), dur > 0 { duration = dur }
+        let reported = DlnaSoap.parseTime(pos?["RelTime"])
+        if let reported {
+            position = reported
+            maxPositionSeen = max(maxPositionSeen, reported)
         }
-        guard isCurrent(generation) else { return }
-        // Feed the player UI / lyrics sweep from the renderer. TRANSITIONING
-        // keeps the playing intent shown during a re-cast.
-        player?.updateCastDisplay(
-            position: position, duration: duration,
-            playing: state == .playing || state == .transitioning)
+        if let dur = DlnaSoap.parseTime(pos?["TrackDuration"]), dur > 0 { duration = dur }
+        // Missing RelTime is not a new sample of the last known position.
+        player?.updateCastDisplay(position: reported, duration: duration,
+                                  playing: state == .playing || state == .transitioning)
         if pollTick % 5 == 0 { await refreshVolume(generation: generation) }
-        guard isCurrent(generation) else { return }
+        guard stillCurrent() else { return }
 
         let ended = (state == .stopped || state == .noMedia) && wasPlaying && !trackEndedFired
         // RelTime often resets to 0 once STOPPED, so judge by max seen.

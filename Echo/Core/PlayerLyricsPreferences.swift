@@ -37,6 +37,9 @@ enum EchoPlayerStorageKeys {
     // 081
     static let biliSubtitleAsLyrics = "echo.lyrics.biliSubtitleAsLyrics"
 
+    static let biliSubtitleLanguage = "bili_cc_subtitle_language"
+    static let biliSubtitleAiOnly = "bili_cc_subtitle_ai_only_enabled"
+
     static var isFilterLyricCreditsEnabled: Bool {
         UserDefaults.standard.bool(forKey: filterLyricCredits)
     }
@@ -521,20 +524,24 @@ enum LyricDefaultOffsetStore {
 enum LyricsOverrideStore {
     private static let keyPrefix = "echo.lyrics.override."
 
-    static func overrideText(for songId: String) -> String? {
-        let value = UserDefaults.standard.string(forKey: keyPrefix + songId)
-        guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return nil
-        }
-        return value
+    static func overrideText(for songId: String, defaults: UserDefaults = .standard) -> String? {
+        guard let text = defaults.string(forKey: keyPrefix + songId) else { return nil }
+        if !songId.hasPrefix("bilibili:"), text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return nil }
+        return text
     }
 
     static func hasOverride(for songId: String) -> Bool {
         overrideText(for: songId) != nil
     }
 
-    static func saveOverride(_ lrcText: String, for songId: String) {
-        UserDefaults.standard.set(lrcText, forKey: keyPrefix + songId)
+    static func saveOverride(_ lrcText: String, for songId: String, defaults: UserDefaults = .standard) {
+        guard overrideText(for: songId, defaults: defaults) != lrcText else { return }
+        defaults.set(lrcText, forKey: keyPrefix + songId)
+        if songId.hasPrefix("bilibili:") {
+            var choice = BiliSubtitleOverride.load(songId, defaults: defaults)
+            choice.biliSubtitleEnabled = nil
+            choice.save(songId, defaults: defaults)
+        }
     }
 
     static func removeOverride(for songId: String) {

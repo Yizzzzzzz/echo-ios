@@ -6,6 +6,7 @@ struct MiniPlayerBar: View {
     var isAnchorActive: Bool = true
     var inBottomAccessory: Bool = false
     let onExpand: () -> Void
+    @Environment(\.compactSidebar) private var compactSidebar
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var theme: ThemeManager
@@ -16,7 +17,7 @@ struct MiniPlayerBar: View {
             let isFav = library.isFavorite(song)
             let subtitleText = display.artist.isEmpty ? display.title : "\(display.artist) - \(display.title)"
             let iconSize: CGFloat = inBottomAccessory ? 16 : 18
-            let buttonSize: CGFloat = inBottomAccessory ? 34 : 40
+            let buttonSize: CGFloat = inBottomAccessory ? 34 : (compactSidebar ? 44 : 40)
 
             let content = HStack(spacing: inBottomAccessory ? 6 : 8) {
                 Button(action: onExpand) {
@@ -55,7 +56,7 @@ struct MiniPlayerBar: View {
             }
             .buttonStyle(.plain)
             .padding(.horizontal, inBottomAccessory ? 10 : 8)
-            .frame(height: inBottomAccessory ? 48 : 60)
+            .frame(height: inBottomAccessory ? 48 : (compactSidebar ? 52 : 60))
             .highPriorityGesture(DragGesture(minimumDistance: 20).onEnded { value in
                 let offset = value.translation
                 if abs(offset.width) > abs(offset.height) {
@@ -72,7 +73,7 @@ struct MiniPlayerBar: View {
                 content
                     .echoGlassCapsule()
                     .shadow(color: Color.black.opacity(0.1), radius: 10, x: 0, y: 3)
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, compactSidebar ? 8 : 16)
             }
         }
     }

@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import SwiftUI
 
 @main
@@ -67,6 +68,9 @@ struct EchoApp: App {
                 coverColor.update(coverURL: newURL)
                 prewarmPlayerBackdrop(for: newURL)
             }
+            .onReceive(BackgroundSettingsStore.shared.$backdrop.removeDuplicates().receive(on: DispatchQueue.main)) { mode in
+                if mode == .blur { prewarmPlayerBackdrop(for: currentCoverURL) }
+            }
             .onChange(of: coverColor.palette) { _, newPalette in
                 withAnimation(.easeInOut(duration: 0.6)) {
                     themeManager.coverPalette = newPalette
@@ -74,6 +78,7 @@ struct EchoApp: App {
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
+                    prewarmPlayerBackdrop(for: currentCoverURL)
                     themeManager.applyColorSchemePreference()
                     if !safeModeManager.shouldEnterSafeMode {
                         CloudSyncAutoSync.shared.syncIfConfigured(library: libraryStore)
@@ -159,6 +164,33 @@ struct EchoApp: App {
     }
 }
 
+struct PlayerTopToast: View {
+    let message: String
+    @ScaledMetric(relativeTo: .subheadline) private var inset: CGFloat = 18
+
+    init(message: String) {
+        self.message = message
+    }
+
+    static func visibleMessage(playerToast: String?, skipNotice: String?) -> String? {
+        playerToast ?? skipNotice
+    }
+
+    var body: some View {
+        Text(message)
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(.primary)
+            .lineLimit(3)
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, inset)
+            .padding(.vertical, 10)
+            .echoGlassCapsule(fallback: .regular)
+            .padding(.top, 8)
+            .padding(.horizontal, 16)
+            .allowsHitTesting(false)
+    }
+}
+
 private struct TabItemSpec {
     let index: Int
     let title: String
@@ -172,7 +204,7 @@ private struct MainTabView: View {
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var theme: ThemeManager
     @ObservedObject private var router = AppDeepLinkRouter.shared
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @AppStorage(EchoAppStorageKeys.onboardingCompleted) private var onboardingCompleted = false
     @AppStorage(EchoAppStorageKeys.hideHomeTab) private var hideHomeTab = false
@@ -196,11 +228,13 @@ private struct MainTabView: View {
     }
 
     var body: some View {
+        let notice = PlayerTopToast.visibleMessage(playerToast: player.playerToast, skipNotice: player.skipNotice)
         ZStack {
             GeometryReader { geometry in
-                let isWide = horizontalSizeClass == .regular || geometry.size.width > 700
-                if isWide {
-                    wideLayout
+                let metrics = AdaptiveLayoutMetrics(geometry, accessibilitySize: dynamicTypeSize.isAccessibilitySize)
+                if metrics.sidebarWidth > 0 {
+                    wideLayout(metrics)
+                        .environment(\.compactSidebar, metrics.iconsOnly)
                 } else {
                     compactLayout
                 }
@@ -215,21 +249,12 @@ private struct MainTabView: View {
             }
         }
         .overlay(alignment: .top) {
-            if let notice = player.playerToast ?? player.skipNotice {
-                Text(notice)
-                    .font(.subheadline.weight(.medium))
-                    .lineLimit(2)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .background(.regularMaterial, in: Capsule())
-                    .padding(.top, 8)
-                    .padding(.horizontal, 16)
-                    .allowsHitTesting(false)
+            if let notice {
+                PlayerTopToast(message: notice)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
-        .animation(.easeInOut(duration: 0.2), value: player.playerToast ?? player.skipNotice)
+        .animation(.easeInOut(duration: 0.2), value: notice)
         .environment(\.playSelection, PlaySelection(expand: expand))
         .onChange(of: selectedTab) { _, newTab in
             if hideHomeTab && newTab == 0 {
@@ -252,15 +277,11 @@ private struct MainTabView: View {
             }
         }
         .onAppear {
-            if hideHomeTab && selectedTab == 0 {
-                selectedTab = 1
-            }
+            selectedTab = AdaptiveLayoutMetrics.visibleSelection(selectedTab, hideHome: hideHomeTab)
             consumePendingShortcut()
         }
         .onChange(of: hideHomeTab) { _, hidden in
-            if hidden && selectedTab == 0 {
-                selectedTab = 1
-            }
+            selectedTab = AdaptiveLayoutMetrics.visibleSelection(selectedTab, hideHome: hidden)
         }
         .onChange(of: router.pendingShortcut) { _, _ in
             consumePendingShortcut()
@@ -406,9 +427,9 @@ private struct MainTabView: View {
             }
     }
 
-    private var wideLayout: some View {
+    private func wideLayout(_ metrics: AdaptiveLayoutMetrics) -> some View {
         HStack(spacing: 0) {
-            sidebar
+            sidebar(metrics)
             Divider()
             tabContent
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -416,7 +437,7 @@ private struct MainTabView: View {
                     if player.currentSong != nil {
                         miniPlayer()
                             .frame(maxWidth: 560)
-                            .padding(.bottom, 10)
+                            .padding(.bottom, metrics.iconsOnly ? 2 : 10)
                     }
                 }
         }
@@ -433,48 +454,56 @@ private struct MainTabView: View {
         }
     }
 
-    private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Echo")
-                .font(.title2.weight(.bold))
-                .padding(.horizontal, 16)
-                .padding(.top, 16)
-                .padding(.bottom, 8)
-
-            ForEach(visibleTabs, id: \.index) { item in
-                let active = selectedTab == item.index
-                Button {
-                    withAnimation(.easeOut(duration: 0.2)) {
-                        selectedTab = item.index
-                    }
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: active ? item.activeIcon : item.icon)
-                            .font(.body.weight(active ? .semibold : .regular))
-                            .frame(width: 24)
-                        Text(item.title)
-                            .font(.body.weight(active ? .semibold : .regular))
-                        Spacer()
-                    }
-                    .foregroundStyle(active ? theme.accentColor : .primary)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .background {
-                        if active {
-                            Capsule()
-                                .fill(Color(.secondarySystemFill))
-                        }
-                    }
-                    .contentShape(Capsule())
+    private func sidebar(_ metrics: AdaptiveLayoutMetrics) -> some View {
+        let compact = metrics.iconsOnly
+        return ScrollView(showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 8) {
+                if !compact {
+                    Text("Echo")
+                        .font(.title2.weight(.bold))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
                 }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(active ? .isSelected : [])
-            }
 
-            Spacer()
+                ForEach(visibleTabs, id: \.index) { item in
+                    let active = selectedTab == item.index
+                    Button {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            selectedTab = item.index
+                        }
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: active ? item.activeIcon : item.icon)
+                                .font(.body.weight(active ? .semibold : .regular))
+                                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                                .frame(width: 28)
+                            if !compact {
+                                Text(item.title)
+                                    .font(.body.weight(active ? .semibold : .regular))
+                                Spacer(minLength: 0)
+                            }
+                        }
+                        .foregroundStyle(active ? theme.accentColor : .primary)
+                        .padding(.horizontal, compact ? 0 : 14)
+                        .padding(.vertical, compact ? 0 : 10)
+                        .frame(maxWidth: .infinity, minHeight: AdaptiveLayoutMetrics.minimumTarget)
+                        .background {
+                            if active {
+                                Capsule().fill(Color(.secondarySystemFill))
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(item.title)
+                    .accessibilityAddTraits(active ? .isSelected : [])
+                }
+            }
+            .padding(.horizontal, compact ? 8 : 12)
+            .padding(.vertical, 8)
         }
-        .padding(.horizontal, 12)
-        .frame(width: 220)
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(width: metrics.sidebarWidth)
         .background(EchoSurfaceTokens.level1.ignoresSafeArea())
     }
 }

@@ -2,6 +2,7 @@ import SwiftUI
 
 @MainActor
 struct DiscoverView: View {
+    @Environment(\.compactSidebar) private var compactSidebar
     @EnvironmentObject private var library: LibraryStore
     @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
@@ -52,7 +53,7 @@ struct DiscoverView: View {
                 refresh += 1
             }
             .navigationTitle("首页")
-            .navigationBarTitleDisplayMode(.large)
+            .navigationBarTitleDisplayMode(compactSidebar ? .inline : .large)
             .navigationDestination(isPresented: $navigateToAccounts) {
                 PlatformAccountsView()
             }

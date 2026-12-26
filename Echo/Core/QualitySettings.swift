@@ -10,6 +10,8 @@ final class NetworkPathObserver: ObservableObject {
     @Published private(set) var isOnWifi: Bool = false
     @Published private(set) var isConnected: Bool = true
 
+    /// An empty snapshot is distinct from a monitor that hasn't started yet.
+    private(set) var lanInterfaces: [(name: String, type: String)]?
     private let monitor = NWPathMonitor()
     private let queue = DispatchQueue(label: "echo.network.path.observer")
 
@@ -20,6 +22,10 @@ final class NetworkPathObserver: ObservableObject {
             let onWifi = connected && path.usesInterfaceType(.wifi)
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                let lan = path.availableInterfaces.filter { $0.type == .wifi || $0.type == .wiredEthernet }
+                self.lanInterfaces = lan.sorted {
+                    path.usesInterfaceType($0.type) && !path.usesInterfaceType($1.type)
+                }.map { ($0.name, $0.type == .wifi ? "Wi-Fi" : "Ethernet") }
                 if self.isConnected != connected {
                     self.isConnected = connected
                 }

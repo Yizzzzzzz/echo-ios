@@ -3,6 +3,17 @@ import QuartzCore
 import SwiftUI
 import UIKit
 
+/// 紧凑布局只改变留白，原文和副歌词始终使用歌词页设置。
+struct LyricsTypography: Equatable {
+    let primary: CGFloat
+    let secondary: CGFloat
+
+    init(page: Double, translation: Double) {
+        primary = max(20, CGFloat(page))
+        secondary = max(13, CGFloat(translation))
+    }
+}
+
 @MainActor
 struct LyricsView: View {
     var embedded: Bool = false
@@ -16,6 +27,7 @@ struct LyricsView: View {
     var showsHeader = true
     var showsBottom = true
     var isActive = true
+    var onImmersiveBlankTap: (() -> Void)? = nil
     var onReturnDragChanged: ((CGFloat) -> Void)? = nil
     var onReturnDragEnded: ((CGFloat, CGFloat) -> Void)? = nil
     var selectLinesRequest: Int = 0
@@ -56,10 +68,12 @@ struct LyricsView: View {
     @State private var isManualScrolling = false
     @State private var manualHoldIndex: Int?
     @State private var manualScrollGraceTask: Task<Void, Never>?
+    @State private var lastSelectionHaptic: TimeInterval?
     @State private var suppressLineTapUntil = Date.distantPast
     @State private var isSelectingLines = false
     @State private var selectedLineIds = Set<Int>()
     @State private var showShareSheet = false
+    @State private var subtitleSong: Song?
     @State private var showEditorSheet = false
     @State private var showQuickPreferences = false
     @State private var showLocalTimerSheet = false
@@ -75,14 +89,18 @@ struct LyricsView: View {
         player.lyrics.filter { selectedLineIds.contains($0.id) }
     }
 
-    private var effectiveFontSize: CGFloat {
-        let base = max(20, CGFloat(pageFontSize))
-        return isCompact ? max(18, base - 3) : base
+    private var typography: LyricsTypography {
+        LyricsTypography(page: pageFontSize, translation: translationFontSize)
     }
 
-    private var effectiveTranslationSize: CGFloat {
-        let base = max(13, CGFloat(translationFontSize))
-        return isCompact ? max(12, base - 1) : base
+    // 仅空歌词页和列表首尾留白响应退出，行间距留给滚动。
+    @ViewBuilder private var immersiveBlank: some View {
+        if let onImmersiveBlankTap {
+            Color.clear.contentShape(Rectangle()).onTapGesture {
+                if !isManualScrolling && !isManualDragging { onImmersiveBlankTap() }
+            }
+            .accessibilityHidden(true)
+        }
     }
 
     private func handleBack() {
@@ -140,6 +158,7 @@ struct LyricsView: View {
                     Group {
                         if player.lyrics.isEmpty {
                             emptyLyricsView
+                                .background { immersiveBlank }
                         } else {
                             linesList
                         }
@@ -155,7 +174,13 @@ struct LyricsView: View {
                     if showsBottom || isSelectingLines {
                         Group {
                             if isSelectingLines {
-                                selectionBar
+                                if showsHeader {
+                                    selectionBar
+                                } else {
+                                    selectionBar
+                                        .labelStyle(.iconOnly)
+                                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                                }
                             } else {
                                 bottomSection
                             }
@@ -199,6 +224,7 @@ struct LyricsView: View {
         }
         .onChange(of: player.lyrics) { _, _ in
             // 换源后行号会复用，不能把旧选择应用到新歌词。
+            clearManualScrollState()
             isSelectingLines = false
             selectedLineIds.removeAll()
         }
@@ -212,13 +238,13 @@ struct LyricsView: View {
         .onChange(of: isSelectingLines) { _, selecting in
             onSelectingLinesChange?(selecting)
         }
-        .onChange(of: showsHeader) { _, shows in
-            // 横屏没有选行栏，旋转过去时退出选行，避免卡在选行状态。
-            if !shows {
+        .onChange(of: onImmersiveBlankTap != nil) { _, immersive in
+            if immersive {
                 isSelectingLines = false
                 selectedLineIds.removeAll()
             }
         }
+        .sheet(item: $subtitleSong) { BiliSubtitlePicker(song: $0) }
         .sheet(isPresented: $showEditorSheet) { LyricsEditorSheet() }
         .sheet(isPresented: $showLocalTimerSheet) { SleepTimerSheet() }
         .sheet(isPresented: $showLocalQueueSheet) { PlayQueueSheet() }
@@ -593,6 +619,7 @@ struct LyricsView: View {
                     userInitiated: true
                 )
             },
+            onShowBiliSubtitles: song?.isBiliSubtitleEligible == true ? { subtitleSong = song } : nil,
             onShowLyricPreferences: { showQuickPreferences = true },
             onStartSelectingLines: {
                 guard !player.lyrics.isEmpty else {
@@ -656,7 +683,7 @@ struct LyricsView: View {
             let viewportHeight = listGeo.size.height
             let lineSpacing: CGFloat = isCompact ? 18 : 24
             // 行间距只在相邻行之间，首尾外侧没有；计入会使首尾留白不足无法居中。
-            let estimatedLineHeight = effectiveFontSize * 1.25 + 8
+            let estimatedLineHeight = typography.primary * 1.25 + 8
             let centerPadding = max(0, (viewportHeight - estimatedLineHeight) / 2)
             let clearText = isManualScrolling || manualHoldIndex != nil
 
@@ -670,8 +697,8 @@ struct LyricsView: View {
                                 selected: selectedLineIds.contains(line.id),
                                 isSelectingLines: isSelectingLines,
                                 displayMode: displayMode,
-                                fontSize: effectiveFontSize,
-                                translationFontSize: effectiveTranslationSize,
+                                fontSize: typography.primary,
+                                translationFontSize: typography.secondary,
                                 inactiveBlurEnabled: inactiveBlurEnabled,
                                 inactiveBlurRadius: inactiveBlurRadius,
                                 clearText: clearText,
@@ -683,6 +710,8 @@ struct LyricsView: View {
                         }
                     }
                     .padding(.vertical, centerPadding)
+                    .background(alignment: .top) { immersiveBlank.frame(height: centerPadding) }
+                    .background(alignment: .bottom) { immersiveBlank.frame(height: centerPadding) }
                 }
                 .frame(width: listGeo.size.width, height: viewportHeight)
                 .simultaneousGesture(manualScrollGesture)
@@ -695,6 +724,7 @@ struct LyricsView: View {
                 )
                 .background {
                     LyricsAutoScrollLeaf(
+                        isSubtitle: player.lyricSourceKey == .bilibili,
                         proxy: proxy,
                         isActive: isActive,
                         isSelectingLines: isSelectingLines,
@@ -835,6 +865,7 @@ struct LyricsView: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
+                        .frame(minWidth: 44, minHeight: 44)
                         .background(Color.white.opacity(0.16), in: Capsule(style: .continuous))
                 }
                 .buttonStyle(.plain)
@@ -853,6 +884,7 @@ struct LyricsView: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
+                    .frame(minWidth: showsHeader ? nil : 44, minHeight: showsHeader ? nil : 44)
                     .background(Color.white.opacity(0.16), in: Capsule(style: .continuous))
                     .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
             }
@@ -871,6 +903,7 @@ struct LyricsView: View {
                     .foregroundStyle(theme.onAccentColor)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
+                    .frame(minWidth: showsHeader ? nil : 44, minHeight: showsHeader ? nil : 44)
                     .background(theme.accentColor, in: Capsule(style: .continuous))
                     .shadow(color: theme.accentColor.opacity(0.36), radius: 8, y: 3)
             }
@@ -879,7 +912,7 @@ struct LyricsView: View {
             .opacity(selectedLineIds.isEmpty ? 0.45 : 1.0)
             .disabled(selectedLineIds.isEmpty)
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, showsHeader ? 14 : 6)
         .padding(.vertical, 10)
         .playerDarkLiquidGlassCapsule(interactive: false)
     }
@@ -894,7 +927,9 @@ struct LyricsView: View {
     }
 
     private func triggerSelectionHaptic() {
-        guard hapticsEnabled else { return }
+        let now = CACurrentMediaTime()
+        guard hapticsEnabled, LyricScrollPolicy.shouldVibrate(after: lastSelectionHaptic, now: now) else { return }
+        lastSelectionHaptic = now
         let generator = UISelectionFeedbackGenerator()
         generator.selectionChanged()
     }
@@ -904,6 +939,7 @@ struct LyricsView: View {
 /// LyricsView 本体不读进度；结合手动滚动与 hold 状态按行变化恢复自动滚动。
 @MainActor
 private struct LyricsAutoScrollLeaf: View {
+    let isSubtitle: Bool
     let proxy: ScrollViewProxy
     let isActive: Bool
     let isSelectingLines: Bool
@@ -914,12 +950,14 @@ private struct LyricsAutoScrollLeaf: View {
     let onLineChange: () -> Void
     @EnvironmentObject private var progress: PlaybackProgress
     @State private var hasPerformedInitialScroll = false
+    @State private var policy = LyricScrollPolicy()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Color.clear
             .frame(width: 0, height: 0)
             .onChange(of: isActive) { _, active in
-                if active {
+                if active, !isSelectingLines, !isReturning, !isManualScrolling, manualHoldIndex == nil {
                     hasPerformedInitialScroll = true
                     withAnimation(nil) {
                         proxy.scrollTo(progress.currentLyricIndex ?? 0, anchor: .center)
@@ -928,27 +966,24 @@ private struct LyricsAutoScrollLeaf: View {
             }
             .onChange(of: progress.currentLyricIndex, initial: true) { oldIndex, newIndex in
                 if !hasPerformedInitialScroll {
-                    guard isActive, !isSelectingLines, !isReturning, !isManualScrolling else { return }
+                    guard isActive, !isSelectingLines, !isReturning,
+                          LyricScrollPolicy.shouldFollow(index: newIndex, scrolling: isManualScrolling,
+                                                        hold: manualHoldIndex) else { return }
+                    if manualHoldIndex != nil { onClearManualHold() }
                     hasPerformedInitialScroll = true
                     withAnimation(nil) {
                         proxy.scrollTo(newIndex ?? 0, anchor: .center)
                     }
                     return
                 }
-                guard oldIndex != newIndex else { return }
+                guard oldIndex != newIndex, !isSubtitle || newIndex != nil else { return }
                 guard isActive, !isSelectingLines, !isReturning else { return }
-                if oldIndex != nil {
-                    onLineChange()
-                }
-                guard !isManualScrolling else { return }
-                let currentIndex = newIndex ?? -1
-                if let holdIndex = manualHoldIndex {
-                    if holdIndex == currentIndex {
-                        return
-                    }
-                    onClearManualHold()
-                }
-                withAnimation(.easeInOut(duration: 0.28)) {
+                guard LyricScrollPolicy.shouldFollow(index: newIndex, scrolling: isManualScrolling,
+                                                      hold: manualHoldIndex) else { return }
+                if manualHoldIndex != nil { onClearManualHold() }
+                let change = policy.transition(from: oldIndex, to: newIndex, now: CACurrentMediaTime())
+                if change.haptic { onLineChange() }
+                withAnimation(reduceMotion || change.duration == 0 ? nil : .easeOut(duration: change.duration)) {
                     proxy.scrollTo(newIndex ?? 0, anchor: .center)
                 }
             }
@@ -957,7 +992,9 @@ private struct LyricsAutoScrollLeaf: View {
                 let currentIndex = progress.currentLyricIndex ?? -1
                 guard let holdIndex = manualHoldIndex, holdIndex != currentIndex else { return }
                 onClearManualHold()
-                withAnimation(.easeInOut(duration: 0.28)) {
+                guard !isSubtitle || progress.currentLyricIndex != nil else { return }
+                let jump = abs(holdIndex - currentIndex) > 1
+                withAnimation(reduceMotion || jump ? nil : .easeOut(duration: 0.20)) {
                     proxy.scrollTo(progress.currentLyricIndex ?? 0, anchor: .center)
                 }
             }
@@ -1126,8 +1163,7 @@ private struct LyricLineRow: View, Equatable {
 
 // MARK: - Current Line Sweep Rendering
 
-/// 当前行扫光叶容器：歌词页内扫光的唯一 currentTime 读取点（观察 progress），
-/// 只把值参数传给扫光视图。
+/// 仅当前行读取统一时钟。
 @MainActor
 private struct CurrentLineSweepLeaf: View {
     let line: LyricLine
@@ -1149,13 +1185,10 @@ private struct CurrentLineSweepLeaf: View {
             fontSize: fontSize,
             animationEnabled: animationEnabled,
             isPlaying: player.isPlaying,
-            // Renderer plays at 1x while casting; sweep must not run at
-            // the local playback rate.
-            playbackRate: player.displayPlaybackRate,
-            reportedTime: progress.currentTime,
+            clock: player.lyricClock,
+            sampledTime: player.lyricClock.time(),
             duration: progress.duration,
-            lyricOffset: player.lyricOffset,
-            songID: player.currentSong?.id
+            lyricOffset: player.lyricOffset
         )
     }
 }
@@ -1171,19 +1204,13 @@ private struct SweepingLyricLineView: View {
     let fontSize: CGFloat
     let animationEnabled: Bool
     let isPlaying: Bool
-    let playbackRate: Double
-    /// player 上报的 currentTime（2Hz），仅作锚点校准，不驱动逐帧渲染。
-    let reportedTime: Double
+    let clock: LyricPlaybackClock
+    let sampledTime: Double
     let duration: Double
     let lyricOffset: Double
-    let songID: String?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
-
-    @State private var anchorPlayerTime: Double = 0
-    @State private var anchorWallTime: Double = CACurrentMediaTime()
-    @State private var anchorRate: Double = 1.0
 
     private var animating: Bool {
         animationEnabled && isPlaying && !reduceMotion && scenePhase == .active
@@ -1205,55 +1232,15 @@ private struct SweepingLyricLineView: View {
                 feather: feather
             )
         }
-        .onAppear {
-            reanchor(to: reportedTime)
-        }
-        .onChange(of: reportedTime) { _, newTime in
-            if !isPlaying {
-                reanchor(to: newTime)
-                return
-            }
-            let predicted = anchorPlayerTime + (CACurrentMediaTime() - anchorWallTime) * anchorRate
-            if abs(predicted - newTime) > 0.22 {
-                reanchor(to: newTime)
-            }
-        }
-        .onChange(of: isPlaying) { _, _ in
-            reanchor(to: reportedTime)
-        }
-        .onChange(of: playbackRate) { _, _ in
-            reanchor(to: reportedTime)
-        }
-        .onChange(of: songID) { _, _ in
-            reanchor(to: reportedTime)
-        }
-        .onChange(of: lyricOffset) { _, _ in
-            // setLyricOffset / refreshLyricOffset 已同步将 reportedTime 刷到实时播放时间，
-            // 直接使用新时间 reanchor，避免回跳到陈旧 2Hz 时间。
-            reanchor(to: reportedTime)
-        }
-    }
-
-    private func reanchor(to time: Double) {
-        anchorPlayerTime = time
-        anchorWallTime = CACurrentMediaTime()
-        anchorRate = playbackRate
     }
 
     private func revealedUTF16Units() -> Double {
-        var t: Double
-        if animating {
-            t = anchorPlayerTime + (CACurrentMediaTime() - anchorWallTime) * anchorRate
-            t = min(t, reportedTime + 0.6)
-        } else {
-            t = reportedTime
-        }
         return LyricSweepCalculator.revealedUTF16Units(
             line: line,
             nextLineTime: nextLineTime,
             displayText: displayText,
             useWordTimings: useWordTimings,
-            playbackTime: t,
+            playbackTime: animating ? clock.time() : sampledTime,
             duration: duration,
             lyricOffset: lyricOffset
         )
@@ -1276,7 +1263,7 @@ enum LyricSweepCalculator {
             t = min(t, duration)
         }
 
-        let lyricTime = t - lyricOffset
+        let lyricTime = LyricTimeline.lyricTime(at: t, offset: lyricOffset)
         if useWordTimings && !line.words.isEmpty {
             var revealed: Double = 0
             for word in line.words {

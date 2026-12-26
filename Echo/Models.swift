@@ -42,7 +42,7 @@ enum Platform: String, CaseIterable, Codable, Identifiable {
 }
 
 struct Song: Identifiable, Codable, Equatable, Hashable {
-    var id: String { "\(platform.rawValue):\(platformId)" }
+    var id: String { "\(platform.rawValue):\(platform == .bilibili ? biliPartKey : platformId)" }
     let platform: Platform
     let platformId: String
     let title: String

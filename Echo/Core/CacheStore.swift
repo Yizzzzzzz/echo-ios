@@ -73,6 +73,7 @@ struct CacheEntry: Codable, Equatable, Sendable {
 /// resolved from different platforms shares one cache entry.
 enum AudioCacheKey {
     static func identityKey(for song: Song) -> String {
+        if song.platform == .bilibili { return song.id }
         let title = normalize(song.title)
         let artist = normalize(song.artist)
         guard !title.isEmpty, !artist.isEmpty else {

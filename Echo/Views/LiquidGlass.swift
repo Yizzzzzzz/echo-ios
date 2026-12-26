@@ -89,15 +89,38 @@ struct EchoGlassContainer<Content: View>: View {
     }
 }
 
+enum EchoGlassSurface: Equatable {
+    case liquidGlass, material, solid
+
+    static func resolve(reduceTransparency: Bool, supportsLiquidGlass: Bool) -> Self {
+        if reduceTransparency { return .solid }
+        return supportsLiquidGlass ? .liquidGlass : .material
+    }
+
+    static var supportsLiquidGlass: Bool {
+        #if compiler(>=6.2)
+        if #available(iOS 26, *) { return true }
+        #endif
+        return false
+    }
+}
+
 struct EchoGlassModifier: ViewModifier {
     let cornerRadius: CGFloat
     let isCapsule: Bool
+    var capsuleFallback: Material = .ultraThin
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        if !reduceTransparency {
+        switch EchoGlassSurface.resolve(reduceTransparency: reduceTransparency,
+                                        supportsLiquidGlass: EchoGlassSurface.supportsLiquidGlass) {
+        case .solid:
+            solidFallback(content)
+        case .material:
+            blurFallback(content)
+        case .liquidGlass:
             #if compiler(>=6.2)
             if #available(iOS 26, *) {
                 if isCapsule {
@@ -118,8 +141,6 @@ struct EchoGlassModifier: ViewModifier {
             #else
             blurFallback(content)
             #endif
-        } else {
-            solidFallback(content)
         }
     }
 
@@ -127,7 +148,7 @@ struct EchoGlassModifier: ViewModifier {
     private func blurFallback(_ content: Content) -> some View {
         if isCapsule {
             content
-                .background(.ultraThinMaterial, in: Capsule())
+                .background(capsuleFallback, in: Capsule())
                 .echoAccessibilityStroke(in: Capsule(), darkGlassHighlight: true)
         } else {
             content
@@ -380,8 +401,8 @@ extension View {
         modifier(EchoGlassModifier(cornerRadius: cornerRadius, isCapsule: false))
     }
 
-    func echoGlassCapsule() -> some View {
-        modifier(EchoGlassModifier(cornerRadius: 0, isCapsule: true))
+    func echoGlassCapsule(fallback: Material = .ultraThin) -> some View {
+        modifier(EchoGlassModifier(cornerRadius: 0, isCapsule: true, capsuleFallback: fallback))
     }
 
     func echoInteractiveGlassCapsule() -> some View {

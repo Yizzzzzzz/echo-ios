@@ -10,9 +10,12 @@ struct DlnaCastView: View {
     @ObservedObject private var manager = DlnaCastManager.shared
 
     @State private var showManualAdd = false
+    @FocusState private var manualInputFocused: Bool
     @State private var manualInput = ""
+    @State private var editingDevice: DlnaSavedDevice?
     @State private var manualError: String?
     @State private var isAddingManual = false
+    @State private var manualTask: Task<Void, Never>?
     @State private var seekValue: Double = 0
     @State private var isSeeking = false
     @State private var volumeValue: Double = 50
@@ -32,23 +35,21 @@ struct DlnaCastView: View {
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(12)
-                            .background(EchoSurfaceTokens.level1,
-                                        in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .background(PlayerSheetCard().clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous)))
                     }
-                    Text("投屏走局域网原样转发，不转码，音质和本机播放一致。手机需要和电视/音箱连同一个 Wi-Fi；投屏期间 Echo 会在后台保持转发，请不要划掉 App。自动搜索受系统组播权限限制（侧载安装拿不到这个权限），搜不到不代表设备不支持——手动添加 IP 更可靠。")
+                    Text("投屏走局域网原样转发，不转码，音质和本机播放一致。手机需要和电视/音箱连同一个 Wi-Fi；投屏期间 Echo 会在后台保持转发，请不要划掉 App。自动搜索需要本地网络授权和组播能力。组播能力取决于安装包的实际签名和描述文件。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
                 .padding(16)
             }
-            .background(EchoSurfaceTokens.level0.ignoresSafeArea())
             .navigationTitle("DLNA 投屏")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
+                ToolbarItem(placement: .topBarTrailing) {
                     Button("完成") { dismiss() }
                 }
-                ToolbarItem(placement: .primaryAction) {
+                ToolbarItem(placement: .topBarLeading) {
                     Button {
                         manager.scan()
                     } label: {
@@ -58,23 +59,25 @@ struct DlnaCastView: View {
                             Image(systemName: "arrow.clockwise")
                         }
                     }
-                    .disabled(manager.isScanning)
                     .accessibilityLabel("重新搜索设备")
                 }
             }
             .onAppear {
                 manager.attach(player: player)
-                if manager.devices.isEmpty && !manager.isScanning {
+                if !manager.isScanning {
                     manager.scan()
                 }
                 if let volume = manager.volume { volumeValue = Double(volume) }
+            }
+            .onDisappear { manualTask?.cancel() }
+            .onChange(of: manager.discoveryLimited, initial: true) { _, limited in
+                if limited { showManualAdd = true }
             }
             .onChange(of: manager.volume) { _, newValue in
                 if let newValue, !isAdjustingVolume { volumeValue = Double(newValue) }
             }
         }
-        .echoPresentedSemanticReset()
-        .presentationDetents([.medium, .large])
+        .playerSheet(expand: manualInputFocused)
     }
 
     // MARK: Casting controls
@@ -177,8 +180,7 @@ struct DlnaCastView: View {
             }
         }
         .padding(16)
-        .background(EchoSurfaceTokens.level1,
-                    in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background(PlayerSheetCard().clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous)))
     }
 
     // MARK: Device list
@@ -190,8 +192,7 @@ struct DlnaCastView: View {
                 Text("投屏设备").font(.headline)
                 Spacer()
                 Button {
-                    manualError = nil
-                    showManualAdd = true
+                    editAddress(nil)
                 } label: {
                     Label("手动添加", systemImage: "plus")
                         .font(.subheadline)
@@ -212,23 +213,45 @@ struct DlnaCastView: View {
                 .padding(.vertical, 8)
             }
 
-            if manager.devices.isEmpty && !manager.isScanning {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("没有发现设备").font(.subheadline.weight(.medium))
-                    Text("确认电视/音箱已开机并开启 DLNA，和手机在同一个 Wi-Fi 下，然后点右上角重新搜索。自动搜索受系统组播权限限制，搜不到时请用「手动添加」输入设备 IP（更可靠），并确认「设置 > 隐私与安全性 > 本地网络」已允许 Echo。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(14)
-                .background(EchoSurfaceTokens.level1,
-                            in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            if let message = manager.discoveryMessage {
+                Text(message).font(.footnote).foregroundStyle(.secondary)
             }
 
             ForEach(manager.devices) { device in
-                deviceRow(device)
+                HStack {
+                    deviceRow(device)
+                    if let saved = manager.savedDevices.first(where: { $0.id == device.id }) {
+                        savedMenu(saved)
+                    }
+                }
+            }
+            ForEach(manager.savedDevices) { saved in
+                if !manager.devices.contains(where: { $0.id == saved.id }) {
+                    HStack {
+                        Text(saved.name).lineLimit(1)
+                        Spacer()
+                        Text(manager.isScanning ? "正在验证" : "未验证").foregroundStyle(.secondary)
+                        savedMenu(saved)
+                    }
+                    .font(.footnote)
+                }
             }
         }
+    }
+
+    private func savedMenu(_ saved: DlnaSavedDevice) -> some View {
+        Menu {
+            Button("重新连接") { Task { await manager.reconnect(saved) } }
+            Button("修改地址") { editAddress(saved) }
+            Button("移除", role: .destructive) {
+                if editingDevice == saved { editAddress(nil) }
+                manager.removeManualDevice(saved)
+            }
+        } label: {
+            Label("已保存设备", systemImage: "ellipsis.circle").labelStyle(.iconOnly)
+                .frame(width: 40, height: 44)
+        }
+        .disabled(isAddingManual)
     }
 
     @ViewBuilder
@@ -271,20 +294,18 @@ struct DlnaCastView: View {
                 }
             }
             .padding(14)
-            .background(EchoSurfaceTokens.level1,
-                        in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .background(PlayerSheetCard().clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous)))
             .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
         .buttonStyle(.plain)
-        .contextMenu {
-            if device.isManual {
-                Button(role: .destructive) {
-                    manager.removeManualDevice(device)
-                } label: {
-                    Label("删除手动设备", systemImage: "trash")
-                }
-            }
-        }
+    }
+
+    private func editAddress(_ saved: DlnaSavedDevice?) {
+        guard !isAddingManual else { return }
+        editingDevice = saved
+        manualInput = saved?.location.absoluteString ?? ""
+        manualError = nil
+        showManualAdd = true
     }
 
     /// Inline manual-add form: failures show here instead of re-presenting
@@ -292,25 +313,29 @@ struct DlnaCastView: View {
     @ViewBuilder
     private var manualAddSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("手动添加设备").font(.subheadline.weight(.medium))
-            Text("输入电视/音箱的局域网 IP（也支持 IP:端口或完整描述地址）。手动添加走单播，不受组播权限限制。")
+            Text(editingDevice == nil ? "手动添加设备" : "修改设备地址").font(.subheadline.weight(.medium))
+            Text("输入 IP、IP:端口或完整 HTTP(S) 描述地址。设备需可达并支持 DLNA 单播或描述文件访问。验证成功后保存在本机。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
             HStack(spacing: 10) {
                 TextField("设备 IP，如 192.168.1.20", text: $manualInput)
-                    .keyboardType(.numbersAndPunctuation)
+                    .disabled(isAddingManual)
+                    .focused($manualInputFocused)
+                    .keyboardType(.URL)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 9)
                     .background(EchoSurfaceTokens.level2, in: Capsule())
-                Button("添加") { addManual() }
+                Button(editingDevice == nil ? "添加" : "保存") { addManual() }
                     .font(.subheadline.weight(.medium))
                     .disabled(manualInput.trimmingCharacters(in: .whitespaces).isEmpty || isAddingManual)
                 Button("取消") {
+                    editingDevice = nil
                     showManualAdd = false
                     manualError = nil
                 }
+                .disabled(isAddingManual)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
             }
@@ -330,24 +355,30 @@ struct DlnaCastView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
-        .background(EchoSurfaceTokens.level1,
-                    in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(PlayerSheetCard().clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous)))
     }
 
     private func addManual() {
         let input = manualInput
         isAddingManual = true
         manualError = nil
-        Task {
+        let editing = editingDevice
+        manualTask = Task {
+            defer {
+                isAddingManual = false
+                manualTask = nil
+            }
             do {
-                try await manager.addManualDevice(input: input)
+                try await manager.addManualDevice(input: input, replacing: editing)
+                editingDevice = nil
                 manualInput = ""
                 showManualAdd = false
+            } catch is CancellationError {
+                return
             } catch {
                 // Stay inline with the error; the typed IP is kept for fixing.
                 manualError = (error as? LocalizedError)?.errorDescription ?? "添加失败，请检查 IP 后重试。"
             }
-            isAddingManual = false
         }
     }
 

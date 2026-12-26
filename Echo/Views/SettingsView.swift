@@ -4,7 +4,7 @@ struct SettingsEntrySpec: Identifiable, Equatable {
     static let autoSkipKeywords = ["自动跳过", "播放失败时自动跳过", "播放时自动跳过不喜欢"]
     static let playerPage = SettingsEntrySpec(
         "播放页", icon: "play.square",
-        keywords: ["常亮", "工具栏", "按钮大小"] + autoSkipKeywords
+        keywords: ["常亮", "工具栏", "按钮大小", "模糊封面", "模糊强度", "压暗程度", "动态背景", "音频律动"] + autoSkipKeywords
     )
 
     let id: String
@@ -62,7 +62,7 @@ struct SettingsView: View {
             ]),
             SettingsSectionSpec(id: "appearance", title: "外观", items: [
                 SettingsEntrySpec("主题设置", icon: "paintpalette", keywords: ["外观", "深色", "浅色", "种子色", "颜色", "封面取色", "配色"]),
-                SettingsEntrySpec("背景", icon: "photo", keywords: ["壁纸", "背景图", "模糊", "封面背景", "动态背景"]),
+                SettingsEntrySpec("背景", icon: "photo", keywords: ["壁纸", "背景图", "模糊", "封面背景"]),
                 SettingsEntrySpec("首页与启动", icon: "house", keywords: ["启动页", "首页分组", "引导"])
             ]),
             SettingsSectionSpec(id: "storage", title: "存储与数据", items: [

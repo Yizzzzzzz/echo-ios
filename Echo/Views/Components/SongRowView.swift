@@ -242,6 +242,7 @@ struct PlaylistInsertPreviewSheet: View {
                 if library.playlists.isEmpty {
                     Text("暂无本地歌单，请先在「我的」中新建歌单。")
                         .foregroundStyle(.secondary)
+                        .listRowBackground(PlayerSheetCard())
                 } else {
                     Section("目标歌单") {
                         Picker("选择歌单", selection: Binding(
@@ -253,6 +254,7 @@ struct PlaylistInsertPreviewSheet: View {
                             }
                         }
                     }
+                    .listRowBackground(PlayerSheetCard())
 
                     Section("加入位置") {
                         Picker("位置", selection: $position) {
@@ -263,6 +265,7 @@ struct PlaylistInsertPreviewSheet: View {
                         .pickerStyle(.inline)
                         .labelsHidden()
                     }
+                    .listRowBackground(PlayerSheetCard())
 
                     if let list = selectedPlaylist {
                         Section("加入预览") {
@@ -294,6 +297,7 @@ struct PlaylistInsertPreviewSheet: View {
                                 .padding(.vertical, 4)
                             }
                         }
+                        .listRowBackground(PlayerSheetCard())
                     }
                 }
             }
@@ -319,7 +323,7 @@ struct PlaylistInsertPreviewSheet: View {
                 }
             }
         }
-        .echoPresentedSemanticReset()
+        .playerSheet()
     }
 }
 

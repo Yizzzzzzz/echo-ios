@@ -1,5 +1,6 @@
 import Combine
 import CoreImage
+import OSLog
 import Foundation
 import SwiftUI
 import UIKit
@@ -151,9 +152,7 @@ final class PlayerBackdropImageCache: @unchecked Sendable {
 
     private func cacheKey(url: URL, blurAmount: Double, darken: Double) -> String {
         let effectiveBlur = url.isFileURL ? min(64, blurAmount) : blurAmount
-        let blurBucket = Int((effectiveBlur / 5).rounded()) * 5
-        let darkenBucket = Int((darken * 20).rounded()) * 5
-        return "\(url.absoluteString)|b\(blurBucket)|d\(darkenBucket)"
+        return "\(url.absoluteString)|b\(effectiveBlur)|d\(darken)"
     }
 
     func memoryImage(for url: URL, blurAmount: Double, darken: Double) -> UIImage? {
@@ -186,9 +185,12 @@ final class PlayerBackdropImageCache: @unchecked Sendable {
                         self.inflight.removeValue(forKey: key)
                     }
                 }
+                let logger = Logger(subsystem: "com.kangkang.echo", category: "PlayerBackdrop")
                 guard let source = await CoverImageCache.shared.image(for: url), !Task.isCancelled else {
+                    logger.debug("cover unavailable")
                     return nil
                 }
+                logger.debug("cover ready")
                 let rendered: UIImage? = await withCheckedContinuation { continuation in
                     self.renderQueue.async {
                         let image = self.renderBlurredBackdrop(
@@ -232,27 +234,28 @@ final class PlayerBackdropImageCache: @unchecked Sendable {
         let downsampled = UIGraphicsImageRenderer(size: targetSize, format: format).image { _ in
             source.draw(in: CGRect(origin: .zero, size: targetSize))
         }
-        guard let cgSource = downsampled.cgImage else { return downsampled }
+        guard let cgSource = downsampled.cgImage else { return nil }
         let inputImage = CIImage(cgImage: cgSource)
         let effectiveStrength = isLocal ? min(64, blurAmount) : blurAmount
         // 映射到小图空间（~220px）的合理高斯模糊半径，视觉与原全屏模糊一致且开销极低。
         let radius = max(0, min(28, CGFloat(effectiveStrength) * 0.14))
 
         let outputCI: CIImage
-        if radius > 0.5,
-           let clampFilter = CIFilter(name: "CIAffineClamp"),
-           let blurFilter = CIFilter(name: "CIGaussianBlur") {
+        if radius > 0.5 {
+            guard let clampFilter = CIFilter(name: "CIAffineClamp"),
+                  let blurFilter = CIFilter(name: "CIGaussianBlur") else { return nil }
             clampFilter.setValue(inputImage, forKey: kCIInputImageKey)
             clampFilter.setValue(NSValue(cgAffineTransform: .identity), forKey: kCIInputTransformKey)
             blurFilter.setValue(clampFilter.outputImage ?? inputImage, forKey: kCIInputImageKey)
             blurFilter.setValue(radius, forKey: kCIInputRadiusKey)
-            outputCI = (blurFilter.outputImage ?? inputImage).cropped(to: inputImage.extent)
+            guard let blurred = blurFilter.outputImage else { return nil }
+            outputCI = blurred.cropped(to: inputImage.extent)
         } else {
             outputCI = inputImage
         }
 
         guard let blurredCG = ciContext.createCGImage(outputCI, from: inputImage.extent) else {
-            return downsampled
+            return nil
         }
         let blurredUI = UIImage(cgImage: blurredCG, scale: 1, orientation: .up)
         let clampedDarken = max(0, min(0.85, darken))

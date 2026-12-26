@@ -69,6 +69,24 @@ final class LibraryTests: XCTestCase {
     }
 
     @MainActor
+    func testPlaylistPreviewMatchesInsertionAndRejectsDuplicates() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = LibraryStore(directory: dir)
+        store.createPlaylist(name: "Target")
+        let id = try XCTUnwrap(store.playlists.first?.id)
+        let first = song(1), middle = song(2), last = song(3)
+        store.addSong(last, to: id, at: .end)
+        store.addSong(first, to: id, at: .beginning)
+        XCTAssertEqual(store.insertionIndex(for: id, position: .afterCurrentPlaying, currentPlayingSongId: first.id), 1)
+        XCTAssertEqual(store.insertionIndex(for: id, position: .afterCurrentPlaying, currentPlayingSongId: middle.id), 2)
+        store.addSong(middle, to: id, at: .afterCurrentPlaying, currentPlayingSongId: first.id)
+        store.addSong(middle, to: id, at: .beginning)
+        XCTAssertEqual(store.playlists.first?.songs, [first, middle, last])
+        XCTAssertEqual(LibraryStore(directory: dir).playlists.first?.songs, [first, middle, last])
+    }
+
+    @MainActor
     func testLegacyLoadHistoryMovesAndRestore() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

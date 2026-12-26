@@ -264,6 +264,7 @@ struct StorageSettingsView: View {
 
     private func clearLyricsCache() {
         LyricsCache.shared.clearAll()
+        BiliSubtitleLoader.shared.clear()
     }
 
     private func directorySize(_ dir: URL) -> Int64 {

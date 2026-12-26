@@ -29,6 +29,7 @@ struct PlayerMoreOptionsState: Equatable, Sendable {
     let displayArtist: String
     let publicURL: URL?
     let isShowingLyrics: Bool
+    let landscapePlayer: Bool
     let lyricDisplayMode: LyricDisplayMode
     let lyricSourceStatus: LyricSourceStatus
     let buttonSize: CGFloat
@@ -44,6 +45,7 @@ struct PlayerMoreOptionsState: Equatable, Sendable {
         displayArtist: String,
         publicURL: URL?,
         isShowingLyrics: Bool,
+        landscapePlayer: Bool = false,
         lyricDisplayMode: LyricDisplayMode,
         lyricSourceStatus: LyricSourceStatus = .idle(),
         buttonSize: CGFloat,
@@ -58,6 +60,7 @@ struct PlayerMoreOptionsState: Equatable, Sendable {
         self.displayArtist = displayArtist
         self.publicURL = publicURL
         self.isShowingLyrics = isShowingLyrics
+        self.landscapePlayer = landscapePlayer
         self.lyricDisplayMode = lyricDisplayMode
         self.lyricSourceStatus = lyricSourceStatus
         self.buttonSize = buttonSize
@@ -77,6 +80,7 @@ struct PlayerMoreOptionsActions {
     var onExportDownloaded: ((URL) -> Void)? = nil
     var onSelectDisplayMode: ((LyricDisplayMode) -> Void)? = nil
     var onSelectLyricSource: ((LyricSourcePreference) -> Void)? = nil
+    var onShowBiliSubtitles: (() -> Void)? = nil
     var onShowLyricPreferences: (() -> Void)? = nil
     var onStartSelectingLines: (() -> Void)? = nil
     var onEditLyrics: (() -> Void)? = nil
@@ -284,6 +288,10 @@ enum PlayerMoreMenuBuilder {
             items.append(sourceMenu)
         }
 
+        if let show = actions.onShowBiliSubtitles {
+            items.append(UIAction(title: "CC 字幕", image: UIImage(systemName: "captions.bubble")) { _ in show() })
+        }
+
         if let onShowLyricPreferences = actions.onShowLyricPreferences {
             items.append(UIAction(
                 title: "字号与歌词偏移",
@@ -352,7 +360,7 @@ enum PlayerMoreMenuBuilder {
             items.append(UIAction(
                 title: "沉浸模式",
                 image: UIImage(systemName: "arrow.up.left.and.arrow.down.right"),
-                attributes: state.isShowingLyrics ? [.disabled] : []
+                attributes: state.isShowingLyrics && !state.landscapePlayer ? [.disabled] : []
             ) { _ in
                 onImmersive()
             })

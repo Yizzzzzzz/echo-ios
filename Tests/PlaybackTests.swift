@@ -66,6 +66,9 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(timer.afterNaturalEnd, timer)
         XCTAssertEqual(SleepTimer.tracks(2).afterNaturalEnd, .tracks(1))
         XCTAssertNil(SleepTimer.tracks(1).afterNaturalEnd)
+        XCTAssertEqual(SleepTimer.endOfQueue.afterNaturalEnd, .endOfQueue)
+        XCTAssertEqual(SleepTimer.endOfQueue.volume(at: now), 1)
+        XCTAssertEqual(SleepTimer.tracks(100).afterNaturalEnd, .tracks(99))
     }
 
     func testYRCAbsoluteTimestampsWhitespaceAndProgress() throws {

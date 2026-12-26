@@ -19,31 +19,50 @@ struct LyricFetchResult: Codable, Equatable, Sendable {
 struct LyricsClient: Sendable {
     var client = SearchClient()
     var cache = LyricsCache.shared
+    var subtitleLoader: @MainActor @Sendable () -> BiliSubtitleLoader = { .shared }
 
     func lyrics(_ song: Song, preferWords: Bool) async throws -> [LyricLine] {
         let result = try await fetchLyrics(song, preferWords: preferWords, sourceOverride: nil)
         return result.lines
     }
 
-    /// 逐字模式优先查找词时间，行模式可复用单曲历史来源或 B 站字幕。
+    /// Resolve manual lyrics and CC before touching external word or translation caches.
     func fetchLyrics(
         _ song: Song,
         preferWords: Bool,
         sourceOverride: LyricSourcePreference? = nil,
         forceRefresh: Bool = false,
+        selection: LyricSelection? = nil,
+        downloadedAudio: URL? = nil,
         isCurrent: (@Sendable () -> Bool)? = nil
     ) async throws -> LyricFetchResult {
         func checkCurrent() -> Bool {
             !Task.isCancelled && (isCurrent?() ?? true)
         }
 
-        func subtitleFallback() async -> LyricFetchResult? {
-            guard song.platform == .bilibili, sourceOverride == nil || sourceOverride == .auto,
-                  EchoPlayerStorageKeys.isBiliSubtitleAsLyricsEnabled, checkCurrent() else { return nil }
-            let lines = await fetchBilibiliSubtitles(song)
-            return lines.isEmpty ? nil : LyricFetchResult(lines: lines, sourceKey: .bilibili, sourceLabel: "B站字幕")
+        if song.isBiliSubtitleEligible {
+            let selection = selection ?? LyricSelection(song: song, source: sourceOverride)
+            if let preference = selection.subtitles {
+                // Clearing CC caches invalidates the loader's generation without cancelling
+                // the player task. Retry once, then keep the normal fallback chain.
+                for _ in 0..<2 {
+                    guard checkCurrent() else { throw CancellationError() }
+                    let lines: [LyricLine]
+                    do {
+                        lines = try await subtitleLoader().lyrics(for: song, preference: preference)
+                    } catch is CancellationError {
+                        continue
+                    } catch {
+                        break
+                    }
+                    guard !lines.isEmpty else { break }
+                    guard checkCurrent() else { throw CancellationError() }
+                    return LyricFetchResult(lines: lines, sourceKey: .bilibili, sourceLabel: "B站字幕")
+                }
+                guard checkCurrent() else { throw CancellationError() }
+            }
+            if let manual = selection.manualResult { return manual }
         }
-        if !preferWords, let subtitle = await subtitleFallback() { return subtitle }
 
         let preferred = sourceOverride ?? LyricSourcePreference.current
         let nativeSource: LyricSourcePreference? = {
@@ -64,6 +83,24 @@ struct LyricsClient: Sendable {
                 cache.recordPreferredSource(pref, for: song)
             }
             return result
+        }
+
+        // A downloaded sidecar may outlive the signed tracks and the account.
+        // Only the preferred provider precedes it in the Bilibili fallback chain.
+        if song.isBiliSubtitleEligible, let downloadedAudio, downloadedAudio.isFileURL {
+            let url = downloadedAudio.deletingPathExtension().appendingPathExtension("lrc")
+            if let text = try? String(contentsOf: url, encoding: .utf8) {
+                let lines = Self.parseDualLRC(text)
+                if !lines.isEmpty {
+                    if preferred != .auto, let result = await fetchFromSource(
+                        preferred, song: song, preferWords: preferWords, forceRefresh: forceRefresh, isCurrent: isCurrent
+                    ) {
+                        return finalize(result)
+                    }
+                    guard checkCurrent() else { throw CancellationError() }
+                    return LyricFetchResult(lines: lines, sourceKey: nil, sourceLabel: "下载歌词")
+                }
+            }
         }
 
         // 逐字能力优先：QQ 逐字默认排第一；无 QQ 逐字时依次尝试 AMLL / 网易 / 酷狗等逐字源，
@@ -121,7 +158,6 @@ struct LyricsClient: Sendable {
             if best == nil { best = result }
         }
 
-        if preferWords, let subtitle = await subtitleFallback() { return subtitle }
         if let best {
             return finalize(best)
         }
@@ -488,46 +524,6 @@ struct LyricsClient: Sendable {
         return []
     }
 
-    /// 081 B站 CC/AI 字幕转带时间轴歌词行
-    private func fetchBilibiliSubtitles(_ song: Song) async -> [LyricLine] {
-        let bvid = encoded(song.platformId)
-        guard let view = try? await client.get("https://api.bilibili.com/x/web-interface/view?bvid=" + bvid, headers: SearchClient.biliHeaders) else {
-            return []
-        }
-        let cid = view.object("data").string("cid")
-        guard !cid.isEmpty else { return [] }
-
-        var subtitles: [JSONObject] = []
-        if let wbi = try? await client.bili("player/wbi/v2", params: ["bvid": song.platformId, "cid": cid]) {
-            subtitles = wbi.object("subtitle").rows("subtitles")
-        }
-        if subtitles.isEmpty,
-           let v2 = try? await client.get("https://api.bilibili.com/x/player/v2?bvid=\(bvid)&cid=\(encoded(cid))", headers: SearchClient.biliHeaders) {
-            subtitles = v2.object("data").object("subtitle").rows("subtitles")
-        }
-        guard !subtitles.isEmpty else { return [] }
-
-        // 优先选择中文（含 ai-zh / zh-CN / zh-Hans / zh-Hant）
-        let selected = subtitles.first(where: { row in
-            let lan = row.string("lan").lowercased()
-            let doc = row.string("lan_doc")
-            return (lan.contains("zh") || doc.contains("中文")) && !row.string("subtitle_url").isEmpty
-        }) ?? subtitles.first(where: { !$0.string("subtitle_url").isEmpty })
-
-        guard let rawURL = selected?.string("subtitle_url"), !rawURL.isEmpty else { return [] }
-        let normalizedURL = rawURL.hasPrefix("//") ? "https:" + rawURL : rawURL
-        guard let subRoot = try? await client.get(normalizedURL, headers: SearchClient.biliHeaders, timeout: 8) else {
-            return []
-        }
-        let body = subRoot.rows("body")
-        return body.enumerated().compactMap { idx, item in
-            let content = item.string("content").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !content.isEmpty else { return nil }
-            let from = Double(item.string("from")) ?? 0
-            return LyricLine(id: idx, time: max(0, from), text: content, words: [])
-        }
-    }
-
     /// Searches candidate lyrics from Kugou lyrics API (works as a general keyword fallback too).
     func searchCandidates(keyword: String, duration: TimeInterval?, hash: String = "") async throws -> [LyricCandidate] {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -762,6 +758,7 @@ struct LyricLine: Identifiable, Equatable, Codable, Sendable {
     let translation: String?
     let romanization: String?
     let endTime: Double?
+    let isSubtitle: Bool?
     var hasWordTiming: Bool { !words.isEmpty }
 
     init(
@@ -771,7 +768,8 @@ struct LyricLine: Identifiable, Equatable, Codable, Sendable {
         words: [LyricWord],
         translation: String? = nil,
         romanization: String? = nil,
-        endTime: Double? = nil
+        endTime: Double? = nil,
+        isSubtitle: Bool? = nil
     ) {
         self.id = id
         self.time = time
@@ -780,19 +778,20 @@ struct LyricLine: Identifiable, Equatable, Codable, Sendable {
         self.translation = translation
         self.romanization = romanization
         self.endTime = endTime
+        self.isSubtitle = isSubtitle
     }
 
     fileprivate func filling(id: Int? = nil, translation: String? = nil, romanization: String? = nil) -> LyricLine {
         LyricLine(id: id ?? self.id, time: time, text: text, words: words,
                   translation: self.translation ?? translation, romanization: self.romanization ?? romanization,
-                  endTime: endTime)
+                  endTime: endTime, isSubtitle: isSubtitle)
     }
 
     // Positive offsets delay the displayed lyric.
-    func seekTime(offset: Double) -> Double { max(0, time + offset) }
+    func seekTime(offset: Double) -> Double { max(0, LyricTimeline.boundary(time, offset: offset)) }
 
     static func activeIndex(in lines: [LyricLine], at time: Double, offset: Double) -> Int? {
-        lines.lastIndex { $0.time + offset <= time }
+        LyricTimeline.index(in: lines, at: time, offset: offset)
     }
 }
 
@@ -829,7 +828,7 @@ final class LyricsCache: @unchecked Sendable {
 
         init(song: Song, source: LyricSourcePreference, preferWords: Bool) {
             platform = song.platform
-            platformID = song.platformId
+            platformID = song.platform == .bilibili ? song.biliPartKey : song.platformId
             title = song.title
             artist = song.artist
             duration = song.duration.flatMap { Int(exactly: $0.rounded()) }
@@ -1012,7 +1011,7 @@ final class LyricsCache: @unchecked Sendable {
             updatedAt: now
         )
         preferredSources[song.id] = record
-        if let canonical = song.canonicalBaseKey(), canonical != song.id {
+        if song.platform != .bilibili, let canonical = song.canonicalBaseKey(), canonical != song.id {
             preferredSources[canonical] = record
         }
         if preferredSources.count > maxPreferredSources {
@@ -1034,7 +1033,7 @@ final class LyricsCache: @unchecked Sendable {
             preferredSources[song.id] = rec
             return rec.source
         }
-        if let canonical = song.canonicalBaseKey(),
+        if song.platform != .bilibili, let canonical = song.canonicalBaseKey(),
            var rec = preferredSources[canonical],
            CanonicalSongIdentity.isDurationCompatible(rec.duration, song.duration) {
             rec.updatedAt = now

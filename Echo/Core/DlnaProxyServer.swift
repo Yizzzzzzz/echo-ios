@@ -94,14 +94,14 @@ final class DlnaProxyServer: @unchecked Sendable {
 
     /// Starts (or restarts) the listener for a new source. Returns the LAN URL
     /// to hand to the renderer, e.g. http://192.168.1.5:54321/dlna/<token>/stream.flac
-    func start(source: Source) async throws -> URL {
+    func start(source: Source, rendererHost: String) async throws -> URL {
         stop()
-        guard let lanIP = DlnaNetwork.lanIPAddress() else { throw DlnaError.noLocalNetwork }
+        guard let lanIP = await DlnaNetwork.lanIPAddress(to: rendererHost) else { throw DlnaError.noLocalNetwork }
         let newToken = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        registryLock.lock()
-        self.source = source
-        token = newToken
-        registryLock.unlock()
+        registryLock.withLock {
+            self.source = source
+            token = newToken
+        }
 
         let parameters = NWParameters.tcp
         parameters.allowLocalEndpointReuse = true
@@ -112,12 +112,12 @@ final class DlnaProxyServer: @unchecked Sendable {
         }
         let readyPort: UInt16 = try await withCheckedThrowingContinuation { continuation in
             var resumed = false
-            listener.stateUpdateHandler = { state in
+            listener.stateUpdateHandler = { [weak listener] state in
                 switch state {
                 case .ready:
                     if !resumed {
                         resumed = true
-                        continuation.resume(returning: listener.port?.rawValue ?? 0)
+                        continuation.resume(returning: listener?.port?.rawValue ?? 0)
                     }
                 case .failed(let error):
                     if !resumed {

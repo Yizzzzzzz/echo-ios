@@ -13,6 +13,7 @@ enum PlayerPageAutoSkipEntry: String, CaseIterable, Identifiable, Equatable, Sen
 struct PlayerPageSettingsView: View {
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var library: LibraryStore
+    @ObservedObject private var store = BackgroundSettingsStore.shared
     @AppStorage(EchoPlayerStorageKeys.controlSize) private var controlSizeRaw = PlayerControlSize.medium.rawValue
     @AppStorage(EchoPlayerStorageKeys.toolbarPosition) private var toolbarPositionRaw = PlayerToolbarPosition.bottom.rawValue
     @AppStorage(EchoPlayerStorageKeys.keepScreenOn) private var keepScreenOn = false
@@ -36,6 +37,26 @@ struct PlayerPageSettingsView: View {
                         Text(pos.displayName).tag(pos.rawValue)
                     }
                 }
+            }
+
+            Section {
+                Toggle("模糊封面", isOn: $store.backdrop.blurEnabled)
+                if store.backdrop.blurEnabled {
+                    VStack {
+                        LabeledContent("模糊强度", value: "\(Int(store.coverBlurAmount.rounded()))")
+                        Slider(value: $store.coverBlurAmount, in: 0...500, step: 5)
+                    }
+                    VStack {
+                        LabeledContent("压暗程度", value: "\(Int((store.coverBlurDarken * 100).rounded()))%")
+                        Slider(value: $store.coverBlurDarken, in: 0...0.8, step: 0.05)
+                    }
+                }
+                Toggle("动态背景", isOn: $store.backdrop.dynamicEnabled)
+                Toggle("音频律动", isOn: $store.backdrop.reactiveEnabled)
+            } header: {
+                Text("播放页与动效")
+            } footer: {
+                Text("音频律动会同时开启动态背景。开启「减弱动态效果」后暂停动效，低电量模式下降低帧率。")
             }
 
             Section {
@@ -106,6 +127,8 @@ struct LyricsSettingsView: View {
     @AppStorage(EchoPlayerStorageKeys.filterLyricCredits) private var filterLyricCredits = false
     @AppStorage(EchoPlayerStorageKeys.preferredLyricSource) private var preferredSourceRaw = LyricSourcePreference.qq.rawValue
     @AppStorage(EchoPlayerStorageKeys.biliSubtitleAsLyrics) private var biliSubtitleAsLyrics = true
+    @AppStorage(EchoPlayerStorageKeys.biliSubtitleLanguage) private var subtitleLanguage = ""
+    @AppStorage(EchoPlayerStorageKeys.biliSubtitleAiOnly) private var subtitleAI = true
     @AppStorage(EchoPlayerStorageKeys.coverLyricFontSize) private var coverFontSize: Double = 16
     @AppStorage(EchoPlayerStorageKeys.pageLyricFontSize) private var pageFontSize: Double = 20
     @AppStorage(EchoPlayerStorageKeys.translationFontSize) private var translationFontSize: Double = 14
@@ -130,10 +153,6 @@ struct LyricsSettingsView: View {
                 .onChange(of: preferredSourceRaw) { _, _ in
                     player.reloadLyrics()
                 }
-                Toggle("B站字幕作歌词", isOn: $biliSubtitleAsLyrics)
-                    .onChange(of: biliSubtitleAsLyrics) { _, _ in
-                        player.reloadLyrics()
-                    }
                 Toggle("优先逐字歌词", isOn: $player.preferWordLyrics)
                 Toggle("过滤作词 / 作曲等制作人员行", isOn: $filterLyricCredits)
                     .onChange(of: filterLyricCredits) { _, _ in
@@ -147,8 +166,31 @@ struct LyricsSettingsView: View {
             } header: {
                 Text("歌词来源与语言")
             } footer: {
-                Text("默认优先使用 QQ 音乐 QRC 逐字歌词；无 QQ 逐字时自动按逐字能力回退 AMLL、网易云、酷狗等逐字源，均无逐字才回退行歌词。开启 B 站字幕后，行歌词优先使用 CC/AI 中文字幕。")
+                Text("普通歌曲优先使用 QQ 音乐 QRC 等逐字歌词。B站歌曲优先使用当前分 P 的 CC 字幕，未命中时再查找其他歌词。手动歌词优先，除非在本曲重新选择字幕。")
             }
+
+            Section {
+                Toggle("B站字幕作歌词", isOn: $biliSubtitleAsLyrics)
+                Picker("默认轨道", selection: $subtitleLanguage) {
+                    Text("自动（中文优先）").tag("")
+                    Text("简体中文").tag("zh-Hans")
+                    Text("繁體中文").tag("zh-Hant")
+                    Text("自动生成中文").tag("ai-zh")
+                    Text("英文").tag("en-US")
+                    Text("日文").tag("ja")
+                    Text("韩文").tag("ko")
+                }
+                .disabled(!biliSubtitleAsLyrics)
+                Toggle("AI 字幕后备", isOn: $subtitleAI)
+                    .disabled(!biliSubtitleAsLyrics)
+            } header: {
+                Text("哔哩哔哩 CC 字幕")
+            } footer: {
+                Text("需要登录哔哩哔哩。自动选择依次尝试中文人工、中文 AI、其他语言人工和其他语言 AI 字幕。关闭后备后只自动选择人工字幕，仍可指定 AI 轨道。")
+            }
+            .onChange(of: biliSubtitleAsLyrics) { _, _ in player.refreshBiliSubtitles() }
+            .onChange(of: subtitleLanguage) { _, _ in player.refreshBiliSubtitles() }
+            .onChange(of: subtitleAI) { _, _ in player.refreshBiliSubtitles() }
 
             Section {
                 ForEach(LyricOffsetSourceKey.allCases) { source in

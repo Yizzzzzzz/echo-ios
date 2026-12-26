@@ -13,12 +13,13 @@ struct FlowingCoverBackground: View {
     @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
     @State private var thermalState = ProcessInfo.processInfo.thermalState
     @State private var palette: CoverColorPalette?
+    @State private var paletteURL: URL?
     @State private var time: Float = 0
     @State private var level: Float = 0
     @State private var beat: Float = 0
 
     private var activePalette: CoverColorPalette? {
-        palette ?? initialPalette ?? CoverColorStore.shared.cachedPalette(for: coverURL)
+        (paletteURL == coverURL ? palette : nil) ?? initialPalette ?? CoverColorStore.shared.cachedPalette(for: coverURL)
     }
 
     private var effectsAllowed: Bool {
@@ -55,11 +56,13 @@ struct FlowingCoverBackground: View {
         }
         .task(id: coverURL) {
             if let cached = CoverColorStore.shared.cachedPalette(for: coverURL) {
+                paletteURL = coverURL
                 palette = cached
                 return
             }
             let next = await Self.extract(coverURL)
             guard !Task.isCancelled else { return }
+            paletteURL = coverURL
             palette = next
         }
         .onReceive(

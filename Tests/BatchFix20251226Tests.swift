@@ -446,9 +446,98 @@ final class BatchFix20251226Tests: XCTestCase {
         let autoSkipResults = SettingsView.filteredSections(query: "播放失败时自动跳过", developerMode: false)
         XCTAssertEqual(autoSkipResults.flatMap(\.items).map(\.title), ["播放页"])
 
+        for query in ["模糊封面", "模糊强度", "压暗程度", "动态背景", "音频律动", " 律动 "] {
+            let matches = SettingsView.filteredSections(query: query, developerMode: false)
+            XCTAssertEqual(matches.map { $0.section.id }, ["playback"], query)
+            XCTAssertEqual(matches.flatMap(\.items).map(\.title), ["播放页"], query)
+        }
+        for query in ["壁纸", "背景图", "封面背景"] {
+            let matches = SettingsView.filteredSections(query: query, developerMode: false)
+            XCTAssertEqual(matches.flatMap(\.items).map(\.title), ["背景"], query)
+        }
+        let blur = SettingsView.filteredSections(query: "模糊", developerMode: false)
+        XCTAssertEqual(blur.flatMap(\.items).map(\.title), ["播放页", "背景"])
+
         let categoryResults = SettingsView.filteredSections(query: "存储与数据", developerMode: false)
         XCTAssertEqual(categoryResults.count, 1)
         XCTAssertEqual(categoryResults.first?.items.map(\.title), ["下载管理", "存储与缓存", "备份与恢复"])
+    }
+
+    func testTopToastSurfaceHonorsReduceTransparencyOnBothSystemPaths() {
+        XCTAssertEqual(EchoGlassSurface.resolve(reduceTransparency: false, supportsLiquidGlass: true), .liquidGlass)
+        XCTAssertEqual(EchoGlassSurface.resolve(reduceTransparency: false, supportsLiquidGlass: false), .material)
+        for supported in [true, false] {
+            XCTAssertEqual(EchoGlassSurface.resolve(reduceTransparency: true, supportsLiquidGlass: supported), .solid)
+        }
+    }
+
+    @MainActor
+    func testTopToastReplacementAndSkipNoticeFallback() {
+        let messages: [String?] = [nil, "音源已切换", "歌词已切换", nil]
+        let displayed = messages.map { PlayerTopToast.visibleMessage(playerToast: $0, skipNotice: "已跳过") }
+        XCTAssertEqual(displayed, ["已跳过", "音源已切换", "歌词已切换", "已跳过"])
+        XCTAssertNil(PlayerTopToast.visibleMessage(playerToast: nil, skipNotice: nil))
+    }
+
+    @MainActor
+    func testPlayerSheetDetentsAdaptToSpaceAndManualEntry() {
+        _ = PlayerSheetCard().playerSheet()
+        _ = PlayerSheetCard().playerSheet(expand: true)
+        XCTAssertEqual(PlayerSheetStyle.detents(compact: false, expand: false), [.medium, .large])
+        XCTAssertEqual(PlayerSheetStyle.detents(compact: true, expand: false), [.custom(CompactPlayerDetent.self), .large])
+        XCTAssertNil(CompactPlayerDetent.height(available: 320))
+        XCTAssertEqual(CompactPlayerDetent.height(available: 380), 300)
+        XCTAssertEqual(CompactPlayerDetent.height(available: 600), 360)
+        for compact in [false, true] {
+            XCTAssertEqual(PlayerSheetStyle.detents(compact: compact, expand: true), [.large])
+        }
+    }
+
+    @MainActor
+    func testSearchNavigationTapFollowsFocusAndPageLifetime() {
+        let controller = SearchNavigationTap.Controller()
+        let navigation = UINavigationController(rootViewController: controller)
+        navigation.loadViewIfNeeded()
+        let bar = navigation.navigationBar
+        func installed() -> [UIGestureRecognizer] {
+            (bar.gestureRecognizers ?? []).filter { $0.delegate === controller }
+        }
+
+        controller.beginAppearanceTransition(true, animated: false)
+        controller.endAppearanceTransition()
+        XCTAssertTrue(installed().isEmpty)
+        controller.dismissKeyboard = {}
+        controller.dismissKeyboard = {}
+        XCTAssertEqual(installed().count, 1)
+        XCTAssertEqual(installed().first?.cancelsTouchesInView, false)
+        controller.dismissKeyboard = nil
+        XCTAssertTrue(installed().isEmpty)
+        controller.dismissKeyboard = {}
+        controller.beginAppearanceTransition(false, animated: false)
+        controller.endAppearanceTransition()
+        XCTAssertTrue(installed().isEmpty)
+    }
+
+    @MainActor
+    func testSearchNavigationTapExcludesControlsInputAndOtherViews() {
+        let bar = UINavigationBar()
+        let title = UILabel()
+        bar.addSubview(title)
+        let accepts = SearchNavigationTap.Controller.isTitleOrBackground
+        XCTAssertTrue(accepts(bar, bar))
+        XCTAssertTrue(accepts(title, bar))
+        XCTAssertFalse(accepts(UIView(), bar))
+        XCTAssertFalse(accepts(nil, bar))
+
+        let customButton = UIView()
+        customButton.accessibilityTraits = .button
+        let controls: [UIView] = [UIButton(), UITextField(), UITextView(), customButton]
+        for control in controls {
+            let label = UILabel()
+            bar.addSubview(control)
+            control.addSubview(label)
+            XCTAssertFalse(accepts(label, bar))
+        }
     }
 
     // MARK: - Item 21: Clear Cache Secondary Confirmation State

@@ -5,6 +5,7 @@ import CryptoKit
 
 final class CoverImageCache: @unchecked Sendable {
     static let shared = CoverImageCache()
+    static let didLoad = Notification.Name("EchoCoverImageDidLoad")
 
     let directory: URL
     private let memory = NSCache<NSString, UIImage>()
@@ -119,6 +120,7 @@ final class CoverImageCache: @unchecked Sendable {
     private func cacheInMemory(_ image: UIImage, for url: URL) {
         let cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
         memory.setObject(image, forKey: url.absoluteString as NSString, cost: max(1, cost))
+        NotificationCenter.default.post(name: Self.didLoad, object: url)
     }
 }
 

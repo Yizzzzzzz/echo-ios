@@ -352,6 +352,7 @@ final class AudioPlayerManager: ObservableObject {
             UserDefaults.standard.set(valid, forKey: Self.playbackRateKey)
             if wantsPlayback && !interrupted && player.currentItem != nil && player.timeControlStatus == .playing {
                 player.rate = valid
+                sampleLyrics()
             }
             updateNowPlayingPlaybackState()
         }
@@ -369,7 +370,9 @@ final class AudioPlayerManager: ObservableObject {
     @Published private(set) var sleepTimer: SleepTimer?
     @Published private(set) var lyricOffsetSteps = 0
     private var manualLyricSourceOverride: LyricSourcePreference?
-    @Published private(set) var lyricSourceKey: LyricOffsetSourceKey?
+    @Published private(set) var lyricSourceKey: LyricOffsetSourceKey? {
+        didSet { if oldValue != lyricSourceKey { rebuildLyricObservers() } }
+    }
     @Published private(set) var lyricSourceLabel: String = ""
     @Published private(set) var lyricSourceStatus: LyricSourceStatus = .idle()
     var lyricDefaultOffset: Double {
@@ -396,7 +399,7 @@ final class AudioPlayerManager: ObservableObject {
     @Published private(set) var moodChorusData: MoodChorusData?
     private var moodTask: Task<Void, Never>?
     @Published private(set) var lyrics: [LyricLine] = [] {
-        didSet { refreshMoodChorus() }
+        didSet { refreshMoodChorus(); rebuildLyricObservers() }
     }
     private(set) var currentLyricIndex: Int? {
         didSet { progress.update(currentLyricIndex: currentLyricIndex) }
@@ -408,6 +411,9 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     private let player = AVPlayer()
+    let lyricClock = LyricPlaybackClock()
+    private var lyricSeekID: UUID?
+    private var observedLyricOffset = 0.0
     private var timeObserver: Any?
     private var observations = Set<AnyCancellable>()
     private var itemObservations = Set<AnyCancellable>()
@@ -453,9 +459,19 @@ final class AudioPlayerManager: ObservableObject {
             refreshMoodChorus()
             loadOffset()
         }
+        NotificationCenter.default.publisher(for: BiliSubtitleLoader.accountChanged)
+            .sink { [weak self] _ in
+                guard let self, let song = self.currentSong, song.isBiliSubtitleEligible else { return }
+                self.fetchLyrics(for: song, sourceOverride: self.manualLyricSourceOverride)
+            }
+            .store(in: &observations)
         NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.checkpoint() }
+            .store(in: &observations)
+        NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.sampleLyrics() }
             .store(in: &observations)
         player.publisher(for: \.timeControlStatus)
             .removeDuplicates()
@@ -475,6 +491,7 @@ final class AudioPlayerManager: ObservableObject {
         moodTask?.cancel()
         tapMonitor?.cancel()
         audioTap?.detach()
+        lyricClock.reset()
         if let timeObserver {
             player.removeTimeObserver(timeObserver)
         }
@@ -563,7 +580,7 @@ final class AudioPlayerManager: ObservableObject {
 
     /// 读取播放器实时时间（避免使用陈旧的 2Hz `currentTime` 导致调偏移后切行/扫光滞后）。
     func livePlaybackTime() -> TimeInterval {
-        guard !isCastDisplayActive,
+        guard !isCastDisplayActive, lyricSeekID == nil,
               pendingPosition == nil,
               let item = player.currentItem,
               item.status == .readyToPlay else {
@@ -580,7 +597,7 @@ final class AudioPlayerManager: ObservableObject {
         UserDefaults.standard.set(clamped, forKey: "lyrics.offset." + song.id)
         let live = livePlaybackTime()
         if live != currentTime { currentTime = live }
-        updateCurrentLyricIndex(for: live)
+        rebuildLyricObservers()
     }
 
     func adjustLyricOffset(bySteps delta: Int) {
@@ -591,7 +608,7 @@ final class AudioPlayerManager: ObservableObject {
         objectWillChange.send()
         let live = livePlaybackTime()
         if live != currentTime { currentTime = live }
-        updateCurrentLyricIndex(for: live)
+        rebuildLyricObservers()
     }
 
     // MARK: - Playback Controls
@@ -959,10 +976,10 @@ final class AudioPlayerManager: ObservableObject {
 
     private func finishPaused() {
         pauseLocal()
-        seekLocal(to: 0)
         if isCastDisplayActive {
-            isPlaying = false
-            updateNowPlayingPlaybackState()
+            updateCastDisplay(position: 0, duration: duration, playing: false)
+        } else {
+            seekLocal(to: 0)
         }
     }
 
@@ -1081,8 +1098,9 @@ final class AudioPlayerManager: ObservableObject {
         isLoading = false
         if duration > 0, duration.isFinite { self.duration = duration }
         if position.isFinite { currentTime = max(0, position) }
-        updateCurrentLyricIndex(for: currentTime)
         setCastDisplayPlaying(playing)
+        lyricClock.anchorRenderer(currentTime, playing: playing)
+        rebuildLyricObservers()
         if !recorded, let song = currentSong {
             recorded = true
             libraryStore?.recordPlayed(song)
@@ -1092,18 +1110,21 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     /// Renderer poll feed: position/duration/state without touching the
-    /// local AVPlayer. Lyrics sweep follows via progress.currentTime.
-    func updateCastDisplay(position: TimeInterval, duration: TimeInterval, playing: Bool) {
+    /// local AVPlayer. Lyrics follow the renderer clock at 1x.
+    func updateCastDisplay(position: TimeInterval?, duration: TimeInterval, playing: Bool) {
         guard isCastDisplayActive else { return }
         if duration > 0, duration.isFinite, self.duration != duration {
             self.duration = duration
         }
-        if position.isFinite, abs(position - currentTime) >= 0.2 {
+        let changed = isPlaying != playing
+        guard let position = lyricClock.rendererPosition(position, stateChanged: changed) else { return }
+        if position != currentTime, (!playing || abs(position - currentTime) >= 0.2) {
             currentTime = max(0, position)
             if abs(position - checkpointTime) >= 30 { checkpoint() }
         }
-        updateCurrentLyricIndex(for: currentTime)
         setCastDisplayPlaying(playing)
+        lyricClock.anchorRenderer(position, playing: playing)
+        if changed { rebuildLyricObservers() } else { sampleLyrics() }
         updateNowPlayingPlaybackState()
     }
 
@@ -1122,6 +1143,7 @@ final class AudioPlayerManager: ObservableObject {
         isCastDisplayActive = false
         isLoading = false
         setCastDisplayPlaying(false)
+        rebuildLyricObservers()
         updateNowPlayingPlaybackState()
     }
 
@@ -1134,21 +1156,15 @@ final class AudioPlayerManager: ObservableObject {
         if canSeek {
             seekLocal(to: target)
             resumeLocal()
-        } else if player.currentItem != nil {
+        } else if let item = player.currentItem {
             pendingPosition = target
             currentTime = target
             wantsPlayback = true
             isLoading = true
-            // If the item is already ready the status observer will not
-            // fire again; nudge it through the normal resume path, which
-            // waits on pendingPosition. A still-loading item seeks on ready.
-            if player.currentItem?.status == .readyToPlay {
-                pendingPosition = nil
-                // Direct seek: seekLocal's canSeek also requires a known
-                // duration, which a cast-only resolve may not have yet.
-                player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
-                            toleranceBefore: .zero, toleranceAfter: .zero)
-                resumeLocal()
+            sampleLyrics()
+            // An already-ready cast-only item may still lack a duration.
+            if item.status == .readyToPlay {
+                seekPendingPosition(target, on: item)
             }
         } else {
             startCurrentSong(autoplay: true, position: target)
@@ -1166,21 +1182,43 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     func seekLocal(to time: TimeInterval) {
-        guard canSeek, time.isFinite else { return }
+        guard !isCastDisplayActive, canSeek, time.isFinite, let item = player.currentItem else { return }
+        seekReadyItem(item, to: max(0, min(time, duration)))
+        checkpoint()
+        updateNowPlayingPlaybackState()
+    }
+
+    private func seekPendingPosition(_ position: Double, on item: AVPlayerItem) {
+        let length = item.duration.seconds
+        let target = length.isFinite && length > 0 && position >= length ? 0 : position
+        seekReadyItem(item, to: target, restoring: true)
+    }
+
+    // The item alone cannot distinguish two seeks on the same track.
+    private func seekReadyItem(_ item: AVPlayerItem, to target: Double, restoring: Bool = false,
+                               repeatTrack: Bool = false) {
         itemInitialObservedTime = nil
-        let clamped = max(0, min(time, max(duration, 0)))
-        let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
-        player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak item = player.currentItem] finished in
+        let seekID = UUID()
+        lyricSeekID = seekID
+        if !isCastDisplayActive {
+            currentTime = target
+            lyricClock.anchor(target, rate: 0)
+            updateCurrentLyricIndex(for: target)
+        }
+        let time = CMTime(seconds: target, preferredTimescale: LyricTimeline.timescale)
+        item.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak item] finished in
             Task { @MainActor in
-                guard finished, let self, let item, self.player.currentItem === item else { return }
-                self.readTime()
-                self.updateNowPlayingPlaybackState()
+                guard let self, self.lyricSeekID == seekID, let item, self.player.currentItem === item else { return }
+                self.lyricSeekID = nil
+                if restoring { self.pendingPosition = nil }
+                guard !self.isCastDisplayActive else { return }
+                self.currentTime = self.livePlaybackTime()
+                self.syncPlayback()
+                if (restoring || (repeatTrack && finished)), self.wantsPlayback, self.player.currentItem === item {
+                    self.resumeLocal()
+                }
             }
         }
-        currentTime = clamped
-        checkpoint()
-        updateCurrentLyricIndex(for: clamped)
-        updateNowPlayingPlaybackState()
     }
 
     func removeFromQueue(at offsets: IndexSet) {
@@ -1210,6 +1248,13 @@ final class AudioPlayerManager: ObservableObject {
                 startCurrentSong(autoplay: wantsPlayback, userInitiated: wantsPlayback)
             }
         }
+    }
+
+    private func clearPlayerItem() {
+        lyricClock.reset()
+        lyricSeekID = nil
+        player.replaceCurrentItem(with: nil)
+        if isCastDisplayActive { rebuildLyricObservers() } else { sampleLyrics() }
     }
 
     private func resetItem() {
@@ -1245,7 +1290,7 @@ final class AudioPlayerManager: ObservableObject {
         localOnly = false
         activeResourceLoader?.cancel()
         activeResourceLoader = nil
-        player.replaceCurrentItem(with: nil)
+        clearPlayerItem()
         if !isCastDisplayActive { isPlaying = false }
         isLoading = false
         recorded = false
@@ -1317,8 +1362,10 @@ final class AudioPlayerManager: ObservableObject {
             }
         }
         currentTime = position
+        if isCastDisplayActive { lyricClock.anchorRenderer(position, playing: false) }
         checkpoint()
         loadOffset()
+        if preserveLyrics { rebuildLyricObservers() }
         if !preserveLyrics {
             lyrics = []
             manualLyricSourceOverride = nil
@@ -1336,6 +1383,9 @@ final class AudioPlayerManager: ObservableObject {
         }
         if !preserveLyrics {
             fetchLyrics(for: song)
+        } else if song.isBiliSubtitleEligible && lyricSourceStatus.loadState == .loading {
+            // resetItem cancels any pending CC fetch, including on an audio retry.
+            fetchLyrics(for: song, sourceOverride: manualLyricSourceOverride)
         }
 
         initiatedByUser = userInitiated
@@ -1420,6 +1470,7 @@ final class AudioPlayerManager: ObservableObject {
                 // 律动开启时等待 item 刚 readyToPlay 即预挂 Tap 再起播，避免起播后二次重建 audioMix。
                 self.deferPlayUntilReadyForTap = self.shouldPreattachTap(for: audio)
                 self.player.replaceCurrentItem(with: item)
+                self.rebuildLyricObservers()
                 self.observeItem(item)
                 if self.deferPlayUntilReadyForTap {
                     // 某些流只有收到 play 请求才继续准备。超时后放行普通播放，不在起播后补挂混音。
@@ -1538,7 +1589,7 @@ final class AudioPlayerManager: ObservableObject {
         if pendingPosition == nil && currentTime > 0 { pendingPosition = currentTime }
         player.pause()
         removeAudioTap()
-        player.replaceCurrentItem(with: nil)
+        clearPlayerItem()
         syncPlayback()
 
         if retryWithoutTap {
@@ -1610,7 +1661,7 @@ final class AudioPlayerManager: ObservableObject {
         activeResourceLoader?.cancel()
         activeResourceLoader = nil
         itemObservations.removeAll()
-        player.replaceCurrentItem(with: nil)
+        clearPlayerItem()
         let effectiveError: Error? = (sawPreviewRejection || (error as? ResolverError) == .previewOnly)
             ? ResolverError.previewOnly
             : error
@@ -1688,6 +1739,13 @@ final class AudioPlayerManager: ObservableObject {
         moodChorusData = data
     }
 
+    func refreshBiliSubtitles(resetSource: Bool = false) {
+        BiliSubtitleLoader.shared.clear()
+        guard let song = currentSong, song.isBiliSubtitleEligible else { return }
+        if resetSource { manualLyricSourceOverride = nil }
+        fetchLyrics(for: song, sourceOverride: manualLyricSourceOverride)
+    }
+
     func reloadLyrics(
         sourceOverride: LyricSourcePreference? = nil,
         forSongID expectedSongID: String? = nil,
@@ -1719,20 +1777,24 @@ final class AudioPlayerManager: ObservableObject {
         let effectivePreferred = sourceOverride ?? LyricSourcePreference.current
         let isManualOverride = sourceOverride != nil
 
-        if sourceOverride == nil, let overrideText = LyricsOverrideStore.overrideText(for: song.id) {
-            let parsed = LyricsClient.filterCreditLines(LyricsClient.parseDualLRC(overrideText))
+        let selection = LyricSelection(song: song, source: sourceOverride)
+        if selection.subtitles == nil, let manual = selection.manualResult {
+            let parsed = LyricsClient.filterCreditLines(manual.lines)
             lyrics = parsed
             lyricSourceKey = nil
             let status = LyricSourceStatus.resolved(
                 preferred: effectivePreferred,
-                isManualOverride: false,
+                isManualOverride: isManualOverride,
                 actualSourceKey: nil,
                 actualSourceLabel: "自定义歌词",
                 lines: parsed
             )
             lyricSourceStatus = status
             lyricSourceLabel = status.actualHitDisplay
-            updateCurrentLyricIndex(for: livePlaybackTime())
+            sampleLyrics()
+            if notifyResult {
+                showPlayerToast(status.manualSwitchToastMessage())
+            }
             return
         }
         let isLocal = localMusicStore?.localFileURL(for: song) != nil
@@ -1751,7 +1813,7 @@ final class AudioPlayerManager: ObservableObject {
                 )
                 lyricSourceStatus = status
                 lyricSourceLabel = status.actualHitDisplay
-                updateCurrentLyricIndex(for: livePlaybackTime())
+                sampleLyrics()
             } else {
                 lyrics = []
                 lyricSourceKey = nil
@@ -1769,9 +1831,15 @@ final class AudioPlayerManager: ObservableObject {
             return
         }
 
+        if lyricSourceKey == .bilibili || selection.subtitles != nil {
+            lyrics = []
+            lyricSourceKey = nil
+            currentLyricIndex = nil
+        }
         lyricSourceStatus = .loading(preferred: effectivePreferred, isManualOverride: isManualOverride)
         lyricSourceLabel = ""
         let epoch = requestEpoch.current
+        let downloadedAudio = song.isBiliSubtitleEligible ? downloadedFileURL(for: song.id) : nil
         lyricsTask = Task { [weak self, lyricsClient, preferWordLyrics, epochTracker = requestEpoch] in
             do {
                 let result = try await lyricsClient.fetchLyrics(
@@ -1779,14 +1847,16 @@ final class AudioPlayerManager: ObservableObject {
                     preferWords: preferWordLyrics,
                     sourceOverride: sourceOverride,
                     forceRefresh: forceRefresh,
+                    selection: selection,
+                    downloadedAudio: downloadedAudio,
                     isCurrent: { epochTracker.isCurrent(epoch) }
                 )
                 guard !Task.isCancelled, let self,
                       self.requestEpoch.isCurrent(epoch),
                       self.currentSong?.id == song.id else { return }
                 let status: LyricSourceStatus
-                if !result.lines.isEmpty {
-                    let filtered = LyricsClient.filterCreditLines(result.lines)
+                if !result.lines.isEmpty || selection.manual != nil {
+                    let filtered = result.sourceKey == .bilibili ? result.lines : LyricsClient.filterCreditLines(result.lines)
                     self.lyrics = filtered
                     self.lyricSourceKey = result.sourceKey
                     status = LyricSourceStatus.resolved(
@@ -1822,7 +1892,7 @@ final class AudioPlayerManager: ObservableObject {
                 self.lyricSourceLabel = status.actualHitDisplay
                 let live = self.livePlaybackTime()
                 if live != self.currentTime { self.currentTime = live }
-                self.updateCurrentLyricIndex(for: live)
+                self.sampleLyrics()
                 if notifyResult {
                     self.showPlayerToast(status.manualSwitchToastMessage())
                 }
@@ -1845,7 +1915,7 @@ final class AudioPlayerManager: ObservableObject {
                     self.lyricSourceLabel = status.actualHitDisplay
                     let live = self.livePlaybackTime()
                     if live != self.currentTime { self.currentTime = live }
-                    self.updateCurrentLyricIndex(for: live)
+                    self.sampleLyrics()
                 } else {
                     self.lyrics = []
                     self.lyricSourceKey = nil
@@ -1975,7 +2045,7 @@ final class AudioPlayerManager: ObservableObject {
 
     private func readTime() {
         guard !isCastDisplayActive else { return }
-        guard pendingPosition == nil, let item = player.currentItem, item.status == .readyToPlay else { return }
+        guard lyricSeekID == nil, pendingPosition == nil, let item = player.currentItem, item.status == .readyToPlay else { return }
         let seconds = item.currentTime().seconds
         if seconds.isFinite && seconds >= 0 {
             if isPlaying && itemInitialObservedTime == nil {
@@ -2016,7 +2086,7 @@ final class AudioPlayerManager: ObservableObject {
             }
             if abs(seconds - currentTime) >= 0.2 { currentTime = seconds }
             if abs(seconds - checkpointTime) >= 30 { checkpoint() }
-            updateCurrentLyricIndex(for: seconds)
+            sampleLyrics(localTime: seconds)
         }
         let length = item.duration.seconds
         if length.isFinite && length > 0 && duration != length {
@@ -2080,17 +2150,7 @@ final class AudioPlayerManager: ObservableObject {
                     }
                     self.deferPlayUntilReadyForTap = false
                     if let position = self.pendingPosition {
-                        let length = item.duration.seconds
-                        let target = length.isFinite && position >= length ? 0 : position
-                        let time = CMTime(seconds: target, preferredTimescale: 600)
-                        item.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak item] _ in
-                            Task { @MainActor in
-                                guard let self, let item, self.player.currentItem === item else { return }
-                                self.pendingPosition = nil
-                                self.syncPlayback()
-                                if self.wantsPlayback { self.resumeLocal() }
-                            }
-                        }
+                        if self.lyricSeekID == nil { self.seekPendingPosition(position, on: item) }
                     } else if shouldStartAfterReady && self.wantsPlayback {
                         self.resumeLocal()
                     } else {
@@ -2152,13 +2212,7 @@ final class AudioPlayerManager: ObservableObject {
                 }
                 if self.playMode == .repeatOne, let song = self.currentSong,
                    (!EchoPlayerStorageKeys.isSkipDislikedEnabled || self.libraryStore?.isDisliked(song) != true) {
-                    self.player.seek(to: .zero) { [weak self, weak item] finished in
-                        Task { @MainActor in
-                            guard finished, let self, let item, self.player.currentItem === item,
-                                  self.wantsPlayback else { return }
-                            self.resumeLocal()
-                        }
-                    }
+                    self.seekReadyItem(item, to: 0, repeatTrack: true)
                 } else {
                     self.advance(natural: true)
                 }
@@ -2166,8 +2220,55 @@ final class AudioPlayerManager: ObservableObject {
             .store(in: &itemObservations)
     }
 
+    private func rebuildLyricObservers() {
+        lyricClock.reset()
+        observedLyricOffset = lyricOffset
+        sampleLyrics()
+        guard !lyrics.isEmpty else { return }
+        let token = lyricClock.generation
+        let tick: @MainActor @Sendable () -> Void = { [weak self] in
+            guard let self, self.lyricClock.generation == token else { return }
+            self.sampleLyrics()
+        }
+        if isCastDisplayActive {
+            guard isPlaying else { return }
+            let timer = Timer(timeInterval: 0.05, repeats: true) { _ in
+                MainActor.assumeIsolated { tick() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            lyricClock.onReset { timer.invalidate() }
+            return
+        }
+        guard player.currentItem != nil else { return }
+        let times = LyricTimeline.boundaries(lyrics, offset: observedLyricOffset).map {
+            NSValue(time: CMTime(seconds: $0, preferredTimescale: LyricTimeline.timescale))
+        }
+        if !times.isEmpty {
+            let observer = player.addBoundaryTimeObserver(forTimes: times, queue: .main) {
+                MainActor.assumeIsolated { tick() }
+            }
+            lyricClock.onReset { [player] in player.removeTimeObserver(observer) }
+        }
+        let check = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 20), queue: .main) { _ in
+            MainActor.assumeIsolated { tick() }
+        }
+        lyricClock.onReset { [player] in player.removeTimeObserver(check) }
+    }
+
+    private func sampleLyrics(localTime: Double? = nil) {
+        if isCastDisplayActive || lyricSeekID != nil {
+            updateCurrentLyricIndex(for: lyricClock.time())
+            return
+        }
+        let time = localTime ?? livePlaybackTime()
+        let running = pendingPosition == nil && player.currentItem?.status == .readyToPlay
+            && player.timeControlStatus == .playing
+        lyricClock.anchor(time, rate: running ? Double(player.rate) : 0)
+        updateCurrentLyricIndex(for: time)
+    }
+
     private func updateCurrentLyricIndex(for time: TimeInterval) {
-        let active = LyricLine.activeIndex(in: lyrics, at: time, offset: lyricOffset)
+        let active = LyricLine.activeIndex(in: lyrics, at: time, offset: observedLyricOffset)
         if currentLyricIndex != active { currentLyricIndex = active }
     }
 

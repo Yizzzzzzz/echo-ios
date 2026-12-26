@@ -48,6 +48,7 @@ struct SleepTimerSheet: View {
                             dismiss()
                         }
                     }
+                    .listRowBackground(PlayerSheetCard())
                 }
                 Section("按时间") {
                     ForEach([15, 30, 45, 60], id: \.self) { value in
@@ -56,6 +57,7 @@ struct SleepTimerSheet: View {
                     Stepper("自定义 \(minutes) 分钟", value: $minutes, in: 1...720)
                     Button("\(minutes) 分钟后暂停") { start(minutes) }
                 }
+                .listRowBackground(PlayerSheetCard())
                 Section {
                     Button("播完当前歌曲") {
                         player.setSleepTimer(.tracks(1))
@@ -75,12 +77,17 @@ struct SleepTimerSheet: View {
                 } footer: {
                     Text("从当前歌曲算起。仅自然播放结束计数，手动切歌不计。")
                 }
+                .listRowBackground(PlayerSheetCard())
             }
             .navigationTitle("睡眠定时器")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { Button("完成") { dismiss() } }
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
         }
-        .echoPresentedSemanticReset()
+        .playerSheet()
     }
 
     private func start(_ value: Int) {

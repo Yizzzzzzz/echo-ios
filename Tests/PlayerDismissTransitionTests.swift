@@ -189,4 +189,26 @@ final class PlayerDismissTransitionTests: XCTestCase {
         XCTAssertLessThan(mid.cornerRadius, large.cornerRadius)
         XCTAssertGreaterThan(mid.cornerRadius, mini.cornerRadius)
     }
+
+    func testLandscapeFocusNeverPublishesIntermediateMiniHeroAnchors() throws {
+        var transition = ImmersiveTransition()
+        XCTAssertTrue(transition.publishesAnchor(collapsing: false))
+        for target in [true, false] {
+            let request = try XCTUnwrap(transition.begin(target))
+            XCTAssertFalse(transition.publishesAnchor(collapsing: false))
+            transition.finish(request)
+            XCTAssertTrue(transition.publishesAnchor(collapsing: false))
+            XCTAssertFalse(transition.publishesAnchor(collapsing: true))
+        }
+    }
+
+    func testRotationPreservesPortraitPageAndSettlesPendingGestures() {
+        typealias Phase = FullPlayerView.LyricsPhase
+        for phase in [Phase.cover, .draggingEnter, .returningToCover] {
+            XCTAssertEqual(phase.settledPage, .cover)
+        }
+        for phase in [Phase.lyrics, .draggingReturn, .enteringLyrics] {
+            XCTAssertEqual(phase.settledPage, .lyrics)
+        }
+    }
 }

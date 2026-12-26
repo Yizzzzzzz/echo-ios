@@ -10,15 +10,16 @@ enum SongShareHelper {
             guard !id.isEmpty, Int64(id) != nil else { return nil }
             return URL(string: "https://music.163.com/#/song?id=\(id)")
         case .bilibili:
+            let suffix = song.biliPage.flatMap { $0 > 1 ? "?p=\($0)" : nil } ?? ""
             let rawBvid = song.raw["bvid"]?.trimmingCharacters(in: .whitespacesAndNewlines)
             let candidate = (rawBvid?.isEmpty == false ? rawBvid : nil)
                 ?? song.platformId.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !candidate.isEmpty else { return nil }
             if candidate.uppercased().hasPrefix("BV") {
-                return URL(string: "https://www.bilibili.com/video/\(candidate)")
+                return URL(string: "https://www.bilibili.com/video/\(candidate)\(suffix)")
             }
             if let aid = Int64(candidate), aid > 0 {
-                return URL(string: "https://www.bilibili.com/video/av\(aid)")
+                return URL(string: "https://www.bilibili.com/video/av\(aid)\(suffix)")
             }
             return nil
         case .qq, .kugou, .kuwo, .migu:

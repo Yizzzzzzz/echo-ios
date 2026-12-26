@@ -66,9 +66,11 @@ struct SearchClient: Sendable {
         return req.object("data")
     }
 
-    func bili(_ path: String, params: [String: String]) async throws -> JSONObject {
+    func bili(_ path: String, params: [String: String], subtitleCookie: String? = nil) async throws -> JSONObject {
         let base = "https://api.bilibili.com/x/"
-        let nav = try await get(base + "web-interface/nav", headers: Self.biliHeaders)
+        var headers = Self.biliHeaders
+        if path == "player/wbi/v2" { headers["Cookie"] = subtitleCookie }
+        let nav = try await get(base + "web-interface/nav", headers: headers)
         let images = nav.object("data").object("wbi_img")
         let key = Array(["img_url", "sub_url"].compactMap {
             URL(string: images.string($0))?.deletingPathExtension().lastPathComponent
@@ -79,7 +81,7 @@ struct SearchClient: Sendable {
         values["wts"] = String(Int(Date().timeIntervalSince1970))
         let args = query(values)
         let signature = lxMD5(args + String(indices.map { key[$0] }))
-        let root = try await get(base + path + "?" + args + "&w_rid=" + signature, headers: Self.biliHeaders)
+        let root = try await get(base + path + "?" + args + "&w_rid=" + signature, headers: headers)
         guard root.string("code") == "0" else { throw URLError(.badServerResponse) }
         return root.object("data")
     }
@@ -197,6 +199,8 @@ struct SearchClient: Sendable {
                 raw["formats"] = row.rows("rateFormats").map { $0.string("formatType") }.joined(separator: ",")
             case .bilibili:
                 id = s("bvid"); title = s("title"); artist = s("author"); image = s("pic")
+                // Video search returns the first page, sometimes with its CID.
+                if s("p").isEmpty, s("page").isEmpty, s("subAudioId").isEmpty { raw["p"] = "1" }
                 let mid = s("mid")
                 if !mid.isEmpty { artistID = mid }
                 duration = s("duration").split(separator: ":").compactMap { Double($0) }.reduce(0) { $0 * 60 + $1 }

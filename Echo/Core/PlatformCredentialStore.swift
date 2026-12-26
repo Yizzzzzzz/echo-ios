@@ -78,6 +78,7 @@ final class PlatformCredentialStore: ObservableObject {
             length: trimmed.count
         )
         persistMetadata()
+        if platform == .bilibili { BiliSubtitleLoader.shared.credentialsChanged() }
         return true
     }
 
@@ -87,6 +88,7 @@ final class PlatformCredentialStore: ObservableObject {
         current.enabled = enabled
         metadata[platform] = current
         persistMetadata()
+        if platform == .bilibili { BiliSubtitleLoader.shared.credentialsChanged() }
     }
 
     func loadCredentialIfEnabled(for platform: CredentialPlatform) -> String? {
@@ -100,6 +102,7 @@ final class PlatformCredentialStore: ObservableObject {
         KeychainStore.delete(account: platform.keychainAccount)
         metadata[platform] = PlatformCredentialMeta(enabled: false, savedAt: nil, length: 0)
         persistMetadata()
+        if platform == .bilibili { BiliSubtitleLoader.shared.credentialsChanged() }
         await clearWebData(for: platform.cookieDomains)
     }
 

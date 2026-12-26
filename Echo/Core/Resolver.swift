@@ -1456,11 +1456,11 @@ struct Resolver: Sendable {
             }
             return result(item.string("url"), seconds: (Double(item.string("time")) ?? 0)/1000)
         case .bilibili:
-            let view = try await search.get("https://api.bilibili.com/x/web-interface/view?bvid=" + id, headers: SearchClient.biliHeaders)
-            let cid = view.object("data").string("cid")
-            guard !cid.isEmpty else { return nil }
-            let data = try await search.bili("player/wbi/playurl", params: [
-                "bvid":song.platformId, "cid":cid, "fnval":"16", "qn":"80", "fourk":"1"])
+            let part = try await search.biliVideoPart(song)
+            var params = ["cid": String(part.cid), "fnval": "16", "qn": "80", "fourk": "1"]
+            if let bv = part.bvid ?? song.biliBV { params["bvid"] = bv }
+            else { params["avid"] = String(part.aid) }
+            let data = try await search.bili("player/wbi/playurl", params: params)
             let streams = data.object("dash").rows("audio").sorted {
                 (Int($0.string("bandwidth")) ?? 0) > (Int($1.string("bandwidth")) ?? 0)
             }

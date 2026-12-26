@@ -152,10 +152,10 @@ struct LyricsEditorSheet: View {
             return
         }
         let trimmed = lrcText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
+        if trimmed.isEmpty && !song.isBiliSubtitleEligible {
             LyricsOverrideStore.removeOverride(for: song.id)
         } else {
-            LyricsOverrideStore.saveOverride(lrcText, for: song.id)
+            LyricsOverrideStore.saveOverride(trimmed.isEmpty ? "" : lrcText, for: song.id)
         }
         if player.currentSong?.id == song.id { player.reloadLyrics() }
         dismiss()

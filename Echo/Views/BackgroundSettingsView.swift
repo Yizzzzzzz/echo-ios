@@ -1,4 +1,5 @@
 import PhotosUI
+import Combine
 import SwiftUI
 
 @MainActor
@@ -79,26 +80,6 @@ struct BackgroundSettingsView: View {
                     }
                     Slider(value: $store.dimming, in: 0...0.8, step: 0.05)
                 }
-            }
-
-            Section {
-                Toggle("模糊封面", isOn: $store.backdrop.blurEnabled)
-                if store.backdrop.blurEnabled {
-                    VStack {
-                        LabeledContent("模糊强度", value: "\(Int(store.coverBlurAmount.rounded()))")
-                        Slider(value: $store.coverBlurAmount, in: 0...500, step: 5)
-                    }
-                    VStack {
-                        LabeledContent("压暗程度", value: "\(Int((store.coverBlurDarken * 100).rounded()))%")
-                        Slider(value: $store.coverBlurDarken, in: 0...0.8, step: 0.05)
-                    }
-                }
-                Toggle("动态背景", isOn: $store.backdrop.dynamicEnabled)
-                Toggle("音频律动", isOn: $store.backdrop.reactiveEnabled)
-            } header: {
-                Text("播放页与动效")
-            } footer: {
-                Text("音频律动会同时开启动态背景。开启「减弱动态效果」后暂停动效，低电量模式下降低帧率。")
             }
 
             Section {
@@ -220,35 +201,27 @@ struct PlayerCoverBackgroundLayer: View {
     var effectsSettled: Bool = true
 
     @ObservedObject private var store = BackgroundSettingsStore.shared
-    @State private var renderedBlurImage: UIImage?
-    @State private var renderedBlurKey: String = ""
+    @StateObject private var renderState = PlayerBackdropRenderState()
+    @ObservedObject private var colors = CoverColorStore.shared
+    @Environment(\.scenePhase) private var phase
+    @State private var retry = 0
 
-    private var cachedPalette: CoverColorPalette? {
-        CoverColorStore.shared.cachedPalette(for: coverURL)
+    private struct RenderID: Equatable {
+        let request: PlayerBackdropRenderState.Request
+        let retry: Int
     }
+
+    private var request: PlayerBackdropRenderState.Request {
+        .init(mode: store.backdrop, url: coverURL, blur: store.coverBlurAmount, darken: store.coverBlurDarken)
+    }
+
+    private var cachedPalette: CoverColorPalette? { colors.cachedPalette(for: coverURL) }
 
     private var baseGradientColors: [Color] {
-        if store.backdrop.dynamicEnabled, let palette = cachedPalette {
-            return palette.backgroundGradientColors
-        }
-        return fallbackColors
-    }
-
-    private var blurRequestID: String {
-        let urlPart = coverURL?.absoluteString ?? "none"
-        return "\(store.backdrop.rawValue)|\(urlPart)|\(Int(store.coverBlurAmount))|\(Int(store.coverBlurDarken * 100))"
-    }
-
-    private var activeBlurImage: UIImage? {
-        guard store.backdrop.blurEnabled, let coverURL else { return nil }
-        if renderedBlurKey == blurRequestID, let renderedBlurImage {
-            return renderedBlurImage
-        }
-        return PlayerBackdropImageCache.shared.memoryImage(
-            for: coverURL,
-            blurAmount: store.coverBlurAmount,
-            darken: store.coverBlurDarken
-        )
+        guard store.backdrop != .off, coverURL != nil else { return fallbackColors }
+        return cachedPalette?.backgroundGradientColors ?? [
+            Color(red: 0.20, green: 0.24, blue: 0.38), Color(red: 0.06, green: 0.08, blue: 0.16)
+        ]
     }
 
     var body: some View {
@@ -270,7 +243,7 @@ struct PlayerCoverBackgroundLayer: View {
                             effectsSettled: effectsSettled
                         )
                     }
-                } else if let blurred = activeBlurImage {
+                } else if let blurred = renderState.image(for: request) {
                     Image(uiImage: blurred)
                         .resizable()
                         .scaledToFill()
@@ -281,29 +254,17 @@ struct PlayerCoverBackgroundLayer: View {
             .frame(width: proxy.size.width, height: proxy.size.height)
             .clipped()
         }
-        .task(id: blurRequestID) {
-            guard store.backdrop.blurEnabled, let coverURL else {
-                renderedBlurImage = nil
-                renderedBlurKey = blurRequestID
-                return
+        .task(id: RenderID(request: request, retry: retry)) { [request] in
+            await renderState.render(request)
+        }
+        .onChange(of: phase) { _, next in
+            if next == .active { retry &+= 1 }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: CoverImageCache.didLoad)
+            .receive(on: DispatchQueue.main)) { event in
+            if let url = event.object as? URL, renderState.coverDidLoad(url, for: request) {
+                retry &+= 1
             }
-            if let hit = PlayerBackdropImageCache.shared.memoryImage(
-                for: coverURL,
-                blurAmount: store.coverBlurAmount,
-                darken: store.coverBlurDarken
-            ) {
-                renderedBlurImage = hit
-                renderedBlurKey = blurRequestID
-                return
-            }
-            let image = await PlayerBackdropImageCache.shared.blurredImage(
-                for: coverURL,
-                blurAmount: store.coverBlurAmount,
-                darken: store.coverBlurDarken
-            )
-            guard !Task.isCancelled else { return }
-            renderedBlurImage = image
-            renderedBlurKey = blurRequestID
         }
     }
 }

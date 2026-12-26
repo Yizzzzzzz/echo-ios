@@ -7,6 +7,34 @@ struct ListenTogetherView: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
+        Group {
+            if fromPlayer {
+                GeometryReader { geometry in
+                    ScrollView {
+                        explanation
+                            .padding(.vertical)
+                            .frame(maxWidth: .infinity, minHeight: geometry.size.height)
+                    }
+                    .scrollBounceBehavior(.basedOnSize)
+                }
+            } else {
+                explanation
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(EchoSurfaceTokens.level0.ignoresSafeArea())
+            }
+        }
+        .navigationTitle("一起听")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if fromPlayer {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private var explanation: some View {
         VStack(spacing: 16) {
             Image(systemName: "person.2.wave.2")
                 .font(.system(size: 48))
@@ -21,17 +49,6 @@ struct ListenTogetherView: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 32)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(EchoSurfaceTokens.level0.ignoresSafeArea())
-        .navigationTitle("一起听")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            if fromPlayer {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成") { dismiss() }
-                }
-            }
         }
     }
 }

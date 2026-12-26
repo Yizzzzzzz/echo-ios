@@ -56,7 +56,7 @@ enum RecognizedLink: Equatable, Sendable {
     case neteaseSong(id: String)
     case neteasePlaylist(id: String)
     case neteaseArtist(id: String)
-    case bilibiliVideo(bvid: String)
+    case bilibiliVideo(bvid: String, page: Int? = nil)
     case bilibiliUploader(mid: String)
     case qqSong(mid: String)
     case kugouShare(url: String)
@@ -105,8 +105,11 @@ enum LinkRecognizer {
         }
 
         // 5. Standalone or embedded Bilibili BV id (case-sensitive with alphanumeric boundaries)
-        if let bv = firstMatch(in: text, pattern: #"(?<![0-9A-Za-z])BV1[0-9A-Za-z]{9}(?![0-9A-Za-z])"#, caseSensitive: true) {
-            return .bilibiliVideo(bvid: bv)
+        if let bv = firstMatch(in: text, pattern: #"(?<![0-9A-Za-z])BV1[0-9A-Za-z]{9}(?![0-9A-Za-z])"#, caseSensitive: true),
+           let range = text.range(of: bv) {
+            let tail = String(text[range.upperBound...].prefix { !$0.isWhitespace && $0 != "#" })
+            let page = firstCapture(in: tail, pattern: #"[?&]p=(\d+)(?!\d)"#).flatMap(Int.init)
+            return .bilibiliVideo(bvid: bv, page: page.flatMap { $0 > 0 ? $0 : nil })
         }
 
         return nil
@@ -410,10 +413,13 @@ extension SearchClient {
         return try HomeFeed.parseTracks(root.rows("songs")).first
     }
 
-    func fetchBiliVideoByBvid(_ bvid: String) async throws -> Song? {
-        let root = try await get("https://api.bilibili.com/x/web-interface/view?bvid=\(encoded(bvid))", headers: Self.biliHeaders)
-        guard root.string("code") == "0" else { throw URLError(.badServerResponse) }
-        let data = root.object("data")
+    func fetchBiliVideoByBvid(_ bvid: String, page: Int? = nil) async throws -> Song? {
+        let data = try await biliView(["bvid": bvid])
+        return try Self.parseBiliVideo(data, bvid: bvid, page: page)
+    }
+
+    static func parseBiliVideo(_ data: JSONObject, bvid: String, page: Int?) throws -> Song? {
+        let part = try BiliVideoPart.select(data, cid: nil, page: page ?? 1, title: "")
         let title = data.string("title")
         guard !title.isEmpty else { return nil }
         let owner = data.object("owner")
@@ -421,12 +427,13 @@ extension SearchClient {
         return Song(
             platform: .bilibili,
             platformId: bvid,
-            title: title,
+            title: part.page > 1 && !part.title.isEmpty ? part.title : title,
             artist: owner.string("name"),
             album: nil,
             coverURL: Self.normalizedURL(data.string("pic")),
-            duration: Double(data.string("duration")),
-            raw: ["bvid": bvid, "mid": mid],
+            duration: part.duration ?? Double(data.string("duration")),
+            raw: ["bvid": bvid, "mid": mid, "aid": String(part.aid), "cid": String(part.cid),
+                  "p": String(part.page), "biliResolved": "1"],
             artistId: mid.isEmpty ? nil : mid
         )
     }
