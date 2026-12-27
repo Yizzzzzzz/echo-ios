@@ -11,6 +11,9 @@ struct NlaSettingsSection: View {
                 get: { nla.enabled }, set: { nla.setEnabled($0, player: player) }
             ))
             if nla.enabled {
+                Toggle("自动校准歌词偏移（实验性）", isOn: Binding(
+                    get: { nla.autoOffsetEnabled }, set: { nla.setAutoOffsetEnabled($0, player: player) }
+                ))
                 NavigationLink {
                     NlaModelManagement(nla: nla)
                 } label: {
@@ -18,10 +21,19 @@ struct NlaSettingsSection: View {
                 }
             }
         } footer: {
-            Text(nla.enabled ? "已开启手动入口。仅在手动操作时下载模型或对齐歌曲。" :
-                    "默认关闭 · 基于 NeriPlayer 的 nla-t-v1 模型（CC BY-NC-SA 4.0）")
+            Text(footerText)
         }
         .onAppear { if nla.enabled { nla.refreshUsage() } }
+    }
+
+    private var footerText: String {
+        if !nla.enabled {
+            return "默认关闭 · 基于 NeriPlayer 的 nla-t-v1 模型（CC BY-NC-SA 4.0）"
+        }
+        if nla.autoOffsetEnabled {
+            return "自动校准仅对本地、已下载或已有完整缓存的歌曲在已安装模型时运行，绝不自动下载音频或模型，只调整单曲歌词延迟；逐字对齐仍需手动触发。"
+        }
+        return "已开启手动入口。仅在手动操作时下载模型或对齐歌曲。若开启自动校准，仅使用本地、已下载或完整缓存音频，绝不自动下载音频或模型，只调整单曲歌词延迟；逐字仍需手动。"
     }
 }
 
@@ -151,5 +163,70 @@ struct NlaSongActions: View {
             .controlSize(.small)
         }
         .onAppear { nla.refreshSidecar(player) }
+    }
+}
+
+/// 顶层自动校准撤销条宿主：独立订阅 NlaController，避免主界面随 NLA 状态重绘。
+@MainActor
+struct NlaAutoOffsetUndoOverlay: View {
+    @EnvironmentObject private var player: AudioPlayerManager
+    @ObservedObject var nla: NlaController
+
+    var body: some View {
+        Group {
+            if let notice = nla.undoNotice {
+                NlaAutoOffsetUndoBar(
+                    notice: notice,
+                    onUndo: { nla.undoAutoOffset(player) },
+                    onDismiss: { nla.dismissUndoNotice() }
+                )
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: nla.undoNotice)
+    }
+}
+
+@MainActor
+struct NlaAutoOffsetUndoBar: View {
+    let notice: NlaAutoOffsetUndoNotice
+    let onUndo: () -> Void
+    let onDismiss: () -> Void
+
+    private var offsetText: String {
+        String(format: "%+.1fs", notice.offsetSeconds)
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("已自动校准歌词偏移 \(offsetText)")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(notice.songTitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            Button("撤销", action: onUndo)
+                .font(.subheadline.weight(.semibold))
+                .buttonStyle(.borderless)
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭提示")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .echoGlassCapsule(fallback: .regular)
+        .padding(.top, 8)
+        .padding(.horizontal, 16)
     }
 }

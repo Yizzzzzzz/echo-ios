@@ -208,6 +208,30 @@ struct FullPlayerView: View {
     @State private var songWikiTarget: Song?
     @State private var exportingAudioFile: ExportedAudioFileItem?
 
+    private var dismissPreferences: Bool {
+        let sheet = showQueueSheet || showQualitySheet || showSourceSwitchSheet || showDlnaCastSheet ||
+            subtitleSong != nil || showLyricsEditor || showArtworkPreview || editing != nil ||
+            addingToPlaylist != nil || together || showTimer || artistDetailSong != nil ||
+            songWikiTarget != nil || exportingAudioFile != nil
+        return LyricQuickPreferencesLayout.shouldClose(
+            immersive: isImmersive || immersion.running, selecting: lyricsSelectingLines, sheet: sheet,
+            leaving: !isOverlayEffectsSettled || isCollapsingOrDragging, modeMenu: showPlayModeMenu,
+            changingPage: lyricsTransitioning)
+    }
+
+    private func openPreferences() {
+        closePlayModeMenu()
+        guard !dismissPreferences else { return }
+        showLyricPreferences = true
+    }
+
+    private func closePreferences() { showLyricPreferences = false }
+
+    private var preferencesScrim: some View {
+        Color.clear.contentShape(Rectangle()).onTapGesture(perform: closePreferences)
+            .accessibilityLabel("关闭歌词偏好")
+    }
+
     private var showPlayModeMenu: Bool { playModePopup.isPresented }
 
     private var isShowingLyrics: Bool {
@@ -272,6 +296,7 @@ struct FullPlayerView: View {
         guard !immersion.running, !isOverlayTransitioning,
               !isOverlayInteractiveDismiss,
               !lyricsTransitioning else { return false }
+        closePreferences()
         closePlayModeMenu()
         if let onDismiss {
             onDismiss()
@@ -388,7 +413,7 @@ struct FullPlayerView: View {
 
     /// 全页左边缘热区右滑：封面态映射为向下缩小收进迷你播放器，歌词态跟手返回封面。
     private func edgeDragChanged(_ value: DragGesture.Value, width: CGFloat) {
-        guard !isImmersive, !isOverlayTransitioning else { return }
+        guard !showLyricPreferences, !isImmersive, !isOverlayTransitioning else { return }
         guard edgeDragDirection != .ignored else { return }
         let dx = value.translation.width
         let dy = value.translation.height
@@ -472,7 +497,7 @@ struct FullPlayerView: View {
     /// 20pt 左右边缘排除，方向锁定（横向须 > 纵向 1.4 倍）后左滑跟手进歌词、右滑跟手缩小收起；
     /// 纵向锁定为上滑进歌词 / 下滑收起，不抢顶部按钮、歌手/音质按钮与歌词预览点击。
     private func coverDragChanged(_ value: DragGesture.Value, width: CGFloat, horizontalEnabled: Bool) {
-        guard !isImmersive, !isOverlayTransitioning else { return }
+        guard !showLyricPreferences, !isImmersive, !isOverlayTransitioning else { return }
         // 左边缘手势已接管时让权，避免同一拖动双重提交。
         if edgeDragDirection == .exiting || edgeDragDirection == .returning {
             coverDragDirection = .ignored
@@ -595,6 +620,7 @@ struct FullPlayerView: View {
     }
 
     private func handlePlayModeButtonTap() {
+        closePreferences()
         EchoHaptics.impact(.light)
         let outcome: (shouldCycle: Bool, generation: UInt64)
         if playModePopup.isPresented {
@@ -720,6 +746,7 @@ struct FullPlayerView: View {
             .onChange(of: metrics) { previous, current in
                 if immersion.running { immersion.interrupt() }
                 closePlayModeMenu()
+                closePreferences()
                 guard previous.usesLandscapePlayer != current.usesLandscapePlayer else { return }
                 lyricsSelectingLines = false
                 if current.usesLandscapePlayer {
@@ -758,7 +785,7 @@ struct FullPlayerView: View {
                         guard !isLandscape else { return }
                         edgeDragEnded(value, width: geometry.size.width)
                     },
-                including: isLandscape ? .subviews : .all
+                including: isLandscape || showLyricPreferences ? .subviews : .all
             )
             .onChange(of: edgeDragActive) { _, active in
                 if !active { edgeDragCancelled() }
@@ -776,7 +803,7 @@ struct FullPlayerView: View {
                         closePlayer()
                     }
                 },
-                including: isLandscape ? .subviews : .all
+                including: isLandscape || showLyricPreferences ? .subviews : .all
             )
         }
         .coordinateSpace(name: "FullPlayerRoot")
@@ -833,6 +860,7 @@ struct FullPlayerView: View {
                 UIApplication.shared.isIdleTimerDisabled = true
             }
         }
+        .onChange(of: dismissPreferences) { _, close in if close { closePreferences() } }
         .onChange(of: isShowingLyrics) { _, showing in
             if showing { closePlayModeMenu() }
         }
@@ -852,6 +880,7 @@ struct FullPlayerView: View {
             UIApplication.shared.isIdleTimerDisabled = newValue
         }
         .onDisappear {
+            closePreferences()
             immersion.interrupt()
             fallbackDismissProgress = 0
             fallbackDismissing = false
@@ -973,6 +1002,9 @@ struct FullPlayerView: View {
             onShowArtwork: { showArtworkPreview = true },
             onEditSong: { editing = $0 },
             onShowSourceSwitch: { showSourceSwitchSheet = true },
+            preferencesOpen: showLyricPreferences,
+            onShowLyricPreferences: openPreferences,
+            onCloseLyricPreferences: closePreferences,
             onImmersive: {
                 enterImmersion(landscape: landscape)
             }
@@ -991,7 +1023,9 @@ struct FullPlayerView: View {
         coverOffsetY: CGFloat = 0
     ) -> some View {
         let horizontalPad: CGFloat = isCompact ? 20 : 24
+        let dock = showLyricPreferences && lyricsPhase == .cover
         let coverSize = min(
+            dock ? max(60, size.height - 510) : size.width,
             size.width - (isCompact ? 64 : 48),
             max(160, size.height * (isCompact ? 0.34 : 0.42))
         )
@@ -1026,7 +1060,7 @@ struct FullPlayerView: View {
                 )
                 .scaleEffect(coverScale)
                 .offset(y: coverOffsetY)
-                if toolbarPosition == .belowCover {
+                if toolbarPosition == .belowCover && !dock {
                     bottomGlassCapsule(isCompact: isCompact)
                         .padding(.horizontal, horizontalPad)
                         .opacity(chrome)
@@ -1059,11 +1093,19 @@ struct FullPlayerView: View {
                 if !active { coverDragCancelled() }
             }
 
-            transportSection(isCompact: isCompact, progressVisible: chrome > 0 && effectsSettled, effectsSettled: effectsSettled)
-                .padding(.horizontal, horizontalPad)
-                .opacity(chrome)
-                .modifier(chromeTransition)
-            if toolbarPosition == .bottom {
+            .overlay { if dock { preferencesScrim } }
+
+            if !dock || size.height >= 580 {
+                transportSection(isCompact: isCompact, progressVisible: chrome > 0 && effectsSettled, effectsSettled: effectsSettled)
+                    .padding(.horizontal, horizontalPad)
+                    .opacity(chrome)
+                    .modifier(chromeTransition)
+            } else {
+                PlayerProgressBarLeaf(isActive: effectsSettled).padding(.horizontal, horizontalPad)
+            }
+            if dock {
+                LyricQuickPreferencesDock(close: closePreferences).padding(.horizontal, horizontalPad)
+            } else if toolbarPosition == .bottom {
                 bottomGlassCapsule(isCompact: isCompact)
                     .padding(.horizontal, horizontalPad)
                     .opacity(chrome)
@@ -1078,6 +1120,7 @@ struct FullPlayerView: View {
 
     private func enterImmersion(landscape: Bool) {
         guard isOverlayEffectsSettled, !isImmersive else { return }
+        closePreferences()
         if landscape {
             animateImmersion(true)
         } else {
@@ -1136,6 +1179,16 @@ struct FullPlayerView: View {
                 .frame(width: activeLeftWidth, height: size.height)
             } else {
                 column
+            }
+            if showLyricPreferences && !isImmersive {
+                ZStack(alignment: .bottom) {
+                    preferencesScrim
+                    LyricQuickPreferencesDock(close: closePreferences)
+                        .frame(width: LyricQuickPreferencesLayout.width(available: size.width, leftColumn: activeLeftWidth))
+                        .padding(.bottom, 6)
+                }
+                .frame(width: activeLeftWidth, height: size.height)
+                .clipped()
             }
         }
         .frame(width: size.width, height: size.height, alignment: .topLeading)
@@ -1390,7 +1443,7 @@ struct FullPlayerView: View {
                                 )
                             },
                             onShowBiliSubtitles: boundSong.isBiliSubtitleEligible ? { subtitleSong = boundSong } : nil,
-                            onShowLyricPreferences: { showLyricPreferences = true },
+                            onShowLyricPreferences: openPreferences,
                             onStartSelectingLines: {
                                 if player.lyrics.isEmpty { showLyricsEditor = true }
                                 else { selectLinesRequest += 1 }
@@ -1406,10 +1459,7 @@ struct FullPlayerView: View {
                         )
                         PlayerMoreOptionsMenuLeaf(state: menuState, actions: menuActions)
                             .equatable()
-                            .popover(isPresented: $showLyricPreferences, arrowEdge: .top) {
-                                LyricQuickPreferencesPopover()
-                                    .presentationCompactAdaptation(.popover)
-                            }
+
                     } else {
                         Image(systemName: "ellipsis")
                             .font(.system(size: 18, weight: .semibold))

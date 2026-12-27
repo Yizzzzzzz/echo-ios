@@ -14,6 +14,54 @@ extension NlaWorker {
         return try NlaCTC.yrc(logits: &logits, lines: source.lines, table: table)
     }
 
+    /// 轻量自动全局偏移探测：仅对锚定歌词窗口覆盖的本地/缓存音频做局部解码与推理，
+    /// 复用现有 `infer`，绝不下载模型或音频，不读写 NLA 逐字缓存。
+    func estimateGlobalOffset(_ source: NlaSource, audio: NlaAudio, localURL: URL,
+                              storage: NlaStorage) async throws -> NlaGlobalOffsetEstimate? {
+        try Task.checkCancellation()
+        try storage.verify()
+        let assetDuration = try await audioDuration(localURL)
+        guard NlaCTC.isEligibleForAutoOffset(lines: source.lines, audioDurationSeconds: assetDuration) else {
+            return nil
+        }
+        let table = try NlaPronunciation(Data(contentsOf: storage.file(.pronunciation)))
+        try Task.checkCancellation()
+        guard let rangeMS = NlaCTC.anchorAudioRangeMS(
+            lines: source.lines,
+            table: table,
+            audioDurationSeconds: assetDuration
+        ) else {
+            return nil
+        }
+        let segment = try await inferLocalSegment(
+            audio: audio,
+            localURL: localURL,
+            rangeMS: rangeMS,
+            model: storage.file(.model)
+        )
+        try Task.checkCancellation()
+        var logits = segment.logits
+        try NlaCTC.logSoftmax(&logits)
+        return try NlaCTC.estimateGlobalOffset(
+            logProbs: logits,
+            lines: source.lines,
+            table: table,
+            originMS: segment.originMS,
+            audioDurationSeconds: assetDuration
+        )
+    }
+
+    // 局部 PCM 与 Module 仅在此阶段持有，退出即释放，避免与 CTC 回溯并存峰值内存。
+    private func inferLocalSegment(audio: NlaAudio, localURL: URL, rangeMS: Range<Int>,
+                                   model: URL) async throws -> (logits: [Float], originMS: Int) {
+        let segment = try await audio.localSamples(at: localURL, rangeMS: rangeMS)
+        try Task.checkCancellation()
+        let logits = try autoreleasepool {
+            try infer(segment.pcm, model: model, progress: { _ in })
+        }
+        return (logits, segment.originMS)
+    }
+
     // 整曲 PCM 和 Module 仅在此阶段持有，退出后再加载 NPR1 和构建 CTC 回溯表。
     private func inferAudio(_ audio: NlaAudio, model: URL, progress: @escaping NlaProgress) async throws -> [Float] {
         let pcm = try await audio.samples(progress: progress)

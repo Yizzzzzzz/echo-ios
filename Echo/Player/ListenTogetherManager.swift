@@ -47,6 +47,7 @@ final class ListenTogetherManager: ObservableObject {
     @Published var statusMessage: String?
     @Published var errorMessage: String?
 
+    private(set) var enteringRoom = false
     private var wsUrl: String?
     private var reconnect: Task<Void, Never>?
     private var delay = 1
@@ -160,6 +161,10 @@ final class ListenTogetherManager: ObservableObject {
             errorMessage = "请先播放可分享的在线歌曲"
             return
         }
+        let admission = ListenTogetherCoordinator.shared.admission(.cloud)
+        guard admission == .allowed else { errorMessage = admission.errorDescription; return }
+        enteringRoom = true
+        defer { enteringRoom = false }
         isBusy = true
         errorMessage = nil
         statusMessage = nil
@@ -192,6 +197,10 @@ final class ListenTogetherManager: ObservableObject {
             return
         }
 
+        let admission = ListenTogetherCoordinator.shared.admission(.cloud)
+        guard admission == .allowed else { errorMessage = admission.errorDescription; return }
+        enteringRoom = true
+        defer { enteringRoom = false }
         isBusy = true
         errorMessage = nil
         statusMessage = nil

@@ -3,17 +3,6 @@ import QuartzCore
 import SwiftUI
 import UIKit
 
-/// 紧凑布局只改变留白，原文和副歌词始终使用歌词页设置。
-struct LyricsTypography: Equatable {
-    let primary: CGFloat
-    let secondary: CGFloat
-
-    init(page: Double, translation: Double) {
-        primary = max(20, CGFloat(page))
-        secondary = max(13, CGFloat(translation))
-    }
-}
-
 @MainActor
 struct LyricsView: View {
     var embedded: Bool = false
@@ -45,6 +34,9 @@ struct LyricsView: View {
     var onShowArtwork: (() -> Void)? = nil
     var onEditSong: ((Song) -> Void)? = nil
     var onShowSourceSwitch: (() -> Void)? = nil
+    var preferencesOpen = false
+    var onShowLyricPreferences: () -> Void = {}
+    var onCloseLyricPreferences: () -> Void = {}
     var onImmersive: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
@@ -76,11 +68,15 @@ struct LyricsView: View {
     @State private var showShareSheet = false
     @State private var subtitleSong: Song?
     @State private var showEditorSheet = false
-    @State private var showQuickPreferences = false
     @State private var showLocalTimerSheet = false
     @State private var showLocalQueueSheet = false
     @State private var localAddingToPlaylist: Song?
     @State private var exportingAudioFile: ExportedAudioFileItem?
+
+    private var localSheetOpen: Bool {
+        subtitleSong != nil || showEditorSheet || showLocalTimerSheet || showLocalQueueSheet ||
+        localAddingToPlaylist != nil || exportingAudioFile != nil || showShareSheet
+    }
 
     private var displayMode: LyricDisplayMode {
         LyricDisplayMode(rawValue: displayModeRaw) ?? .bilingual
@@ -170,7 +166,12 @@ struct LyricsView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .scrollDisabled(direction == .returning)
                 .contentShape(Rectangle())
-                .simultaneousGesture(returnGesture)
+                .simultaneousGesture(returnGesture, including: preferencesOpen ? .subviews : .all)
+                .overlay {
+                    if preferencesOpen && showsBottom {
+                        Color.clear.contentShape(Rectangle()).onTapGesture(perform: onCloseLyricPreferences)
+                    }
+                }
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     if showsBottom || isSelectingLines {
                         Group {
@@ -182,6 +183,8 @@ struct LyricsView: View {
                                         .labelStyle(.iconOnly)
                                         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                                 }
+                            } else if preferencesOpen {
+                                LyricQuickPreferencesDock(close: onCloseLyricPreferences)
                             } else {
                                 bottomSection
                             }
@@ -245,6 +248,12 @@ struct LyricsView: View {
                 selectedLineIds.removeAll()
             }
         }
+        .onChange(of: preferencesOpen) { _, open in
+            if open { clearManualScrollState() }
+        }
+        .onChange(of: localSheetOpen) { _, open in
+            if open { onCloseLyricPreferences() }
+        }
         .sheet(item: $subtitleSong) { BiliSubtitlePicker(song: $0) }
         .sheet(isPresented: $showEditorSheet) { LyricsEditorSheet() }
         .sheet(isPresented: $showLocalTimerSheet) { SleepTimerSheet() }
@@ -272,7 +281,7 @@ struct LyricsView: View {
         DragGesture(minimumDistance: 12, coordinateSpace: .global)
             .updating($dragActive) { _, active, _ in active = true }
             .onChanged { value in
-                guard showsHeader, !isSelectingLines, isActive, direction != .ignored else { return }
+                guard !preferencesOpen, showsHeader, !isSelectingLines, isActive, direction != .ignored else { return }
                 let dx = value.translation.width
                 let dy = abs(value.translation.height)
                 if direction == .undecided {
@@ -489,10 +498,7 @@ struct LyricsView: View {
                         .accessibilityLabel(player.lyrics.isEmpty ? "编辑与匹配歌词" : "选行分享歌词")
 
                         lyricsMoreOptionsMenu
-                            .popover(isPresented: $showQuickPreferences, arrowEdge: .top) {
-                                LyricQuickPreferencesPopover()
-                                    .presentationCompactAdaptation(.popover)
-                            }
+
                     }
 
                     Button { handleBack() } label: {
@@ -621,7 +627,7 @@ struct LyricsView: View {
                 )
             },
             onShowBiliSubtitles: song?.isBiliSubtitleEligible == true ? { subtitleSong = song } : nil,
-            onShowLyricPreferences: { showQuickPreferences = true },
+            onShowLyricPreferences: onShowLyricPreferences,
             onStartSelectingLines: {
                 guard !player.lyrics.isEmpty else {
                     showEditorSheet = true
@@ -681,7 +687,7 @@ struct LyricsView: View {
 
     private var linesList: some View {
         GeometryReader { listGeo in
-            let viewportHeight = listGeo.size.height
+            let viewportHeight = max(0, listGeo.size.height - listGeo.safeAreaInsets.bottom)
             let lineSpacing: CGFloat = isCompact ? 18 : 24
             // 行间距只在相邻行之间，首尾外侧没有；计入会使首尾留白不足无法居中。
             let estimatedLineHeight = typography.primary * 1.25 + 8
@@ -716,6 +722,12 @@ struct LyricsView: View {
                     .background(alignment: .bottom) { immersiveBlank.frame(height: centerPadding) }
                 }
                 .frame(width: listGeo.size.width, height: viewportHeight)
+                .onChange(of: preferencesOpen) { _, open in
+                    if open { proxy.scrollTo(player.currentLyricIndex ?? 0, anchor: .center) }
+                }
+                .onChange(of: typography) { _, _ in
+                    if preferencesOpen { proxy.scrollTo(player.currentLyricIndex ?? 0, anchor: .center) }
+                }
                 .simultaneousGesture(manualScrollGesture)
                 .mask(
                     LinearGradient(

@@ -140,8 +140,8 @@ struct LyricsSettingsView: View {
     @AppStorage(EchoPlayerStorageKeys.biliSubtitleLanguage) private var subtitleLanguage = ""
     @AppStorage(EchoPlayerStorageKeys.biliSubtitleAiOnly) private var subtitleAI = true
     @AppStorage(EchoPlayerStorageKeys.coverLyricFontSize) private var coverFontSize: Double = 16
-    @AppStorage(EchoPlayerStorageKeys.pageLyricFontSize) private var pageFontSize: Double = 20
-    @AppStorage(EchoPlayerStorageKeys.translationFontSize) private var translationFontSize: Double = 14
+    @AppStorage(EchoPlayerStorageKeys.pageLyricFontSize) private var pageFontSize: Double = 24
+    @AppStorage(EchoPlayerStorageKeys.translationFontSize) private var translationFontSize: Double = 15
     @AppStorage(EchoPlayerStorageKeys.inactiveLyricBlurEnabled) private var inactiveBlurEnabled = false
     @AppStorage(EchoPlayerStorageKeys.inactiveLyricBlurRadius) private var inactiveBlurRadius: Double = 1.6
     @State private var defaultOffsets: [LyricOffsetSourceKey: Double] = {
@@ -249,18 +249,18 @@ struct LyricsSettingsView: View {
                     HStack {
                         Text("歌词页字号")
                         Spacer()
-                        Text("\(Int(pageFontSize)) pt").foregroundStyle(.secondary).monospacedDigit()
+                        Text("\(Int(LyricsTypography.clamp(pageFontSize, LyricsTypography.primaryRange))) pt").foregroundStyle(.secondary).monospacedDigit()
                     }
-                    Slider(value: $pageFontSize, in: 14...32, step: 1)
+                    Slider(value: $pageFontSize.lyricSize(in: LyricsTypography.primaryRange), in: LyricsTypography.primaryRange, step: 1)
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text("翻译 / 音译字号")
                         Spacer()
-                        Text("\(Int(translationFontSize)) pt").foregroundStyle(.secondary).monospacedDigit()
+                        Text("\(Int(LyricsTypography.clamp(translationFontSize, LyricsTypography.secondaryRange))) pt").foregroundStyle(.secondary).monospacedDigit()
                     }
-                    Slider(value: $translationFontSize, in: 11...22, step: 1)
+                    Slider(value: $translationFontSize.lyricSize(in: LyricsTypography.secondaryRange), in: LyricsTypography.secondaryRange, step: 1)
                 }
             }
 

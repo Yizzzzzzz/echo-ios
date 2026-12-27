@@ -434,6 +434,37 @@ extension View {
     }
 }
 
+enum EchoGlassContrast {
+    /// Whether glass surfaces should fall back to an opaque solid fill for legibility.
+    static func prefersSolid(reduceTransparency: Bool, contrast: ColorSchemeContrast) -> Bool {
+        reduceTransparency || contrast == .increased
+    }
+
+    /// Adaptive tint opacity for glass surfaces (prominent/selected vs subtle).
+    static func tintFillOpacity(emphasized: Bool, enabled: Bool = true) -> Double {
+        (emphasized ? 0.26 : 0.12) * (enabled ? 1 : 0.5)
+    }
+
+    /// Adaptive border stroke opacity matching light/dark contrast needs.
+    static func strokeOpacity(
+        scheme: ColorScheme,
+        solid: Bool,
+        emphasized: Bool = true,
+        enabled: Bool = true
+    ) -> Double {
+        guard enabled else { return 0.16 }
+        if solid { return 1 }
+        if emphasized {
+            return scheme == .dark ? 0.38 : 0.28
+        }
+        return scheme == .dark ? 0.20 : 0.12
+    }
+
+    static func strokeWidth(solid: Bool) -> CGFloat {
+        solid ? 1 : 0.75
+    }
+}
+
 struct EchoGlassActionButtonStyle: ButtonStyle {
     @Environment(\.accessibilityReduceTransparency) private var reduce
     @Environment(\.colorSchemeContrast) private var contrast
@@ -452,11 +483,11 @@ struct EchoGlassActionButtonStyle: ButtonStyle {
     }
 
     func makeBody(configuration: Configuration) -> some View {
-        let solid = reduce || contrast == .increased
+        let solid = EchoGlassContrast.prefersSolid(reduceTransparency: reduce, contrast: contrast)
         let tint: Color = configuration.role == .destructive ? .red :
             (prominent ? theme.safeTintColor : .primary)
         let emphasis = configuration.role == .destructive || prominent
-        let fill = tint.opacity((emphasis ? 0.26 : 0.12) * (enabled ? 1 : 0.5))
+        let fill = tint.opacity(EchoGlassContrast.tintFillOpacity(emphasized: emphasis, enabled: enabled))
         let inset = Self.padding(for: size)
         let label = configuration.label
             .foregroundStyle(configuration.role == .destructive ? Color.red : Color.primary)
@@ -478,9 +509,131 @@ struct EchoGlassActionButtonStyle: ButtonStyle {
                 #endif
             }
         }
-        .overlay(Capsule().stroke(tint.opacity(enabled ? (solid ? 1 : (scheme == .dark ? 0.38 : 0.28)) : 0.16),
-                                  lineWidth: solid ? 1 : 0.75))
+        .overlay(
+            Capsule().stroke(
+                tint.opacity(EchoGlassContrast.strokeOpacity(scheme: scheme, solid: solid, enabled: enabled)),
+                lineWidth: EchoGlassContrast.strokeWidth(solid: solid)
+            )
+        )
         .shadow(color: .black.opacity(0.12), radius: 2, y: 1)
         .scaleEffect(enabled && configuration.isPressed ? 0.96 : 1)
+    }
+}
+
+/// Adaptive Liquid Glass capsule button style for selectable chips (light/dark/wallpaper safe).
+struct EchoGlassChipButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceTransparency) private var reduce
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.isEnabled) private var enabled
+    @EnvironmentObject private var theme: ThemeManager
+
+    var selected: Bool
+    var horizontalPadding: CGFloat = 14
+    var height: CGFloat = 32
+
+    func makeBody(configuration: Configuration) -> some View {
+        let solid = EchoGlassContrast.prefersSolid(reduceTransparency: reduce, contrast: contrast)
+        let palette = theme.activePalette
+        let safeTint = theme.safeTintColor
+        let selectedFill = safeTint.opacity(
+            EchoGlassContrast.tintFillOpacity(emphasized: true, enabled: enabled)
+        )
+        let unselectedMaterialTint = Color.white.opacity(
+            (scheme == .dark ? 0.08 : 0.45) * (enabled ? 1 : 0.5)
+        )
+        let selectedStroke = safeTint.opacity(
+            EchoGlassContrast.strokeOpacity(scheme: scheme, solid: solid, emphasized: true, enabled: enabled)
+        )
+        let unselectedMaterialStroke = Color.primary.opacity(
+            EchoGlassContrast.strokeOpacity(scheme: scheme, solid: false, emphasized: false, enabled: enabled)
+        )
+
+        let foreground: Color = (solid && selected)
+            ? EchoSurfaceTokens.selectedForeground(palette: palette)
+            : .primary
+
+        let label = configuration.label
+            .font(.subheadline.weight(selected ? .semibold : .medium))
+            .foregroundStyle(foreground)
+            .opacity(enabled ? 1 : 0.42)
+            .padding(.horizontal, horizontalPadding)
+            .frame(height: height)
+            .contentShape(Capsule())
+
+        Group {
+            if solid {
+                label
+                    .background(
+                        selected
+                            ? EchoSurfaceTokens.selectedBackground(palette: palette)
+                            : EchoSurfaceTokens.unselectedCapsule(coverActive: false, reduceTransparency: true),
+                        in: Capsule()
+                    )
+                    .overlay {
+                        if contrast == .increased {
+                            Capsule().strokeBorder(
+                                selected ? selectedStroke : EchoBorderTokens.strokeColor,
+                                lineWidth: EchoBorderTokens.strokeWidth(contrast: contrast, reduceTransparency: reduce)
+                            )
+                        }
+                    }
+            } else {
+                #if compiler(>=6.2)
+                if #available(iOS 26, *) {
+                    if selected {
+                        label
+                            .glassEffect(.regular.tint(selectedFill).interactive(enabled), in: .capsule)
+                            .overlay {
+                                Capsule().strokeBorder(
+                                    selectedStroke,
+                                    lineWidth: EchoGlassContrast.strokeWidth(solid: false)
+                                )
+                            }
+                    } else {
+                        label
+                            .glassEffect(.regular.interactive(enabled), in: .capsule)
+                    }
+                } else {
+                    materialFallback(
+                        label,
+                        selectedFill: selectedFill,
+                        unselectedTint: unselectedMaterialTint,
+                        selectedStroke: selectedStroke,
+                        unselectedStroke: unselectedMaterialStroke
+                    )
+                }
+                #else
+                materialFallback(
+                    label,
+                    selectedFill: selectedFill,
+                    unselectedTint: unselectedMaterialTint,
+                    selectedStroke: selectedStroke,
+                    unselectedStroke: unselectedMaterialStroke
+                )
+                #endif
+            }
+        }
+        .scaleEffect(enabled && configuration.isPressed ? 0.96 : 1)
+        .animation(.easeOut(duration: 0.16), value: configuration.isPressed)
+    }
+
+    private func materialFallback<Label: View>(
+        _ label: Label,
+        selectedFill: Color,
+        unselectedTint: Color,
+        selectedStroke: Color,
+        unselectedStroke: Color
+    ) -> some View {
+        label
+            .background(selected ? selectedFill : unselectedTint, in: Capsule())
+            .background(.regularMaterial, in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(
+                    selected ? selectedStroke : unselectedStroke,
+                    lineWidth: EchoGlassContrast.strokeWidth(solid: false)
+                )
+            }
+            .shadow(color: .black.opacity(scheme == .dark ? 0.16 : 0.06), radius: 2, y: 1)
     }
 }

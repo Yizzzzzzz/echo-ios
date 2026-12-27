@@ -49,6 +49,7 @@ struct EchoApp: App {
                 playerManager.attachDownloadStore(downloadStore)
                 playerManager.attachLocalMusicStore(localMusicStore)
                 ListenTogetherManager.shared.attachPlayer(playerManager)
+                LanListenTogetherManager.shared.attachPlayer(playerManager)
                 if !safeModeManager.shouldEnterSafeMode {
                     safeModeManager.markLaunchHealthy()
                     LogStore.shared.log("Echo 启动完成", level: .info, category: "App")
@@ -79,8 +80,10 @@ struct EchoApp: App {
                 }
             }
             .onChange(of: scenePhase) { _, phase in
+                if phase == .background { LanListenTogetherManager.shared.background() }
                 if phase == .active {
                     ListenTogetherManager.shared.foreground()
+                    LanListenTogetherManager.shared.foreground()
                     prewarmPlayerBackdrop(for: currentCoverURL)
                     themeManager.applyColorSchemePreference()
                     if !safeModeManager.shouldEnterSafeMode {
@@ -293,9 +296,13 @@ private struct MainTabView: View {
             }
         }
         .overlay(alignment: .top) {
-            if let notice {
-                PlayerTopToast(message: notice)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+            // 最小钩子：在 PlayerTopToast 旁纵向排布自动偏移撤销条，避免重叠遮挡。
+            VStack(spacing: 8) {
+                if let notice {
+                    PlayerTopToast(message: notice)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+                NlaAutoOffsetUndoOverlay(nla: player.nla)
             }
         }
         .animation(.easeInOut(duration: 0.2), value: notice)

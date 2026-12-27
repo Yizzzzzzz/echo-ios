@@ -175,6 +175,8 @@ final class DlnaCastManager: ObservableObject {
     private var maxPositionSeen: TimeInterval = 0
     private var trackEndedFired = false
     private var isTransitioning = false
+    private var stoppingCast = false
+    var occupiesPlayback: Bool { isCasting || isTransitioning || stoppingCast }
     private var pollTick = 0
     private var transportRevision = 0
     private var seekRevision = 0
@@ -488,6 +490,8 @@ final class DlnaCastManager: ObservableObject {
     @discardableResult
     private func castCurrentLocked(to device: DlnaDevice, startPosition: TimeInterval?,
                                    restoreWasPlaying: Bool) async -> Bool {
+        let admission = ListenTogetherCoordinator.shared.admission(.dlna)
+        guard admission == .allowed else { errorMessage = admission.errorDescription; return false }
         guard let player, let song = player.currentSong else {
             errorMessage = DlnaError.noSong.errorDescription
             return false
@@ -517,6 +521,8 @@ final class DlnaCastManager: ObservableObject {
     private func performCastLocked(to device: DlnaDevice, metadata: DlnaCastMetadata,
                                    audio: ResolvedAudio, startPosition: TimeInterval,
                                    songID: String?, restoreWasPlaying: Bool) async throws {
+        let admission = ListenTogetherCoordinator.shared.admission(.dlna)
+        guard admission == .allowed else { throw admission }
         castGeneration += 1
         let generation = castGeneration
         delayedSeekTask?.cancel()
@@ -610,6 +616,8 @@ final class DlnaCastManager: ObservableObject {
     }
 
     private func stopCastLocked(resumeLocal: Bool) async {
+        stoppingCast = true
+        defer { stoppingCast = false }
         castGeneration += 1
         delayedSeekTask?.cancel()
         delayedSeekTask = nil

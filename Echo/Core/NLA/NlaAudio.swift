@@ -1,6 +1,14 @@
 import AVFoundation
 import Foundation
 
+struct NlaAudioSegment: Sendable {
+    let pcm: NlaPCM
+    /// 片段第 0 个采样在整曲时间轴上的起点（毫秒）。
+    let originMS: Int
+    /// 整曲音频时长（秒）。
+    let assetDuration: TimeInterval
+}
+
 struct NlaAudio {
     let song: Song
     let local: URL?
@@ -8,6 +16,26 @@ struct NlaAudio {
     let quality: String
     let biliCookie: String?
     let inRoom: Bool
+
+    /// 仅判断已落盘的本地文件、本地播放 URL 或完整缓存是否就绪；未命中返回 nil，绝不解析直链或下载。
+    func localReadyURL() async -> URL? {
+        let fm = FileManager.default
+        if let local, fm.isReadableFile(atPath: local.path) {
+            return local
+        }
+        if let url = playing?.url, url.isFileURL, fm.isReadableFile(atPath: url.path) {
+            return url
+        }
+        if let url = await CacheStore.shared.cachedFileURL(for: song), fm.isReadableFile(atPath: url.path) {
+            return url
+        }
+        return nil
+    }
+
+    /// 仅对已落盘的本地/缓存文件按时间区间局部解码，绝不解析直链或下载。
+    func localSamples(at url: URL, rangeMS: Range<Int>) async throws -> NlaAudioSegment {
+        try await NlaWorker.shared.decode(url, rangeMS: rangeMS, expectedSongDuration: song.duration)
+    }
 
     func samples(progress: @escaping NlaProgress) async throws -> NlaPCM {
         let fm = FileManager.default
@@ -107,13 +135,63 @@ struct NlaAudio {
 }
 
 extension NlaWorker {
-    fileprivate func decode(_ url: URL, duration: TimeInterval?) async throws -> NlaPCM {
+    func audioDuration(_ url: URL) async throws -> TimeInterval {
         try Task.checkCancellation()
         let asset = AVURLAsset(url: url)
+        let seconds = try await asset.load(.duration).seconds
+        guard seconds.isFinite, seconds > 0 else {
+            throw NlaError("无法读取音频时长")
+        }
+        return seconds
+    }
+
+    fileprivate func decode(_ url: URL, duration: TimeInterval?) async throws -> NlaPCM {
+        try await decodePCM(url, rangeMS: nil, expectedDuration: duration).pcm
+    }
+
+    func decode(_ url: URL, rangeMS: Range<Int>, expectedSongDuration: TimeInterval?) async throws -> NlaAudioSegment {
+        guard rangeMS.lowerBound >= 0, rangeMS.upperBound > rangeMS.lowerBound else {
+            throw NlaError("局部解码时间区间无效")
+        }
+        return try await decodePCM(url, rangeMS: rangeMS, expectedDuration: expectedSongDuration)
+    }
+
+    private func decodePCM(_ url: URL, rangeMS: Range<Int>?, expectedDuration: TimeInterval?) async throws -> NlaAudioSegment {
+        try Task.checkCancellation()
+        let asset = AVURLAsset(url: url)
+        var resolvedAssetDuration: TimeInterval = 0
+        var clampedRangeMS: Range<Int>?
+        if let rangeMS {
+            let seconds = try await asset.load(.duration).seconds
+            guard seconds.isFinite, seconds > 0 else {
+                throw NlaError("无法读取音频时长")
+            }
+            guard !isPreviewDuration(expected: expectedDuration, actual: seconds) else {
+                throw NlaError("本地音频与歌曲时长差距过大，可能是试听片段")
+            }
+            guard seconds >= NlaAutoOffsetConfig.minAudioDurationSeconds,
+                  seconds <= NlaAutoOffsetConfig.maxAudioDurationSeconds else {
+                throw NlaError("音频时长超出自动校准范围")
+            }
+            let assetEndMS = Int((seconds * 1000).rounded(.down))
+            let startMS = max(0, rangeMS.lowerBound)
+            let endMS = min(assetEndMS, rangeMS.upperBound)
+            guard endMS > startMS else {
+                throw NlaError("局部解码时间区间无效")
+            }
+            resolvedAssetDuration = seconds
+            clampedRangeMS = startMS..<endMS
+        }
         guard let track = try await asset.loadTracks(withMediaType: .audio).first else {
             throw NlaError("音频文件没有可解码的音轨")
         }
         let reader = try AVAssetReader(asset: asset)
+        if let clampedRangeMS {
+            reader.timeRange = CMTimeRange(
+                start: CMTime(value: Int64(clampedRangeMS.lowerBound), timescale: 1000),
+                duration: CMTime(value: Int64(clampedRangeMS.upperBound - clampedRangeMS.lowerBound), timescale: 1000)
+            )
+        }
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
             AVFormatIDKey: kAudioFormatLinearPCM,
             AVLinearPCMBitDepthKey: 32,
@@ -128,6 +206,7 @@ extension NlaWorker {
         defer { reader.cancelReading() }
 
         var rate = 0.0
+        var originMS = clampedRangeMS?.lowerBound ?? 0
         var sampler = NlaResampler(rate: Double(NlaSpec.rate))
         while try autoreleasepool(invoking: { () throws -> Bool in
             try Task.checkCancellation()
@@ -144,8 +223,18 @@ extension NlaWorker {
                 sampler = NlaResampler(rate: rate)
                 // AVAssetReader 按轨道时间线输出，避免再次扣除编码延迟。
                 let pts = CMSampleBufferGetPresentationTimeStamp(buffer).seconds
-                if pts.isFinite, pts > 0.020 {
-                    for _ in 0..<Int(min(0.5, pts) * rate) { sampler.push(0) }
+                if clampedRangeMS == nil {
+                    if pts.isFinite, pts > 0.020 {
+                        for _ in 0..<Int(min(0.5, pts) * rate) { sampler.push(0) }
+                    }
+                    originMS = 0
+                } else if pts.isFinite, pts >= 0 {
+                    if clampedRangeMS?.lowerBound == 0, pts > 0.020, pts <= 0.5 {
+                        for _ in 0..<Int(pts * rate) { sampler.push(0) }
+                        originMS = 0
+                    } else {
+                        originMS = Int((pts * 1000).rounded())
+                    }
                 }
             }
             guard rate == asbd.mSampleRate else { throw NlaError("音频采样率中途变化") }
@@ -170,7 +259,12 @@ extension NlaWorker {
         }) {}
         guard reader.status == .completed else { throw reader.error ?? NlaError("音频解码未完成") }
         let samples = sampler.finish()
-        try NlaSpec.validate(samples: samples.count, expectedSeconds: duration)
-        return samples
+        if clampedRangeMS == nil {
+            try NlaSpec.validate(samples: samples.count, expectedSeconds: expectedDuration)
+            resolvedAssetDuration = Double(samples.count) / Double(NlaSpec.rate)
+        } else {
+            try NlaSpec.validate(samples: samples.count, expectedSeconds: nil)
+        }
+        return NlaAudioSegment(pcm: samples, originMS: originMS, assetDuration: resolvedAssetDuration)
     }
 }

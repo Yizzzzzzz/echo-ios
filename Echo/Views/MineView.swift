@@ -664,7 +664,7 @@ struct MineView: View {
     }
 
     private var categorySection: some View {
-        EchoChips(items: categories, selection: $category)
+        EchoChips(items: categories, selection: $category, style: .glass)
     }
 
     // MARK: - Category Contents

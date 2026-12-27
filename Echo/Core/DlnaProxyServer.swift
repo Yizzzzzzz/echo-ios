@@ -526,6 +526,14 @@ final class DlnaUpstreamFetcher: NSObject, URLSessionDataDelegate, @unchecked Se
     private static let highWaterBytes = 4 * 1024 * 1024
     private static let lowWaterBytes = 1 * 1024 * 1024
 
+    // LAN Bearer grants are scoped to a single endpoint. DLNA keeps its default redirect policy.
+    var rejectRedirects = false
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(rejectRedirects ? nil : request)
+    }
+
     /// Set before task.resume(); called exactly once (response or failure).
     var onResponse: ((HTTPURLResponse?) -> Void)?
 

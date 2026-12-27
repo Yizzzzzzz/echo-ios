@@ -634,64 +634,111 @@ struct LyricOffsetControlView: View {
     }
 }
 
-/// 字号与歌词偏移快捷弹窗（封面态与歌词态共用）。
+extension Binding where Value == Double {
+    /// 旧版写入的较小字号只在读取时钳制，避免滑块显示与实际字形不符。
+    func lyricSize(in range: ClosedRange<Double>) -> Binding<Double> {
+        Binding(get: { LyricsTypography.clamp(wrappedValue, range) },
+                set: { wrappedValue = LyricsTypography.clamp($0, range) })
+    }
+}
+
 @MainActor
-struct LyricQuickPreferencesPopover: View {
+struct LyricQuickPreferencesDock: View {
+    typealias Page = LyricQuickPreferencesLayout.Page
+    let close: () -> Void
     @EnvironmentObject private var player: AudioPlayerManager
-    @AppStorage(EchoPlayerStorageKeys.pageLyricFontSize) private var pageFontSize: Double = 24
-    @AppStorage(EchoPlayerStorageKeys.translationFontSize) private var translationFontSize: Double = 15
+    @AppStorage(EchoPlayerStorageKeys.pageLyricFontSize) private var primary = 24.0
+    @AppStorage(EchoPlayerStorageKeys.translationFontSize) private var secondary = 15.0
+    @State private var page = LyricQuickPreferencesLayout.initialPage
+    @ScaledMetric private var scaledHeight: CGFloat = 162
 
     var body: some View {
-        ViewThatFits(in: .vertical) {
-            preferences.fixedSize(horizontal: false, vertical: true)
-            ScrollView { preferences }
+        VStack(spacing: 6) {
+            HStack(spacing: 6) {
+                Picker("歌词偏好", selection: $page) {
+                    ForEach(Page.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                Button(action: close) {
+                    Image(systemName: "xmark.circle.fill").font(.title3)
+                        .frame(width: 40, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭歌词偏好")
+            }
+            ViewThatFits(in: .vertical) {
+                content.fixedSize(horizontal: false, vertical: true)
+                ScrollView { content }
+            }
+            .frame(maxHeight: .infinity)
         }
-        .frame(width: 292)
-        .echoPresentedSemanticReset()
+        .padding(.horizontal, 12).padding(.vertical, 8)
+        .frame(maxWidth: .infinity)
+        .frame(height: LyricQuickPreferencesLayout.height(scaledHeight))
+        .foregroundStyle(.white)
+        .environment(\.colorScheme, .dark)
+        .playerDarkLiquidGlass(cornerRadius: 24)
+        .accessibilityAction(.escape, close)
     }
 
-    private var preferences: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("歌词字号")
-                        .font(.subheadline.weight(.medium))
-                    Spacer()
-                    Text("\(Int(pageFontSize)) pt")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
+    @ViewBuilder private var content: some View {
+        switch page {
+        case .delay:
+            VStack(spacing: 4) {
+                HStack(spacing: 6) {
+                    step(-1)
+                    Button {
+                        EchoHaptics.impact(.light)
+                        player.setLyricOffset(0)
+                    } label: {
+                        VStack(spacing: 0) {
+                            Text(String(format: "%+.1f s", player.lyricOffset)).monospacedDigit()
+                            Text("点按重置").font(.caption2)
+                        }.frame(maxWidth: .infinity, minHeight: 44)
+                    }.accessibilityHint("正值延后显示，负值提前显示")
+                    step(1)
                 }
-                Slider(value: $pageFontSize, in: 16...34, step: 1)
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("翻译 / 音译字号")
-                        .font(.subheadline.weight(.medium))
-                    Spacer()
-                    Text("\(Int(translationFontSize)) pt")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1).minimumScaleFactor(0.65).buttonStyle(.plain)
+                Text(player.lyricSourceStatus.detailLineText)
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.8)
+                if let source = player.lyricSourceKey, abs(player.lyricDefaultOffset) > 0.001 {
+                    Text(String(format: "%@默认 %+.1f 秒 · 单曲微调 %+.1f 秒", source.displayName,
+                                player.lyricDefaultOffset, Double(player.lyricOffsetSteps) / 10))
+                        .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
                 }
-                Slider(value: $translationFontSize, in: 11...22, step: 1)
             }
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 6) {
-                LyricOffsetControlView()
-                Text("正值延后显示，负值提前显示（每次 ±0.5 秒）")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+        case .size:
+            VStack(spacing: 4) {
+                slider("原文", $primary, LyricsTypography.primaryRange)
+                slider("翻译 / 音译", $secondary, LyricsTypography.secondaryRange)
             }
-
-            if player.currentSong != nil {
-                Divider()
-                NlaSongActions(nla: player.nla, quick: true)
-            }
+        case .alignment:
+            if player.currentSong != nil { NlaSongActions(nla: player.nla, quick: true) }
+            else { Text("请先选择歌曲") }
         }
-        .padding(16)
+    }
+
+    private func slider(_ label: String, _ value: Binding<Double>, _ range: ClosedRange<Double>) -> some View {
+        let bounded = value.lyricSize(in: range)
+        return HStack {
+            Text(label).font(.caption)
+            Slider(value: bounded, in: range, step: 1).accessibilityLabel(label)
+            Text("\(Int(bounded.wrappedValue)) pt").font(.caption).monospacedDigit()
+        }.frame(minHeight: 40)
+    }
+
+    private func step(_ direction: Int) -> some View {
+        let bounds = AudioPlayerManager.lyricOffsetStepRange
+        return Button {
+            EchoHaptics.impact(.light)
+            player.adjustLyricOffset(bySteps: direction * AudioPlayerManager.lyricOffsetHalfSecondSteps)
+        } label: {
+            Text(direction < 0 ? "−0.5 s" : "+0.5 s")
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .background(.white.opacity(0.12), in: Capsule())
+        }
+        .disabled(direction < 0 ? player.lyricOffsetSteps <= bounds.lowerBound : player.lyricOffsetSteps >= bounds.upperBound)
+        .accessibilityLabel(direction < 0 ? "歌词提前半秒" : "歌词延后半秒")
     }
 }
