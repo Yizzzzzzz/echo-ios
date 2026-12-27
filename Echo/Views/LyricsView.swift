@@ -596,7 +596,10 @@ struct LyricsView: View {
             displayTitle: displayTitle,
             displayArtist: displayArtist,
             publicURL: song.flatMap { SongShareHelper.publicURL(for: $0) },
-            isShowingLyrics: true,
+            // 只有竖屏歌词页的页头使用此菜单，横屏菜单由 FullPlayerView 提供。
+            isShowingLyrics: PlayerMoreOptionsState.showsLyricsInMenu(
+                landscape: false, portraitShowingLyrics: true
+            ),
             lyricDisplayMode: displayMode,
             lyricSourceStatus: player.lyricSourceStatus,
             buttonSize: 36,
@@ -752,37 +755,27 @@ struct LyricsView: View {
     // MARK: - Bottom Section (Small Outlined Icons Left + Large White Circular Play Button Bottom-Right, No Prev/Next)
 
     private func bottomSection(widthCompact: Bool) -> some View {
-        // 图标/播放键尺寸只跟高度紧凑走；窄屏只收紧间距与胶囊，避免常态底栏变小。
-        let tight = isCompact || widthCompact
-        let iconFontSize: CGFloat = isCompact ? 18 : 20
-        let iconFrame: CGFloat = isCompact ? 38 : 42
-        let modeBadgeSize: CGFloat = isCompact ? 22 : 24
-        let playDiameter: CGFloat = isCompact ? 48 : 56
+        let spec = LyricsBottomBarSpec(isCompact: isCompact, widthCompact: widthCompact)
 
-        return HStack(alignment: .center, spacing: tight ? 6 : 10) {
-            HStack(spacing: tight ? 6 : 10) {
+        return HStack(alignment: .center, spacing: spec.spacing) {
+            HStack(spacing: spec.spacing) {
                 Button {
                     openTimer()
                 } label: {
                     SleepTimerLabel()
-                        .font(.system(size: iconFontSize, weight: .regular))
+                        .font(.system(size: spec.iconFontSize, weight: .regular))
                         .lineLimit(1)
                         .minimumScaleFactor(0.72)
-                        .frame(minWidth: iconFrame, minHeight: iconFrame)
+                        .frame(minWidth: spec.iconFrame, minHeight: spec.iconFrame)
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel("定时关闭")
 
                 Button(action: openLyricPreferences) {
-                    Label("调整歌词", systemImage: "slider.horizontal.3")
-                        .font(tight ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, tight ? 8 : 12)
-                        .padding(.vertical, tight ? 6 : 8)
-                        .background(Color.white.opacity(0.16), in: Capsule(style: .continuous))
-                        .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+                    Image(systemName: LyricPreferencesAppearance.iconSystemName)
+                        .font(.system(size: spec.iconFontSize, weight: .regular))
+                        .frame(width: spec.iconFrame, height: spec.iconFrame)
+                        .contentShape(Rectangle())
                 }
                 .accessibilityLabel("调整歌词行为")
 
@@ -791,12 +784,12 @@ struct LyricsView: View {
                 } label: {
                     Text(displayMode.shortName)
                         .font(.system(size: isCompact ? 11 : 12, weight: .semibold))
-                        .frame(width: modeBadgeSize, height: modeBadgeSize)
+                        .frame(width: spec.modeBadgeSize, height: spec.modeBadgeSize)
                         .overlay {
                             RoundedRectangle(cornerRadius: 6, style: .continuous)
                                 .strokeBorder(Color.white.opacity(0.84), lineWidth: 1.4)
                         }
-                        .frame(width: iconFrame, height: iconFrame)
+                        .frame(width: spec.iconFrame, height: spec.iconFrame)
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel("切换歌词显示模式，当前\(displayMode.displayName)")
@@ -805,8 +798,8 @@ struct LyricsView: View {
                     openQueue()
                 } label: {
                     Image(systemName: "music.note.list")
-                        .font(.system(size: iconFontSize, weight: .regular))
-                        .frame(width: iconFrame, height: iconFrame)
+                        .font(.system(size: spec.iconFontSize, weight: .regular))
+                        .frame(width: spec.iconFrame, height: spec.iconFrame)
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel("播放列表")
@@ -831,7 +824,7 @@ struct LyricsView: View {
                             .offset(x: player.isPlaying ? 0 : 1.5)
                     }
                 }
-                .frame(width: playDiameter, height: playDiameter)
+                .frame(width: spec.playDiameter, height: spec.playDiameter)
                 .contentShape(Circle())
             }
             .buttonStyle(.plain)

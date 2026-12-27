@@ -10,11 +10,17 @@ private struct LanCollapsibleCard<Content: View>: View {
     let title: String
     let systemImage: String
     let useSheetMaterial: Bool
+    var contentSpacing: CGFloat = 12
+    var contentPadding: CGFloat = 16
     @Binding var isExpanded: Bool
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        ListenTogetherCard(useSheetMaterial: useSheetMaterial) {
+        ListenTogetherCard(
+            useSheetMaterial: useSheetMaterial,
+            contentSpacing: contentSpacing,
+            contentPadding: contentPadding
+        ) {
             Button {
                 withAnimation(.snappy(duration: 0.24)) {
                     isExpanded.toggle()
@@ -150,6 +156,7 @@ struct LanListenTogetherPanel: View {
     var useSheetMaterial: Bool = false
     var cloudInRoom: Bool = false
 
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @ObservedObject private var manager = LanListenTogetherManager.shared
 
     @State private var manualAddress = ""
@@ -161,13 +168,21 @@ struct LanListenTogetherPanel: View {
 
     private let nudgeSteps: [Int] = [-500, -100, -50, -10, 10, 50, 100, 500]
 
+    private var isCompactHeight: Bool {
+        verticalSizeClass == .compact
+    }
+
+    private var panelSpacing: CGFloat { isCompactHeight ? 8 : 14 }
+    private var cardSpacing: CGFloat { isCompactHeight ? 8 : 12 }
+    private var cardPadding: CGFloat { isCompactHeight ? 12 : 16 }
+
     private var members: [LanMember] { manager.room?.members ?? [] }
     private var isBusy: Bool {
         manager.phase == .connecting || manager.phase == .syncing || manager.phase == .reconnecting
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: panelSpacing) {
             statusBanners
 
             if manager.active {
@@ -207,10 +222,40 @@ struct LanListenTogetherPanel: View {
 
     // MARK: - Status & Mutual Exclusion Banners
 
+    private func errorCard(_ error: String) -> some View {
+        ListenTogetherCard(
+            useSheetMaterial: useSheetMaterial,
+            contentSpacing: cardSpacing,
+            contentPadding: cardPadding
+        ) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.red)
+                    .padding(.top, 2)
+                Text(error)
+                    .font(.subheadline)
+                    .foregroundStyle(.red)
+                Spacer()
+                Button {
+                    manager.clearError()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("关闭错误提示")
+            }
+        }
+    }
+
     @ViewBuilder
     private var statusBanners: some View {
         if isBusy {
-            ListenTogetherCard(useSheetMaterial: useSheetMaterial) {
+            ListenTogetherCard(
+                useSheetMaterial: useSheetMaterial,
+                contentSpacing: cardSpacing,
+                contentPadding: cardPadding
+            ) {
                 HStack(spacing: 10) {
                     ProgressView()
                     Text(manager.phase == .reconnecting ? "连接中断，正在重连局域网房间…" : "正在连接局域网房间…")
@@ -220,28 +265,14 @@ struct LanListenTogetherPanel: View {
             }
         }
 
-        if let error = manager.errorMessage {
-            ListenTogetherCard(useSheetMaterial: useSheetMaterial) {
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.red)
-                        .padding(.top, 2)
-                    Text(error)
-                        .font(.subheadline)
-                        .foregroundStyle(.red)
-                    Spacer()
-                    Button {
-                        manager.clearError()
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel("关闭错误提示")
-                }
-            }
-        } else if let status = statusMessage {
-            ListenTogetherCard(useSheetMaterial: useSheetMaterial) {
+        if !manager.active, let error = manager.errorMessage {
+            errorCard(error)
+        } else if manager.errorMessage == nil, let status = statusMessage {
+            ListenTogetherCard(
+                useSheetMaterial: useSheetMaterial,
+                contentSpacing: cardSpacing,
+                contentPadding: cardPadding
+            ) {
                 HStack(alignment: .top, spacing: 10) {
                     Image(systemName: "info.circle.fill")
                         .foregroundStyle(.tint)
@@ -254,7 +285,11 @@ struct LanListenTogetherPanel: View {
         }
 
         if cloudInRoom && !manager.active {
-            ListenTogetherCard(useSheetMaterial: useSheetMaterial) {
+            ListenTogetherCard(
+                useSheetMaterial: useSheetMaterial,
+                contentSpacing: cardSpacing,
+                contentPadding: cardPadding
+            ) {
                 HStack(alignment: .top, spacing: 10) {
                     Image(systemName: "icloud.slash")
                         .foregroundStyle(.orange)
@@ -274,7 +309,11 @@ struct LanListenTogetherPanel: View {
         let actionBlocked = manager.active || cloudInRoom
 
         // 1. 简介卡
-        ListenTogetherCard(useSheetMaterial: useSheetMaterial) {
+        ListenTogetherCard(
+            useSheetMaterial: useSheetMaterial,
+            contentSpacing: cardSpacing,
+            contentPadding: cardPadding
+        ) {
             Label("局域网一起听", systemImage: "wifi")
                 .font(.headline)
             Text("同一 Wi-Fi 或个人热点下直连同步播放，无需云端服务器；支持毫秒级进度微调与 App 内独立音量增益。创建房间将使用当前播放队列与歌曲。")
@@ -283,7 +322,11 @@ struct LanListenTogetherPanel: View {
         }
 
         // 2. 设备名输入 + 创建局域网房间
-        ListenTogetherCard(useSheetMaterial: useSheetMaterial) {
+        ListenTogetherCard(
+            useSheetMaterial: useSheetMaterial,
+            contentSpacing: cardSpacing,
+            contentPadding: cardPadding
+        ) {
             Label("本机设备", systemImage: "iphone")
                 .font(.headline)
 
@@ -307,7 +350,11 @@ struct LanListenTogetherPanel: View {
         }
 
         // 3. 附近房间列表
-        ListenTogetherCard(useSheetMaterial: useSheetMaterial) {
+        ListenTogetherCard(
+            useSheetMaterial: useSheetMaterial,
+            contentSpacing: cardSpacing,
+            contentPadding: cardPadding
+        ) {
             HStack {
                 Label("附近房间", systemImage: "antenna.radiowaves.left.and.right")
                     .font(.headline)
@@ -383,6 +430,8 @@ struct LanListenTogetherPanel: View {
             title: "手动输入地址加入",
             systemImage: "network",
             useSheetMaterial: useSheetMaterial,
+            contentSpacing: cardSpacing,
+            contentPadding: cardPadding,
             isExpanded: $isManualExpanded
         ) {
             VStack(alignment: .leading, spacing: 10) {
@@ -418,7 +467,11 @@ struct LanListenTogetherPanel: View {
     @ViewBuilder
     private var inRoomContent: some View {
         // 1. 房间与播放主卡
-        ListenTogetherCard(useSheetMaterial: useSheetMaterial) {
+        ListenTogetherCard(
+            useSheetMaterial: useSheetMaterial,
+            contentSpacing: cardSpacing,
+            contentPadding: cardPadding
+        ) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(roomTitle)
@@ -444,51 +497,10 @@ struct LanListenTogetherPanel: View {
                 }
             }
 
-            if let trackTitle {
-                Label(trackTitle, systemImage: "music.note")
-                    .font(.subheadline)
-                    .lineLimit(1)
-            }
-
-            if manager.preparing {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("全房准备同步播放中…")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            } else if manager.awaitingScheduledStart {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("全员输出就绪，同步倒计时起播中…")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            if manager.totalBytes > 0 || manager.receivedBytes > 0 {
-                let progress = manager.totalBytes > 0
-                    ? min(1, Double(manager.receivedBytes) / Double(manager.totalBytes))
-                    : nil
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("音频传输")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text(transferText(progress: progress))
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                    if let progress {
-                        ProgressView(value: progress)
-                    } else {
-                        ProgressView()
-                    }
-                }
-            }
+            Label(trackTitle ?? "暂无正在播放的歌曲", systemImage: "music.note")
+                .font(.subheadline)
+                .foregroundStyle(trackTitle == nil ? Color.secondary : Color.primary)
+                .lineLimit(1)
 
             HStack(spacing: 12) {
                 Button {
@@ -498,6 +510,7 @@ struct LanListenTogetherPanel: View {
                         manager.playing ? "暂停" : "播放",
                         systemImage: manager.playing ? "pause.fill" : "play.fill"
                     )
+                    .contentTransition(.identity)
                     .font(.subheadline.weight(.semibold))
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 6)
@@ -516,17 +529,30 @@ struct LanListenTogetherPanel: View {
                 .buttonStyle(.bordered)
                 .disabled(!manager.synced)
             }
+            .transaction { $0.animation = nil }
 
             if !manager.hosting && manager.synced && !manager.canPlayPause {
                 Text("房主未开启成员播放控制")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+
+            if playbackStageStatusText != nil || hasTransferProgress {
+                playbackStageAndTransferSection
+            }
+        }
+
+        if let error = manager.errorMessage {
+            errorCard(error)
         }
 
         // 后台中断提示（置于播放控制主卡下方、成员设备列表上方）
         if let warning = manager.backgroundWarning {
-            ListenTogetherCard(useSheetMaterial: useSheetMaterial) {
+            ListenTogetherCard(
+                useSheetMaterial: useSheetMaterial,
+                contentSpacing: cardSpacing,
+                contentPadding: cardPadding
+            ) {
                 HStack(alignment: .top, spacing: 10) {
                     Image(systemName: "moon.zzz.fill")
                         .foregroundStyle(.orange)
@@ -539,7 +565,11 @@ struct LanListenTogetherPanel: View {
         }
 
         // 2. 成员设备列表（每成员 App 内音量滑杆）
-        ListenTogetherCard(useSheetMaterial: useSheetMaterial) {
+        ListenTogetherCard(
+            useSheetMaterial: useSheetMaterial,
+            contentSpacing: cardSpacing,
+            contentPadding: cardPadding
+        ) {
             VStack(alignment: .leading, spacing: 2) {
                 Label("成员设备 · \(members.count)", systemImage: "person.2")
                     .font(.headline)
@@ -566,7 +596,11 @@ struct LanListenTogetherPanel: View {
         }
 
         // 3. 房间音量滑杆（App 内增益 + 本机系统音量状态）
-        ListenTogetherCard(useSheetMaterial: useSheetMaterial) {
+        ListenTogetherCard(
+            useSheetMaterial: useSheetMaterial,
+            contentSpacing: cardSpacing,
+            contentPadding: cardPadding
+        ) {
             HStack {
                 Label("房间音量", systemImage: "speaker.wave.2")
                     .font(.headline)
@@ -615,6 +649,8 @@ struct LanListenTogetherPanel: View {
                 title: "房间权限",
                 systemImage: "lock.shield",
                 useSheetMaterial: useSheetMaterial,
+                contentSpacing: cardSpacing,
+                contentPadding: cardPadding,
                 isExpanded: $isPermissionsExpanded
             ) {
                 VStack(spacing: 10) {
@@ -658,6 +694,8 @@ struct LanListenTogetherPanel: View {
             title: "高级同步与诊断",
             systemImage: "wrench.and.screwdriver",
             useSheetMaterial: useSheetMaterial,
+            contentSpacing: cardSpacing,
+            contentPadding: cardPadding,
             isExpanded: $isAdvancedExpanded
         ) {
             VStack(alignment: .leading, spacing: 12) {
@@ -749,7 +787,11 @@ struct LanListenTogetherPanel: View {
         }
 
         // 6. 退出 / 解散按钮（重连中也可退出取消重连）
-        ListenTogetherCard(useSheetMaterial: useSheetMaterial) {
+        ListenTogetherCard(
+            useSheetMaterial: useSheetMaterial,
+            contentSpacing: cardSpacing,
+            contentPadding: cardPadding
+        ) {
             Button(role: .destructive) {
                 showLeaveConfirm = true
             } label: {
@@ -763,6 +805,69 @@ struct LanListenTogetherPanel: View {
             }
             .buttonStyle(.bordered)
         }
+    }
+
+    @ViewBuilder
+    private var playbackStageAndTransferSection: some View {
+        let stageStatusText = playbackStageStatusText
+        if isCompactHeight, let stageStatusText, hasTransferProgress {
+            HStack(alignment: .center, spacing: 12) {
+                stageStatusRow(stageStatusText, singleLine: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                transferProgressView(progress: transferProgress, compactInline: true)
+            }
+            .transaction { $0.animation = nil }
+        } else {
+            VStack(alignment: .leading, spacing: isCompactHeight ? 8 : 12) {
+                if let stageStatusText {
+                    stageStatusRow(stageStatusText, singleLine: false)
+                }
+
+                if hasTransferProgress {
+                    transferProgressView(progress: transferProgress, compactInline: false)
+                }
+            }
+            .transaction { $0.animation = nil }
+        }
+    }
+
+    private func stageStatusRow(_ text: String, singleLine: Bool) -> some View {
+        let maxLines: Int? = singleLine ? 1 : nil
+        return HStack(spacing: singleLine ? 6 : 8) {
+            ProgressView()
+                .controlSize(.small)
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(maxLines)
+        }
+    }
+
+    private func transferProgressView(progress: Double?, compactInline: Bool) -> some View {
+        let headerSpacing: CGFloat? = compactInline ? 6 : nil
+        let spacerMinLength: CGFloat? = compactInline ? 4 : nil
+        let maxLines: Int? = compactInline ? 1 : nil
+        let maxWidth: CGFloat? = compactInline ? 240 : nil
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: headerSpacing) {
+                Text("音频传输")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(maxLines)
+                Spacer(minLength: spacerMinLength)
+                Text(transferText(progress: progress))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(maxLines)
+                    .layoutPriority(compactInline ? 1 : 0)
+            }
+            if let progress {
+                ProgressView(value: progress)
+            } else {
+                ProgressView()
+            }
+        }
+        .frame(maxWidth: maxWidth, alignment: .leading)
     }
 
     @ViewBuilder
@@ -819,6 +924,26 @@ struct LanListenTogetherPanel: View {
             return presentation.artist.isEmpty ? presentation.name : "\(presentation.name) · \(presentation.artist)"
         }
         return nil
+    }
+
+    private var playbackStageStatusText: String? {
+        if manager.preparing {
+            return "全房准备同步播放中…"
+        }
+        if manager.awaitingScheduledStart {
+            return "全员输出就绪，同步倒计时起播中…"
+        }
+        return nil
+    }
+
+    private var hasTransferProgress: Bool {
+        manager.totalBytes > 0 || manager.receivedBytes > 0
+    }
+
+    private var transferProgress: Double? {
+        manager.totalBytes > 0
+            ? min(1, Double(manager.receivedBytes) / Double(manager.totalBytes))
+            : nil
     }
 
     private func permissionBinding(_ keyPath: WritableKeyPath<LanPermissions, Bool>) -> Binding<Bool> {

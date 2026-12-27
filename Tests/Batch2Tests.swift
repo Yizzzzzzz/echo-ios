@@ -116,7 +116,7 @@ final class Batch2Tests: XCTestCase {
         XCTAssertTrue(emptyHourly.allSatisfy { $0.count == 0 && $0.estimatedSeconds == 0 })
     }
 
-    func testPlayStatsSortingModesAndLegacyFallback() {
+    func testPlayStatsPlayCountRankingAndLegacyFallback() {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 0)!
         let t1 = calendar.date(from: DateComponents(year: 2026, month: 12, day: 10, hour: 10))!
@@ -136,30 +136,35 @@ final class Batch2Tests: XCTestCase {
         ]
         let legacy = [sLegacy.id: 10]
 
-        let byCount = PlayStatsAggregator.topSongs(events: events, legacyPlayCounts: legacy, knownSongs: known, sort: .playCount)
-        XCTAssertEqual(byCount.map(\.songId), [sLegacy.id, s1.id, s2.id])
+        let songs = PlayStatsAggregator.topSongs(events: events, legacyPlayCounts: legacy, knownSongs: known)
+        XCTAssertEqual(songs.map(\.songId), [sLegacy.id, s1.id, s2.id])
+        XCTAssertEqual(songs.map(\.count), [10, 2, 1])
+        XCTAssertEqual(songs.first?.estimatedSeconds, 0)
+        XCTAssertNil(songs.first?.lastPlayedAt)
+        XCTAssertNil(songs.first?.firstPlayedAt)
+        let s1Stat = songs.first { $0.songId == s1.id }
+        XCTAssertEqual(s1Stat?.estimatedSeconds, 200)
+        XCTAssertEqual(s1Stat?.firstPlayedAt, t2)
+        XCTAssertEqual(s1Stat?.lastPlayedAt, t3)
+        let s2Stat = songs.first { $0.songId == s2.id }
+        XCTAssertEqual(s2Stat?.estimatedSeconds, 500)
+        XCTAssertEqual(s2Stat?.firstPlayedAt, t1)
+        XCTAssertEqual(s2Stat?.lastPlayedAt, t1)
 
-        let byTime = PlayStatsAggregator.topSongs(events: events, legacyPlayCounts: legacy, knownSongs: known, sort: .listenTime)
-        XCTAssertEqual(byTime.map(\.songId), [s2.id, s1.id, sLegacy.id])
-        XCTAssertEqual(byTime.last?.estimatedSeconds, 0)
-
-        let byRecent = PlayStatsAggregator.topSongs(events: events, legacyPlayCounts: legacy, knownSongs: known, sort: .recent)
-        XCTAssertEqual(byRecent.map(\.songId), [s1.id, s2.id, sLegacy.id])
-        XCTAssertNil(byRecent.last?.lastPlayedAt)
-
-        let byFirst = PlayStatsAggregator.topSongs(events: events, legacyPlayCounts: legacy, knownSongs: known, sort: .firstPlayed)
-        XCTAssertEqual(byFirst.map(\.songId), [s2.id, s1.id, sLegacy.id])
-        XCTAssertNil(byFirst.last?.firstPlayedAt)
-
-        // Artists follow the same 4 sort orders with legacy-only artist last on time/dates
-        let artistsByTime = PlayStatsAggregator.topArtists(events: events, legacyPlayCounts: legacy, knownSongs: known, sort: .listenTime)
-        XCTAssertEqual(artistsByTime.map(\.artist), ["Artist B", "Artist A", "Artist C"])
-
-        let artistsByRecent = PlayStatsAggregator.topArtists(events: events, legacyPlayCounts: legacy, knownSongs: known, sort: .recent)
-        XCTAssertEqual(artistsByRecent.map(\.artist), ["Artist A", "Artist B", "Artist C"])
-
-        let artistsByFirst = PlayStatsAggregator.topArtists(events: events, legacyPlayCounts: legacy, knownSongs: known, sort: .firstPlayed)
-        XCTAssertEqual(artistsByFirst.map(\.artist), ["Artist B", "Artist A", "Artist C"])
+        let artists = PlayStatsAggregator.topArtists(events: events, legacyPlayCounts: legacy, knownSongs: known)
+        XCTAssertEqual(artists.map(\.artist), ["Artist C", "Artist A", "Artist B"])
+        XCTAssertEqual(artists.map(\.count), [10, 2, 1])
+        XCTAssertEqual(artists.first?.estimatedSeconds, 0)
+        XCTAssertNil(artists.first?.lastPlayedAt)
+        XCTAssertNil(artists.first?.firstPlayedAt)
+        let artistAStat = artists.first { $0.artist == "Artist A" }
+        XCTAssertEqual(artistAStat?.estimatedSeconds, 200)
+        XCTAssertEqual(artistAStat?.firstPlayedAt, t2)
+        XCTAssertEqual(artistAStat?.lastPlayedAt, t3)
+        let artistBStat = artists.first { $0.artist == "Artist B" }
+        XCTAssertEqual(artistBStat?.estimatedSeconds, 500)
+        XCTAssertEqual(artistBStat?.firstPlayedAt, t1)
+        XCTAssertEqual(artistBStat?.lastPlayedAt, t1)
     }
 
     @MainActor

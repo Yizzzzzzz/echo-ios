@@ -10,23 +10,6 @@ struct PlayEvent: Codable, Equatable, Identifiable, Sendable {
     let estimatedDuration: TimeInterval
 }
 
-enum PlayStatsSortMode: String, CaseIterable, Identifiable, Sendable {
-    case playCount
-    case listenTime
-    case recent
-    case firstPlayed
-
-    var id: String { rawValue }
-    var displayName: String {
-        switch self {
-        case .playCount: return "按播放次数"
-        case .listenTime: return "按累计时长"
-        case .recent: return "按最近播放"
-        case .firstPlayed: return "按首次播放"
-        }
-    }
-}
-
 struct RankedSongStat: Identifiable, Equatable, Sendable {
     var id: String { songId }
     let songId: String
@@ -158,8 +141,7 @@ enum PlayStatsAggregator {
         events: [PlayEvent],
         legacyPlayCounts: [String: Int],
         knownSongs: [String: Song],
-        limit: Int = 20,
-        sort: PlayStatsSortMode = .playCount
+        limit: Int = 20
     ) -> [RankedSongStat] {
         let merged = mergedSongCounts(events: events, legacyPlayCounts: legacyPlayCounts)
         var latestMeta: [String: (title: String, artist: String)] = [:]
@@ -218,14 +200,8 @@ enum PlayStatsAggregator {
             )
         }
         return Array(items.sorted { lhs, rhs in
-            compareRanked(
-                sort: sort,
-                lhsCount: lhs.count, rhsCount: rhs.count,
-                lhsSeconds: lhs.estimatedSeconds, rhsSeconds: rhs.estimatedSeconds,
-                lhsLast: lhs.lastPlayedAt, rhsLast: rhs.lastPlayedAt,
-                lhsFirst: lhs.firstPlayedAt, rhsFirst: rhs.firstPlayedAt,
-                lhsName: lhs.title, rhsName: rhs.title
-            )
+            if lhs.count != rhs.count { return lhs.count > rhs.count }
+            return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
         }.prefix(limit))
     }
 
@@ -233,15 +209,13 @@ enum PlayStatsAggregator {
         events: [PlayEvent],
         legacyPlayCounts: [String: Int],
         knownSongs: [String: Song],
-        limit: Int = 20,
-        sort: PlayStatsSortMode = .playCount
+        limit: Int = 20
     ) -> [RankedArtistStat] {
         let songs = topSongs(
             events: events,
             legacyPlayCounts: legacyPlayCounts,
             knownSongs: knownSongs,
-            limit: Int.max,
-            sort: .playCount
+            limit: Int.max
         )
         struct ArtistAccumulator {
             var count: Int = 0
@@ -282,60 +256,9 @@ enum PlayStatsAggregator {
             )
         }
         return Array(ranked.sorted { lhs, rhs in
-            compareRanked(
-                sort: sort,
-                lhsCount: lhs.count, rhsCount: rhs.count,
-                lhsSeconds: lhs.estimatedSeconds, rhsSeconds: rhs.estimatedSeconds,
-                lhsLast: lhs.lastPlayedAt, rhsLast: rhs.lastPlayedAt,
-                lhsFirst: lhs.firstPlayedAt, rhsFirst: rhs.firstPlayedAt,
-                lhsName: lhs.artist, rhsName: rhs.artist
-            )
+            if lhs.count != rhs.count { return lhs.count > rhs.count }
+            return lhs.artist.localizedStandardCompare(rhs.artist) == .orderedAscending
         }.prefix(limit))
-    }
-
-    private static func compareRanked(
-        sort: PlayStatsSortMode,
-        lhsCount: Int, rhsCount: Int,
-        lhsSeconds: TimeInterval, rhsSeconds: TimeInterval,
-        lhsLast: Date?, rhsLast: Date?,
-        lhsFirst: Date?, rhsFirst: Date?,
-        lhsName: String, rhsName: String
-    ) -> Bool {
-        switch sort {
-        case .playCount:
-            if lhsCount != rhsCount { return lhsCount > rhsCount }
-            return lhsName.localizedStandardCompare(rhsName) == .orderedAscending
-        case .listenTime:
-            if lhsSeconds != rhsSeconds { return lhsSeconds > rhsSeconds }
-            if lhsCount != rhsCount { return lhsCount > rhsCount }
-            return lhsName.localizedStandardCompare(rhsName) == .orderedAscending
-        case .recent:
-            switch (lhsLast, rhsLast) {
-            case let (l?, r?):
-                if l != r { return l > r }
-            case (_?, nil):
-                return true
-            case (nil, _?):
-                return false
-            case (nil, nil):
-                break
-            }
-            if lhsCount != rhsCount { return lhsCount > rhsCount }
-            return lhsName.localizedStandardCompare(rhsName) == .orderedAscending
-        case .firstPlayed:
-            switch (lhsFirst, rhsFirst) {
-            case let (l?, r?):
-                if l != r { return l < r }
-            case (_?, nil):
-                return true
-            case (nil, _?):
-                return false
-            case (nil, nil):
-                break
-            }
-            if lhsCount != rhsCount { return lhsCount > rhsCount }
-            return lhsName.localizedStandardCompare(rhsName) == .orderedAscending
-        }
     }
 
     static func dailyHeatmap(

@@ -12,7 +12,6 @@ struct PlayStatsView: View {
 
     @State private var rankingTab: RankingTab = .songs
     @State private var dateRange: StatsDateRange = .all
-    @State private var sortMode: PlayStatsSortMode = .playCount
     @State private var rhythmMode: RhythmMode = .weekday
     @State private var selectedRhythmBucket: Int?
     @State private var chartTouchSelection: Int?
@@ -85,18 +84,8 @@ struct PlayStatsView: View {
             events: filteredEvents,
             legacyPlayCounts: effectiveLegacyCounts,
             knownSongs: knownSongsById,
-            limit: 20,
-            sort: sortMode
+            limit: 20
         )
-    }
-
-    private func rankedSongs() async throws -> [Song] {
-        let known = knownSongsById
-        let ranked = PlayStatsAggregator.topSongs(
-            events: filteredEvents, legacyPlayCounts: effectiveLegacyCounts,
-            knownSongs: known, limit: Int.max, sort: sortMode
-        )
-        return ranked.compactMap { known[$0.songId] }
     }
 
     private var topArtists: [RankedArtistStat] {
@@ -104,8 +93,7 @@ struct PlayStatsView: View {
             events: filteredEvents,
             legacyPlayCounts: effectiveLegacyCounts,
             knownSongs: knownSongsById,
-            limit: 20,
-            sort: sortMode
+            limit: 20
         )
     }
 
@@ -204,7 +192,6 @@ struct PlayStatsView: View {
         moodSpectrum = []
         rankingTab = .songs
         dateRange = .all
-        sortMode = .playCount
         rhythmMode = .weekday
         selectedRhythmBucket = nil
         chartTouchSelection = nil
@@ -259,20 +246,8 @@ struct PlayStatsView: View {
         }
         .listStyle(.insetGrouped)
         .navigationTitle("播放统计")
-        .playlistActions("歌曲排行", visible: rankingTab == .songs, load: rankedSongs)
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Menu {
-                    Picker("排序方式", selection: $sortMode) {
-                        ForEach(PlayStatsSortMode.allCases) { mode in
-                            Text(mode.displayName).tag(mode)
-                        }
-                    }
-                } label: {
-                    Image(systemName: "arrow.up.arrow.down")
-                }
-                .accessibilityLabel("排序方式")
-
+            ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     clearTransitionTask?.cancel()
                     showClearStep1 = true
@@ -553,28 +528,6 @@ struct PlayStatsView: View {
         return "\(minutes) 分钟"
     }
 
-    private func rankingMetricText(
-        count: Int,
-        estimatedSeconds: TimeInterval,
-        lastPlayedAt: Date?,
-        firstPlayedAt: Date?
-    ) -> String {
-        switch sortMode {
-        case .playCount:
-            return "\(count) 次"
-        case .listenTime:
-            if estimatedSeconds <= 0 { return "0 分钟" }
-            if estimatedSeconds < 60 { return "<1 分钟" }
-            return "\(Int((estimatedSeconds / 60.0).rounded())) 分钟"
-        case .recent:
-            guard let date = lastPlayedAt else { return "无记录" }
-            return date.formatted(date: .numeric, time: .omitted)
-        case .firstPlayed:
-            guard let date = firstPlayedAt else { return "无记录" }
-            return date.formatted(date: .numeric, time: .omitted)
-        }
-    }
-
     private var heatmapSection: some View {
         Section {
             let maxCount = max(heatmap.map(\.count).max() ?? 0, 1)
@@ -645,12 +598,7 @@ struct PlayStatsView: View {
                                         .lineLimit(1)
                                 }
                                 Spacer()
-                                Text(rankingMetricText(
-                                    count: item.count,
-                                    estimatedSeconds: item.estimatedSeconds,
-                                    lastPlayedAt: item.lastPlayedAt,
-                                    firstPlayedAt: item.firstPlayedAt
-                                ))
+                                Text("\(item.count) 次")
                                     .font(.caption.monospacedDigit())
                                     .foregroundStyle(.secondary)
                             }
@@ -681,12 +629,7 @@ struct PlayStatsView: View {
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
                                 Spacer()
-                                Text(rankingMetricText(
-                                    count: item.count,
-                                    estimatedSeconds: item.estimatedSeconds,
-                                    lastPlayedAt: item.lastPlayedAt,
-                                    firstPlayedAt: item.firstPlayedAt
-                                ))
+                                Text("\(item.count) 次")
                                     .font(.caption.monospacedDigit())
                                     .foregroundStyle(.secondary)
                             }

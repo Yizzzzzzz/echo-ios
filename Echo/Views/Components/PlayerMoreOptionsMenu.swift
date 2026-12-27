@@ -68,6 +68,10 @@ struct PlayerMoreOptionsState: Equatable, Sendable {
     }
 
     var hasSong: Bool { songID != nil }
+
+    static func showsLyricsInMenu(landscape: Bool, portraitShowingLyrics: Bool) -> Bool {
+        landscape || portraitShowingLyrics
+    }
 }
 
 /// 播放器更多菜单的回调集合（不参与 Equatable 比较；歌曲级操作在菜单构建/打开时绑定到对应 songID）。
@@ -295,7 +299,8 @@ enum PlayerMoreMenuBuilder {
         if let onShowLyricPreferences = actions.onShowLyricPreferences {
             items.append(UIAction(
                 title: "调整歌词行为",
-                image: UIImage(systemName: "textformat.size")
+                image: UIImage(systemName: LyricPreferencesAppearance.iconSystemName),
+                attributes: state.isShowingLyrics ? [] : [.disabled]
             ) { _ in
                 onShowLyricPreferences()
             })

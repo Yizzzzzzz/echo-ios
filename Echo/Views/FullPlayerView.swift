@@ -1385,7 +1385,9 @@ struct FullPlayerView: View {
                             displayTitle: display.title,
                             displayArtist: display.artist,
                             publicURL: SongShareHelper.publicURL(for: boundSong),
-                            isShowingLyrics: landscape || isShowingLyrics,
+                            isShowingLyrics: PlayerMoreOptionsState.showsLyricsInMenu(
+                                landscape: landscape, portraitShowingLyrics: isShowingLyrics
+                            ),
                             landscapePlayer: landscape,
                             lyricDisplayMode: LyricDisplayMode(rawValue: lyricDisplayModeRaw) ?? .bilingual,
                             lyricSourceStatus: player.lyricSourceStatus,

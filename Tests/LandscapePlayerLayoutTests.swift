@@ -127,7 +127,7 @@ final class LandscapePlayerLayoutTests: XCTestCase {
     }
 
     @MainActor
-    func testLandscapeMenuEnablesSelectionAndImmersionTogether() throws {
+    func testLandscapeMenuEnablesLyricActionsAndImmersionTogether() throws {
         for wide in [false, true] {
             let state = PlayerMoreOptionsState(
                 songID: "test", isFavorite: false, isDisliked: false, hasPlaylists: false,
@@ -135,11 +135,15 @@ final class LandscapePlayerLayoutTests: XCTestCase {
                 isShowingLyrics: true, landscapePlayer: wide, lyricDisplayMode: .bilingual,
                 buttonSize: 44, accessibilityLabel: "更多选项"
             )
-            let actions = PlayerMoreOptionsActions(onStartSelectingLines: {}, onImmersive: {})
+            let actions = PlayerMoreOptionsActions(
+                onShowLyricPreferences: {}, onStartSelectingLines: {}, onImmersive: {}
+            )
             let menu = PlayerMoreMenuBuilder.buildMenu(state: state, actions: actions)
             let items = menu.children.compactMap { $0 as? UIMenu }.flatMap { $0.children }
+            let preferences = try XCTUnwrap(items.first { $0.title == "调整歌词行为" } as? UIAction)
             let share = try XCTUnwrap(items.first { $0.title == "选行复制 / 分享卡" } as? UIAction)
             let focus = try XCTUnwrap(items.first { $0.title == "沉浸模式" } as? UIAction)
+            XCTAssertFalse(preferences.attributes.contains(.disabled))
             XCTAssertFalse(share.attributes.contains(.disabled))
             XCTAssertEqual(focus.attributes.contains(.disabled), !wide)
         }

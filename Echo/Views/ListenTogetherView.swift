@@ -11,20 +11,29 @@ enum ListenTogetherTab: String, CaseIterable, Identifiable {
 @MainActor
 struct ListenTogetherCard<Content: View>: View {
     let useSheetMaterial: Bool
+    let contentSpacing: CGFloat
+    let contentPadding: CGFloat
     @ViewBuilder let content: () -> Content
 
-    init(useSheetMaterial: Bool = false, @ViewBuilder content: @escaping () -> Content) {
+    init(
+        useSheetMaterial: Bool = false,
+        contentSpacing: CGFloat = 12,
+        contentPadding: CGFloat = 16,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
         self.useSheetMaterial = useSheetMaterial
+        self.contentSpacing = contentSpacing
+        self.contentPadding = contentPadding
         self.content = content
     }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: contentSpacing) {
             content()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
+        .padding(contentPadding)
         .background {
             if useSheetMaterial {
                 PlayerSheetCard().clipShape(shape)

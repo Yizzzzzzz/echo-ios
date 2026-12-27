@@ -182,7 +182,7 @@ final class CrashAndSafeModeManager: ObservableObject {
     }
 
     func buildDiagnosticBundleText() -> String {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? AppVersionInfo.fallbackVersion
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
         let system = "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"
 

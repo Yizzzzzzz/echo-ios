@@ -46,6 +46,10 @@ final class BatchFix20251226Tests: XCTestCase {
         )
     }
 
+    func testAppVersionFallbackMatchesMarketingVersion() {
+        XCTAssertEqual(AppVersionInfo.fallbackVersion, "1.0.0")
+    }
+
     // MARK: - Item 6: UIKit Menu Open Freeze, Pending Cache & Open-Time Song Binding
 
     func testPlayerMoreMenuGateFreezesWhileOpenAndAppliesPendingAfterClose() {
@@ -146,6 +150,32 @@ final class BatchFix20251226Tests: XCTestCase {
         XCTAssertFalse(immersiveAction.attributes.contains(.disabled))
     }
 
+    func testShowsLyricsInMenuForAllOrientationAndPortraitPageCombinations() {
+        XCTAssertFalse(PlayerMoreOptionsState.showsLyricsInMenu(landscape: false, portraitShowingLyrics: false))
+        XCTAssertTrue(PlayerMoreOptionsState.showsLyricsInMenu(landscape: false, portraitShowingLyrics: true))
+        XCTAssertTrue(PlayerMoreOptionsState.showsLyricsInMenu(landscape: true, portraitShowingLyrics: false))
+        XCTAssertTrue(PlayerMoreOptionsState.showsLyricsInMenu(landscape: true, portraitShowingLyrics: true))
+    }
+
+    @MainActor
+    func testLyricPreferencesMenuItemUsesSharedIconAndRequiresVisibleLyrics() throws {
+        XCTAssertEqual(LyricPreferencesAppearance.iconSystemName, "slider.horizontal.3")
+        let expectedIcon = try XCTUnwrap(UIImage(systemName: LyricPreferencesAppearance.iconSystemName))
+        let actions = PlayerMoreOptionsActions(onShowLyricPreferences: {})
+
+        for isShowingLyrics in [false, true] {
+            let state = makeMenuState(isShowingLyrics: isShowingLyrics)
+            let root = PlayerMoreMenuBuilder.buildMenu(state: state, actions: actions)
+            let sections = root.children.compactMap { $0 as? UIMenu }
+            let lyricsSection = try XCTUnwrap(sections.first { $0.title == "歌词" })
+            let preferences = try XCTUnwrap(
+                lyricsSection.children.compactMap { $0 as? UIAction }.first { $0.title == "调整歌词行为" }
+            )
+            XCTAssertEqual(preferences.attributes.contains(.disabled), !isShowingLyrics)
+            XCTAssertEqual(preferences.image, expectedIcon)
+        }
+    }
+
     // MARK: - Item 8: Lyric Source Selection Feedback (Preference vs Actual Hit)
 
     func testLyricSourceStatusExactHitFallbackLineOnlyAndCustomStates() {
@@ -225,6 +255,32 @@ final class BatchFix20251226Tests: XCTestCase {
         XCTAssertEqual(CoverBottomBarAction.order(forLyrics: false)[2], .listenTogether)
         XCTAssertEqual(CoverBottomBarAction.order(forLyrics: true), [.sleepTimer, .dlnaCast])
         XCTAssertFalse(CoverBottomBarAction.order(forLyrics: true).contains(.listenTogether))
+    }
+
+    func testLyricsBottomBarNarrowWidthOnlyTightensSpacing() {
+        let regular = LyricsBottomBarSpec(isCompact: false, widthCompact: false)
+        XCTAssertEqual(regular.iconFontSize, 20)
+        XCTAssertEqual(regular.iconFrame, 42)
+        XCTAssertEqual(regular.modeBadgeSize, 24)
+        XCTAssertEqual(regular.playDiameter, 56)
+        XCTAssertEqual(regular.spacing, 10)
+
+        let narrow = LyricsBottomBarSpec(isCompact: false, widthCompact: true)
+        XCTAssertEqual(narrow.iconFontSize, regular.iconFontSize)
+        XCTAssertEqual(narrow.iconFrame, regular.iconFrame)
+        XCTAssertEqual(narrow.modeBadgeSize, regular.modeBadgeSize)
+        XCTAssertEqual(narrow.playDiameter, regular.playDiameter)
+        XCTAssertEqual(narrow.spacing, 6)
+
+        let compact = LyricsBottomBarSpec(isCompact: true, widthCompact: false)
+        XCTAssertEqual(compact.iconFontSize, 18)
+        XCTAssertEqual(compact.iconFrame, 38)
+        XCTAssertEqual(compact.modeBadgeSize, 22)
+        XCTAssertEqual(compact.playDiameter, 48)
+        XCTAssertEqual(compact.spacing, 6)
+
+        let bothCompact = LyricsBottomBarSpec(isCompact: true, widthCompact: true)
+        XCTAssertEqual(bothCompact, compact)
     }
 
     // MARK: - Item 13: Safe Popup Tint Injection Contrast (>= 4.5:1)

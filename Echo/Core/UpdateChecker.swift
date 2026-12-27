@@ -1,5 +1,9 @@
 import Foundation
 
+enum AppVersionInfo {
+    static let fallbackVersion = "1.0.0"
+}
+
 struct SemanticVersion: Comparable, Equatable, Sendable {
     let major: Int
     let minor: Int
@@ -77,7 +81,7 @@ struct UpdateCheckService: Sendable {
     static let feedURLKey = "echo.update.feedURL"
 
     static var currentAppVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? AppVersionInfo.fallbackVersion
     }
 
     func fetchRelease(from urlString: String) async throws -> UpdateReleaseInfo {

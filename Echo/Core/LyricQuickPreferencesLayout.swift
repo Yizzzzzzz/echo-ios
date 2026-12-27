@@ -16,6 +16,27 @@ struct LyricsTypography: Equatable {
     }
 }
 
+enum LyricPreferencesAppearance {
+    static let iconSystemName = "slider.horizontal.3"
+}
+
+struct LyricsBottomBarSpec: Equatable {
+    let iconFontSize: CGFloat
+    let iconFrame: CGFloat
+    let modeBadgeSize: CGFloat
+    let playDiameter: CGFloat
+    let spacing: CGFloat
+
+    init(isCompact: Bool, widthCompact: Bool) {
+        // 图标和播放键尺寸只随高度紧凑度变化，窄屏只收紧间距。
+        iconFontSize = isCompact ? 18 : 20
+        iconFrame = isCompact ? 38 : 42
+        modeBadgeSize = isCompact ? 22 : 24
+        playDiameter = isCompact ? 48 : 56
+        spacing = (isCompact || widthCompact) ? 6 : 10
+    }
+}
+
 enum LyricPreferencesSheetMetrics {
     /// detent 是含底部安全区的总高，内容自然高需加上安全区才不会被迫滚动；
     /// 上限仍明显低于其它半窗的 .medium（约半屏），背后歌词保持可见。
