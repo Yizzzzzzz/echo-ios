@@ -117,12 +117,13 @@ final class LandscapePlayerLayoutTests: XCTestCase {
     }
 
     func testPageTypographyPreservesLargeAndDefaultSizes() {
-        for (primary, secondary) in [(24.0, 15.0), (36.0, 22.0)] {
+        for (primary, secondary) in [(24.0, 15.0), (34.0, 22.0)] {
             let type = LyricsTypography(page: primary, translation: secondary)
             XCTAssertEqual(type.primary, CGFloat(primary))
             XCTAssertEqual(type.secondary, CGFloat(secondary))
         }
         XCTAssertEqual(LyricsTypography(page: 16, translation: 10), LyricsTypography(page: 20, translation: 13))
+        XCTAssertEqual(LyricsTypography(page: 36, translation: 24), LyricsTypography(page: 34, translation: 22))
     }
 
     @MainActor
