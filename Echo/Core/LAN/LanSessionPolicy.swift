@@ -37,6 +37,19 @@ struct LanDiscoveredRoom: Identifiable, Equatable, Sendable {
 }
 
 enum LanSessionPolicy {
+    static let maxNudgeMs = 5_000
+    static let maxNudgeDeltaMs = 10_000
+    static let maxEngineCompensationMs = 5_500.0
+
+    static func clampedNudge(_ value: Int) -> Int {
+        min(maxNudgeMs, max(-maxNudgeMs, value))
+    }
+
+    static func appliedNudge(current: Int, delta: Int) -> Int {
+        let boundedDelta = min(maxNudgeDeltaMs, max(-maxNudgeDeltaMs, delta))
+        return clampedNudge(current + boundedDelta)
+    }
+
     static func validName(_ name: String) -> Bool {
         !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && name.utf16.count <= 24
     }

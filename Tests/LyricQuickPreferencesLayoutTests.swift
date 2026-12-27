@@ -2,31 +2,22 @@ import XCTest
 @testable import Echo
 
 final class LyricQuickPreferencesLayoutTests: XCTestCase {
-    typealias Dock = LyricQuickPreferencesLayout
-
-    func testOpeningAndAdaptiveHeight() {
-        XCTAssertEqual(Dock.initialPage, .delay)
-        XCTAssertEqual(Dock.height(100), 156)
-        XCTAssertEqual(Dock.height(168), 168)
-        XCTAssertEqual(Dock.height(220), 184)
+    func testFittedHeightBounds() {
+        let heights = LyricPreferencesSheetMetrics.fittedHeight(measured:bottomInset:compactHeight:)
+        // 总高含底部安全区，上限明显低于其它半窗的 .medium。
+        XCTAssertEqual(heights(180, 34, false), 252)
+        XCTAssertEqual(heights(273, 34, false), 307)
+        XCTAssertEqual(heights(420, 34, false), 312)
+        XCTAssertEqual(heights(180, 21, true), 228)
+        XCTAssertEqual(heights(232, 21, true), 253)
+        XCTAssertEqual(heights(300, 21, true), 260)
+        XCTAssertEqual(heights(273, 0, false), 273)
     }
 
-    func testDismissalMatrix() {
-        for bits in 0..<64 {
-            func flag(_ bit: Int) -> Bool { bits & (1 << bit) != 0 }
-            XCTAssertEqual(Dock.shouldClose(immersive: flag(0), selecting: flag(1), sheet: flag(2),
-                                            leaving: flag(3), modeMenu: flag(4), changingPage: flag(5)), bits != 0)
-        }
-    }
-
-    func testLandscapeStaysLeftOfLyrics() {
-        for width: CGFloat in [500, 667, 725, 1024, 1366] {
-            for left in [width * 0.44, floor(width / 2), width * 0.6] {
-                let dock = Dock.width(available: width, leftColumn: left)
-                XCTAssertLessThanOrEqual(dock, left)
-                XCTAssertLessThanOrEqual(dock, width / 2)
-                XCTAssertGreaterThan(dock, 200)
-            }
+    func testInitialHeightForInvalidMeasurements() {
+        for value: CGFloat in [0, -1, .nan, .infinity, -.infinity] {
+            XCTAssertEqual(LyricPreferencesSheetMetrics.fittedHeight(measured: value, bottomInset: 34, compactHeight: false), 304)
+            XCTAssertEqual(LyricPreferencesSheetMetrics.fittedHeight(measured: value, bottomInset: 21, compactHeight: true), 252)
         }
     }
 

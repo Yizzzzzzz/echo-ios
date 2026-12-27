@@ -36,11 +36,35 @@ struct ListenTogetherCard<Content: View>: View {
     }
 }
 
+/// 一起听主按钮样式：深色高对比底 + 纯白文字与图标，脱离 `.borderedProminent` 在弹窗语义重置下的前景色透传问题。
+struct ListenTogetherPrimaryButtonStyle: ButtonStyle {
+    @EnvironmentObject private var theme: ThemeManager
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let bg = ThemeColorHelper.darkPlayAllBackground(accent: theme.accentColor)
+        configuration.label
+            .foregroundStyle(Color.white)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(bg, in: shape)
+            .overlay {
+                if colorScheme == .dark {
+                    shape.strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
+                }
+            }
+            .echoAccessibilityStroke(in: shape)
+            .contentShape(shape)
+            .opacity(!isEnabled ? 0.45 : (configuration.isPressed ? 0.84 : 1.0))
+    }
+}
+
 @MainActor
 struct ListenTogetherView: View {
     var fromPlayer: Bool = false
 
-    @Environment(\.dismiss) private var dismiss
     @ObservedObject private var manager = ListenTogetherManager.shared
     @ObservedObject private var lanManager = LanListenTogetherManager.shared
 
@@ -55,8 +79,8 @@ struct ListenTogetherView: View {
         ListenTogetherInviteParser.parse(rawText: input)
     }
 
-    private var isSelfHostedServer: Bool {
-        manager.serverPreset != .authorLegacy
+    private var isCustomServer: Bool {
+        manager.serverPreset == .custom
     }
 
     var body: some View {
@@ -95,17 +119,13 @@ struct ListenTogetherView: View {
         .navigationTitle("一起听")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
+            ToolbarItem(placement: .topBarTrailing) {
                 NavigationLink {
                     ListenTogetherSettingsView()
                 } label: {
                     Image(systemName: "gearshape")
                 }
                 .accessibilityLabel("一起听设置")
-
-                if fromPlayer {
-                    Button("完成") { dismiss() }
-                }
             }
         }
         .onAppear {
@@ -199,11 +219,11 @@ struct ListenTogetherView: View {
                         Text(error)
                             .font(.subheadline)
                             .foregroundStyle(.red)
-                        if isSelfHostedServer && !manager.isInRoom && !lanManager.active && !manager.isBusy {
+                        if isCustomServer && !manager.isInRoom && !lanManager.active && !manager.isBusy {
                             Button {
-                                switchToAuthorLegacyServer()
+                                switchToDefaultServer()
                             } label: {
-                                Label("切回原作者服务器", systemImage: "arrow.uturn.backward.circle")
+                                Label("切回默认服务器", systemImage: "arrow.uturn.backward.circle")
                                     .font(.subheadline.weight(.medium))
                             }
                             .buttonStyle(.bordered)
@@ -251,7 +271,7 @@ struct ListenTogetherView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 6)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(ListenTogetherPrimaryButtonStyle())
                 .disabled(blocked)
 
                 Button {
@@ -359,7 +379,7 @@ struct ListenTogetherView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 4)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(ListenTogetherPrimaryButtonStyle())
             .disabled(trimmedInput.isEmpty || blocked)
         }
     }
@@ -443,7 +463,7 @@ struct ListenTogetherView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 4)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(ListenTogetherPrimaryButtonStyle())
                 .disabled(manager.isBusy)
 
                 Button(role: .destructive) {
@@ -650,15 +670,15 @@ struct ListenTogetherView: View {
         }
     }
 
-    private func switchToAuthorLegacyServer() {
-        // 清除带自建服务器地址的旧邀请，避免切回后重试仍请求原自建服务器。
+    private func switchToDefaultServer() {
+        // 清除带自定义服务器地址的旧邀请，避免切回后重试仍请求原自定义服务器。
         if invite?.baseUrl != nil {
             input = ""
             clipboardMatchedRaw = nil
         }
-        manager.serverPreset = .authorLegacy
+        manager.serverPreset = .defaultServer
         manager.errorMessage = nil
-        manager.statusMessage = "已切回原作者服务器（\(ListenTogetherServerPreset.authorLegacyURL)），请重新操作。"
+        manager.statusMessage = "已切回默认服务器（\(ListenTogetherServerPreset.defaultServerURL)），请重新操作。"
     }
 
     private func copy(_ value: String) {

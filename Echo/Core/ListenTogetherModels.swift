@@ -3,30 +3,57 @@ import Darwin
 
 /// 111 / 112 一起听协议模型与预设服务器（对齐安卓 ListenTogetherServiceAddress / protocol）
 enum ListenTogetherServerPreset: String, CaseIterable, Identifiable {
-    case userWorkers
-    case authorLegacy
+    case defaultServer
     case custom
 
     var id: String { rawValue }
 
-    /// 用户自建服务器
-    static let defaultUserWorkersURL = "https://neriplayer-ltw.b2691809956.workers.dev"
-    /// 安卓代码 ListenTogetherServiceAddress.kt 中的原作者服务器
-    static let authorLegacyURL = "https://neriplayer.hancat.work"
+    /// 默认服务器地址（原「原作者服务器」改名）
+    static let defaultServerURL = "https://neriplayer.hancat.work"
+    /// 旧版「自建 Workers」预设地址，仅用于历史配置迁移回填
+    static let legacyUserWorkersURL = "https://neriplayer-ltw.b2691809956.workers.dev"
 
     var displayName: String {
         switch self {
-        case .userWorkers: return "自建 Workers"
-        case .authorLegacy: return "原作者服务器（默认）"
+        case .defaultServer: return "默认服务器"
         case .custom: return "自定义服务器"
         }
     }
 
     var presetURL: String? {
         switch self {
-        case .userWorkers: return Self.defaultUserWorkersURL
-        case .authorLegacy: return Self.authorLegacyURL
+        case .defaultServer: return Self.defaultServerURL
         case .custom: return nil
+        }
+    }
+
+    struct MigrationResult: Equatable, Sendable {
+        let preset: ListenTogetherServerPreset
+        let customServerURL: String
+        var preservedCustomServerURL: String? = nil
+    }
+
+    /// 迁移旧版服务器预设（authorLegacy / userWorkers / custom / nil / 未知值）与自定义地址
+    static func migrate(storedPresetRaw: String?, storedCustomURL: String?) -> MigrationResult {
+        let existingCustom = (storedCustomURL ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        switch storedPresetRaw {
+        case Self.defaultServer.rawValue, "authorLegacy", nil:
+            return MigrationResult(preset: .defaultServer, customServerURL: existingCustom)
+        case "userWorkers":
+            // 旧版 userWorkers 实际连接的是 legacyUserWorkersURL，绝不能静默激活休眠的 storedCustomURL；
+            // 若存在不同的旧自定义地址，则单独保留供后续恢复。
+            let preserved = (!existingCustom.isEmpty && existingCustom != legacyUserWorkersURL) ? existingCustom : nil
+            return MigrationResult(
+                preset: .custom,
+                customServerURL: legacyUserWorkersURL,
+                preservedCustomServerURL: preserved
+            )
+        case Self.custom.rawValue:
+            // 区分键缺失（回退旧 workers 端点）与用户显式置空（保持空串）
+            let migratedURL = storedCustomURL == nil ? legacyUserWorkersURL : existingCustom
+            return MigrationResult(preset: .custom, customServerURL: migratedURL)
+        default:
+            return MigrationResult(preset: .defaultServer, customServerURL: existingCustom)
         }
     }
 }

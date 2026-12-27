@@ -25,7 +25,6 @@ struct LyricsView: View {
     var onBackToCover: (() -> Void)? = nil
     var onDismissPlayer: (() -> Void)? = nil
     var onShowTimer: (() -> Void)? = nil
-    var onShowDlnaCast: (() -> Void)? = nil
     var onShowAddToPlaylist: ((Song) -> Void)? = nil
     var onShowQueue: (() -> Void)? = nil
     var onShowQuality: (() -> Void)? = nil
@@ -35,8 +34,7 @@ struct LyricsView: View {
     var onEditSong: ((Song) -> Void)? = nil
     var onShowSourceSwitch: (() -> Void)? = nil
     var preferencesOpen = false
-    var onShowLyricPreferences: () -> Void = {}
-    var onCloseLyricPreferences: () -> Void = {}
+    var onShowLyricPreferences: (() -> Void)? = nil
     var onImmersive: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
@@ -68,15 +66,11 @@ struct LyricsView: View {
     @State private var showShareSheet = false
     @State private var subtitleSong: Song?
     @State private var showEditorSheet = false
+    @State private var showLocalLyricPreferences = false
     @State private var showLocalTimerSheet = false
     @State private var showLocalQueueSheet = false
     @State private var localAddingToPlaylist: Song?
     @State private var exportingAudioFile: ExportedAudioFileItem?
-
-    private var localSheetOpen: Bool {
-        subtitleSong != nil || showEditorSheet || showLocalTimerSheet || showLocalQueueSheet ||
-        localAddingToPlaylist != nil || exportingAudioFile != nil || showShareSheet
-    }
 
     private var displayMode: LyricDisplayMode {
         LyricDisplayMode(rawValue: displayModeRaw) ?? .bilingual
@@ -113,6 +107,15 @@ struct LyricsView: View {
             onDismissPlayer()
         } else {
             handleBack()
+        }
+    }
+
+    private func openLyricPreferences() {
+        clearManualScrollState()
+        if let onShowLyricPreferences {
+            onShowLyricPreferences()
+        } else {
+            showLocalLyricPreferences = true
         }
     }
 
@@ -166,12 +169,7 @@ struct LyricsView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .scrollDisabled(direction == .returning)
                 .contentShape(Rectangle())
-                .simultaneousGesture(returnGesture, including: preferencesOpen ? .subviews : .all)
-                .overlay {
-                    if preferencesOpen && showsBottom {
-                        Color.clear.contentShape(Rectangle()).onTapGesture(perform: onCloseLyricPreferences)
-                    }
-                }
+                .simultaneousGesture(returnGesture)
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     if showsBottom || isSelectingLines {
                         Group {
@@ -183,10 +181,8 @@ struct LyricsView: View {
                                         .labelStyle(.iconOnly)
                                         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                                 }
-                            } else if preferencesOpen {
-                                LyricQuickPreferencesDock(close: onCloseLyricPreferences)
                             } else {
-                                bottomSection
+                                bottomSection(widthCompact: geo.size.width < 410)
                             }
                         }
                         .padding(.top, isCompact ? 6 : 10)
@@ -248,14 +244,9 @@ struct LyricsView: View {
                 selectedLineIds.removeAll()
             }
         }
-        .onChange(of: preferencesOpen) { _, open in
-            if open { clearManualScrollState() }
-        }
-        .onChange(of: localSheetOpen) { _, open in
-            if open { onCloseLyricPreferences() }
-        }
         .sheet(item: $subtitleSong) { BiliSubtitlePicker(song: $0) }
         .sheet(isPresented: $showEditorSheet) { LyricsEditorSheet() }
+        .sheet(isPresented: $showLocalLyricPreferences) { LyricPreferencesSheet() }
         .sheet(isPresented: $showLocalTimerSheet) { SleepTimerSheet() }
         .sheet(isPresented: $showLocalQueueSheet) { PlayQueueSheet() }
         .sheet(item: $localAddingToPlaylist) { PlaylistInsertPreviewSheet(song: $0) }
@@ -281,7 +272,7 @@ struct LyricsView: View {
         DragGesture(minimumDistance: 12, coordinateSpace: .global)
             .updating($dragActive) { _, active, _ in active = true }
             .onChanged { value in
-                guard !preferencesOpen, showsHeader, !isSelectingLines, isActive, direction != .ignored else { return }
+                guard showsHeader, !isSelectingLines, isActive, direction != .ignored else { return }
                 let dx = value.translation.width
                 let dy = abs(value.translation.height)
                 if direction == .undecided {
@@ -627,7 +618,7 @@ struct LyricsView: View {
                 )
             },
             onShowBiliSubtitles: song?.isBiliSubtitleEligible == true ? { subtitleSong = song } : nil,
-            onShowLyricPreferences: onShowLyricPreferences,
+            onShowLyricPreferences: openLyricPreferences,
             onStartSelectingLines: {
                 guard !player.lyrics.isEmpty else {
                     showEditorSheet = true
@@ -687,7 +678,8 @@ struct LyricsView: View {
 
     private var linesList: some View {
         GeometryReader { listGeo in
-            let viewportHeight = max(0, listGeo.size.height - listGeo.safeAreaInsets.bottom)
+            // safeAreaInset 已为底栏留出空间，不能重复扣减底部安全区。
+            let viewportHeight = listGeo.size.height
             let lineSpacing: CGFloat = isCompact ? 18 : 24
             // 行间距只在相邻行之间，首尾外侧没有；计入会使首尾留白不足无法居中。
             let estimatedLineHeight = typography.primary * 1.25 + 8
@@ -722,11 +714,10 @@ struct LyricsView: View {
                     .background(alignment: .bottom) { immersiveBlank.frame(height: centerPadding) }
                 }
                 .frame(width: listGeo.size.width, height: viewportHeight)
-                .onChange(of: preferencesOpen) { _, open in
-                    if open { proxy.scrollTo(player.currentLyricIndex ?? 0, anchor: .center) }
-                }
                 .onChange(of: typography) { _, _ in
-                    if preferencesOpen { proxy.scrollTo(player.currentLyricIndex ?? 0, anchor: .center) }
+                    if preferencesOpen || showLocalLyricPreferences {
+                        proxy.scrollTo(player.currentLyricIndex ?? 0, anchor: .center)
+                    }
                 }
                 .simultaneousGesture(manualScrollGesture)
                 .mask(
@@ -760,14 +751,16 @@ struct LyricsView: View {
 
     // MARK: - Bottom Section (Small Outlined Icons Left + Large White Circular Play Button Bottom-Right, No Prev/Next)
 
-    private var bottomSection: some View {
+    private func bottomSection(widthCompact: Bool) -> some View {
+        // 图标/播放键尺寸只跟高度紧凑走；窄屏只收紧间距与胶囊，避免常态底栏变小。
+        let tight = isCompact || widthCompact
         let iconFontSize: CGFloat = isCompact ? 18 : 20
         let iconFrame: CGFloat = isCompact ? 38 : 42
         let modeBadgeSize: CGFloat = isCompact ? 22 : 24
         let playDiameter: CGFloat = isCompact ? 48 : 56
 
-        return HStack(alignment: .center, spacing: isCompact ? 8 : 14) {
-            HStack(spacing: isCompact ? 8 : 14) {
+        return HStack(alignment: .center, spacing: tight ? 6 : 10) {
+            HStack(spacing: tight ? 6 : 10) {
                 Button {
                     openTimer()
                 } label: {
@@ -780,17 +773,18 @@ struct LyricsView: View {
                 }
                 .accessibilityLabel("定时关闭")
 
-                if let onShowDlnaCast {
-                    Button {
-                        onShowDlnaCast()
-                    } label: {
-                        Image(systemName: "tv")
-                            .font(.system(size: iconFontSize, weight: .regular))
-                            .frame(width: iconFrame, height: iconFrame)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("DLNA 投屏")
+                Button(action: openLyricPreferences) {
+                    Label("调整歌词", systemImage: "slider.horizontal.3")
+                        .font(tight ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, tight ? 8 : 12)
+                        .padding(.vertical, tight ? 6 : 8)
+                        .background(Color.white.opacity(0.16), in: Capsule(style: .continuous))
+                        .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
                 }
+                .accessibilityLabel("调整歌词行为")
 
                 Button {
                     displayModeRaw = displayMode.next().rawValue
@@ -820,7 +814,7 @@ struct LyricsView: View {
             .foregroundStyle(Color.white.opacity(0.90))
             .buttonStyle(.plain)
 
-            Spacer(minLength: 12)
+            Spacer(minLength: 0)
 
             Button(action: player.togglePlayPause) {
                 ZStack {
@@ -1103,8 +1097,7 @@ private struct LyricLineRow: View, Equatable {
                 }
                 VStack(alignment: horizontalAlignment, spacing: 6) {
                     if active {
-                        let useWordTimings = (displayMode == .original || displayMode == .bilingual) && !line.words.isEmpty
-                        let displayText = activeDisplayText(useWordTimings: useWordTimings)
+                        let (displayText, useWordTimings) = line.sweepDisplay(mode: displayMode)
                         CurrentLineSweepLeaf(
                             line: line,
                             nextLineTime: nextLineTime,
@@ -1147,17 +1140,6 @@ private struct LyricLineRow: View, Equatable {
         .buttonStyle(.plain)
     }
 
-    private func activeDisplayText(useWordTimings: Bool) -> String {
-        switch displayMode {
-        case .original, .bilingual:
-            return useWordTimings ? line.words.map(\.text).joined() : line.text
-        case .translation:
-            return (line.translation?.isEmpty == false) ? line.translation! : line.text
-        case .romanization:
-            return (line.romanization?.isEmpty == false) ? line.romanization! : line.text
-        }
-    }
-
     /// 非当前行文本（当前行由 CurrentLineSweepLeaf 扫光渲染，不读 currentTime）。
     private var primaryLyricText: Text {
         let primaryString: String
@@ -1186,9 +1168,23 @@ private struct LyricLineRow: View, Equatable {
 
 // MARK: - Current Line Sweep Rendering
 
+extension LyricLine {
+    func sweepDisplay(mode: LyricDisplayMode) -> (text: String, useWordTimings: Bool) {
+        switch mode {
+        case .original, .bilingual:
+            return words.isEmpty ? (text, false) : (words.map(\.text).joined(), true)
+        case .translation:
+            if let translation, !translation.isEmpty { return (translation, false) }
+        case .romanization:
+            if let romanization, !romanization.isEmpty { return (romanization, false) }
+        }
+        return (text, false)
+    }
+}
+
 /// 仅当前行读取统一时钟。
 @MainActor
-private struct CurrentLineSweepLeaf: View {
+struct CurrentLineSweepLeaf: View {
     let line: LyricLine
     let nextLineTime: Double?
     let displayText: String
@@ -1196,6 +1192,10 @@ private struct CurrentLineSweepLeaf: View {
     let fontSize: CGFloat
     let animationEnabled: Bool
     let centered: Bool
+    var fontWeight: UIFont.Weight = .bold
+    var maxLines: Int? = nil
+    var baseAlpha: CGFloat = 0.42
+    var highlightAlpha: CGFloat = 1.0
 
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var progress: PlaybackProgress
@@ -1213,7 +1213,9 @@ private struct CurrentLineSweepLeaf: View {
             clock: player.lyricClock,
             sampledTime: player.lyricClock.time(),
             duration: progress.duration,
-            lyricOffset: player.lyricOffset
+            lyricOffset: player.lyricOffset,
+            fontWeight: fontWeight, maxLines: maxLines,
+            baseAlpha: baseAlpha, highlightAlpha: highlightAlpha
         )
     }
 }
@@ -1221,7 +1223,7 @@ private struct CurrentLineSweepLeaf: View {
 /// 当前歌词行逐字扫光视图：只接收值参数（不观察 player、不向共享对象发布状态），
 /// 仅对当前行开启 30fps TimelineView 本地插值；暂停/非激活/减弱动态效果时静止。
 @MainActor
-private struct SweepingLyricLineView: View {
+struct SweepingLyricLineView: View {
     let line: LyricLine
     let nextLineTime: Double?
     let displayText: String
@@ -1234,6 +1236,10 @@ private struct SweepingLyricLineView: View {
     let sampledTime: Double
     let duration: Double
     let lyricOffset: Double
+    var fontWeight: UIFont.Weight = .bold
+    var maxLines: Int? = nil
+    var baseAlpha: CGFloat = 0.42
+    var highlightAlpha: CGFloat = 1.0
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
@@ -1256,7 +1262,9 @@ private struct SweepingLyricLineView: View {
                 fontSize: fontSize,
                 revealedUnits: revealed,
                 feather: feather,
-                centered: centered
+                centered: centered,
+                fontWeight: fontWeight, maxLines: maxLines,
+                baseAlpha: baseAlpha, highlightAlpha: highlightAlpha
             )
         }
     }
@@ -1320,21 +1328,28 @@ enum LyricSweepCalculator {
     }
 }
 
-private struct SweepTextView: UIViewRepresentable {
+struct SweepTextView: UIViewRepresentable {
     let text: String
     let fontSize: CGFloat
     let revealedUnits: Double
     let feather: CGFloat
     let centered: Bool
+    var fontWeight: UIFont.Weight = .bold
+    var maxLines: Int? = nil
+    var baseAlpha: CGFloat = 0.42
+    var highlightAlpha: CGFloat = 1.0
 
     func makeUIView(context: Context) -> SweepTextUIView {
         let view = SweepTextUIView()
-        view.configure(text: text, fontSize: fontSize, revealedUnits: revealedUnits, feather: feather, centered: centered)
+        updateUIView(view, context: context)
         return view
     }
 
     func updateUIView(_ uiView: SweepTextUIView, context: Context) {
-        uiView.configure(text: text, fontSize: fontSize, revealedUnits: revealedUnits, feather: feather, centered: centered)
+        uiView.configure(
+            text: text, fontSize: fontSize, revealedUnits: revealedUnits, feather: feather, centered: centered,
+            fontWeight: fontWeight, maxLines: maxLines, baseAlpha: baseAlpha, highlightAlpha: highlightAlpha
+        )
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: SweepTextUIView, context: Context) -> CGSize? {
@@ -1348,12 +1363,14 @@ private struct SweepTextView: UIViewRepresentable {
 }
 
 /// CoreText 逐字扫光渲染视图：底色暗白 + 按视觉行裁剪的亮白叠层与边缘羽化。
-private final class SweepTextUIView: UIView {
+final class SweepTextUIView: UIView {
     private struct LayoutKey: Equatable {
         let text: String
         let width: CGFloat
         let fontSize: CGFloat
         let centered: Bool
+        let weight: CGFloat
+        let maxLines: Int?
     }
 
     private var text: String = ""
@@ -1361,6 +1378,12 @@ private final class SweepTextUIView: UIView {
     private var revealedUnits: Double = 0
     private var feather: CGFloat = 1.5
     private var centered: Bool = false
+    private var fontWeight: UIFont.Weight = .bold
+    private var maxLines: Int? = nil
+    private var baseAlpha: CGFloat = 0.42
+    private var highlightAlpha: CGFloat = 1.0
+    private var originalRanges: [CFRange] = []
+    private var truncatedVisibleUnits: Int?
 
     private var cachedKey: LayoutKey?
     private var cachedFrame: CTFrame?
@@ -1380,15 +1403,25 @@ private final class SweepTextUIView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configure(text: String, fontSize: CGFloat, revealedUnits: Double, feather: CGFloat, centered: Bool) {
+    func configure(
+        text: String, fontSize: CGFloat, revealedUnits: Double, feather: CGFloat, centered: Bool,
+        fontWeight: UIFont.Weight = .bold, maxLines: Int? = nil,
+        baseAlpha: CGFloat = 0.42, highlightAlpha: CGFloat = 1.0
+    ) {
         let layoutChanged = (self.text != text) || (self.fontSize != fontSize) || (self.centered != centered)
+            || self.fontWeight != fontWeight || self.maxLines != maxLines
         let visualChanged = abs(self.revealedUnits - revealedUnits) > 0.001 || abs(self.feather - feather) > 0.001
+            || self.baseAlpha != baseAlpha || self.highlightAlpha != highlightAlpha
 
         self.text = text
         self.fontSize = fontSize
         self.revealedUnits = revealedUnits
         self.feather = feather
         self.centered = centered
+        self.fontWeight = fontWeight
+        self.maxLines = maxLines
+        self.baseAlpha = baseAlpha
+        self.highlightAlpha = highlightAlpha
 
         if layoutChanged {
             cachedKey = nil
@@ -1396,6 +1429,8 @@ private final class SweepTextUIView: UIView {
             cachedLines = []
             cachedOrigins = []
             cachedHeight = 0
+            originalRanges = []
+            truncatedVisibleUnits = nil
             invalidateIntrinsicContentSize()
             setNeedsDisplay()
         } else if visualChanged {
@@ -1410,12 +1445,12 @@ private final class SweepTextUIView: UIView {
 
     private func ensureLayout(forWidth width: CGFloat) {
         guard width > 0 else { return }
-        let key = LayoutKey(text: text, width: width, fontSize: fontSize, centered: centered)
+        let key = LayoutKey(text: text, width: width, fontSize: fontSize, centered: centered, weight: fontWeight.rawValue, maxLines: maxLines)
         if cachedKey == key, cachedFrame != nil {
             return
         }
 
-        let font = UIFont.systemFont(ofSize: fontSize, weight: .bold)
+        let font = UIFont.systemFont(ofSize: fontSize, weight: fontWeight)
         let paragraphStyle = NSMutableParagraphStyle()
         paragraphStyle.alignment = centered ? .center : .left
         let attributes: [NSAttributedString.Key: Any] = [
@@ -1450,6 +1485,46 @@ private final class SweepTextUIView: UIView {
         cachedLines = lines
         cachedOrigins = origins
         cachedHeight = height
+        truncatedVisibleUnits = nil
+        if let maxLines, maxLines > 0, lines.count > maxLines {
+            cachedLines = Array(lines.prefix(maxLines))
+            cachedOrigins = Array(origins.prefix(maxLines))
+        }
+        originalRanges = cachedLines.map { CTLineGetStringRange($0) }
+        guard cachedLines.count < lines.count else { return }
+
+        let last = cachedLines.count - 1
+        let range = originalRanges[last]
+        let token = NSAttributedString(string: "…", attributes: attributes)
+        let ellipsis = CTLineCreateWithAttributedString(token as CFAttributedString)
+        // CTFrame 的行已适配宽度，直接截断可能原样返回。先附加省略号，
+        // 使短行也能标明还有后文。新行的字符串索引从 0 开始。
+        let source = (text as NSString).substring(with: NSRange(location: range.location, length: range.length))
+            .trimmingCharacters(in: .newlines)
+        let candidateText = NSAttributedString(string: source + "…", attributes: attributes)
+        let candidate = CTLineCreateWithAttributedString(candidateText as CFAttributedString)
+        let truncated = CTLineCreateTruncatedLine(candidate, Double(width), .end, ellipsis) ?? ellipsis
+        cachedLines[last] = truncated
+        // 截断后的 CTLine 可能仍报告源串范围，按实际绘制的 runs 统计 UTF-16 长度。
+        let runs = CTLineGetGlyphRuns(truncated)
+        let visibleLength = (0..<CFArrayGetCount(runs)).reduce(0) { total, index in
+            let run = Unmanaged<CTRun>.fromOpaque(CFArrayGetValueAtIndex(runs, index)).takeUnretainedValue()
+            return total + CTRunGetStringRange(run).length
+        }
+        truncatedVisibleUnits = max(0, visibleLength - 1)
+        let lineWidth = CGFloat(CTLineGetTypographicBounds(truncated, nil, nil, nil))
+        cachedOrigins[last].x = centered ? max(0, (width - lineWidth) / 2) : 0
+        cachedHeight = ceil(cachedLines.reduce(CGFloat.zero) { total, line in
+            var ascent: CGFloat = 0
+            var descent: CGFloat = 0
+            var leading: CGFloat = 0
+            CTLineGetTypographicBounds(line, &ascent, &descent, &leading)
+            return total + ascent + descent + leading
+        })
+        // CoreText 的基线从底部计，保持各行距顶部的距离。
+        for index in cachedOrigins.indices {
+            cachedOrigins[index].y += cachedHeight - height
+        }
     }
 
     override func draw(_ rect: CGRect) {
@@ -1462,10 +1537,21 @@ private final class SweepTextUIView: UIView {
         ctx.scaleBy(x: 1, y: -1)
         ctx.textMatrix = .identity
 
+        func drawText() {
+            if truncatedVisibleUnits == nil {
+                CTFrameDraw(frame, ctx)
+                return
+            }
+            for (index, line) in cachedLines.enumerated() {
+                ctx.textPosition = cachedOrigins[index]
+                CTLineDraw(line, ctx)
+            }
+        }
+
         // 1. 暗色底层文本
         ctx.saveGState()
-        ctx.setAlpha(0.42)
-        CTFrameDraw(frame, ctx)
+        ctx.setAlpha(baseAlpha)
+        drawText()
         ctx.restoreGState()
 
         // 2. 按视觉行计算亮色裁剪区域与羽化区域
@@ -1473,17 +1559,26 @@ private final class SweepTextUIView: UIView {
         var featherRects: [CGRect] = []
 
         for (index, line) in cachedLines.enumerated() {
-            let range = CTLineGetStringRange(line)
+            let range = originalRanges[index]
             let lineStart = Double(range.location)
-            let lineEndUnit = Double(range.location + range.length)
             if revealedUnits <= lineStart { continue }
 
-            let localReveal = min(revealedUnits, lineEndUnit)
-            let lo = max(range.location, min(range.location + range.length, Int(floor(localReveal))))
-            let hi = max(range.location, min(range.location + range.length, Int(ceil(localReveal))))
-            let xLo = CTLineGetOffsetForStringIndex(line, lo, nil)
-            let xHi = (hi == lo) ? xLo : CTLineGetOffsetForStringIndex(line, hi, nil)
-            let revealX = cachedOrigins[index].x + xLo + (xHi - xLo) * CGFloat(localReveal - Double(lo))
+            let visible = index == cachedLines.count - 1 ? truncatedVisibleUnits : nil
+            let limit = visible ?? range.length
+            let local = min(revealedUnits - lineStart, Double(range.length))
+            let lineCompleted = local >= Double(limit)
+            let originX = cachedOrigins[index].x
+            let revealX: CGFloat
+            if visible != nil && lineCompleted {
+                revealX = originX + CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+            } else {
+                let start = visible == nil ? range.location : 0
+                let lo = min(limit, Int(floor(local)))
+                let hi = min(limit, Int(ceil(local)))
+                let xLo = CTLineGetOffsetForStringIndex(line, start + lo, nil)
+                let xHi = hi == lo ? xLo : CTLineGetOffsetForStringIndex(line, start + hi, nil)
+                revealX = originX + xLo + (xHi - xLo) * CGFloat(local - Double(lo))
+            }
 
             var ascent: CGFloat = 0
             var descent: CGFloat = 0
@@ -1493,8 +1588,6 @@ private final class SweepTextUIView: UIView {
             let lineHeight = ascent + descent
             guard lineHeight > 0 else { continue }
 
-            let originX = cachedOrigins[index].x
-            let lineCompleted = revealedUnits >= lineEndUnit
             let lineFeather: CGFloat = lineCompleted ? 0 : feather
             let effectiveRevealX = lineCompleted ? max(revealX, ceil(revealX) + 1) : revealX
             let solidEndX = max(originX, effectiveRevealX - lineFeather)
@@ -1510,8 +1603,8 @@ private final class SweepTextUIView: UIView {
         if !solidRects.isEmpty {
             ctx.saveGState()
             ctx.clip(to: solidRects)
-            ctx.setAlpha(1.0)
-            CTFrameDraw(frame, ctx)
+            ctx.setAlpha(highlightAlpha)
+            drawText()
             ctx.restoreGState()
         }
 
@@ -1531,8 +1624,8 @@ private final class SweepTextUIView: UIView {
                 let alpha = CGFloat(1.0 - (Double(s) + 0.5) / Double(stripCount))
                 ctx.saveGState()
                 ctx.clip(to: stripRects)
-                ctx.setAlpha(alpha)
-                CTFrameDraw(frame, ctx)
+                ctx.setAlpha(alpha * highlightAlpha)
+                drawText()
                 ctx.restoreGState()
             }
         }

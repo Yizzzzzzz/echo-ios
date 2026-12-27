@@ -16,20 +16,12 @@ struct LyricsTypography: Equatable {
     }
 }
 
-enum LyricQuickPreferencesLayout {
-    enum Page: String, CaseIterable {
-        case delay = "延迟", size = "字号", alignment = "对齐"
+enum LyricPreferencesSheetMetrics {
+    /// detent 是含底部安全区的总高，内容自然高需加上安全区才不会被迫滚动；
+    /// 上限仍明显低于其它半窗的 .medium（约半屏），背后歌词保持可见。
+    static func fittedHeight(measured: CGFloat, bottomInset: CGFloat, compactHeight: Bool) -> CGFloat {
+        guard measured.isFinite, measured > 0 else { return compactHeight ? 252 : 304 }
+        let total = measured + max(0, bottomInset.isFinite ? bottomInset : 0)
+        return compactHeight ? min(max(total, 228), 260) : min(max(total, 252), 312)
     }
-    static let initialPage = Page.delay
-
-    static func shouldClose(immersive: Bool, selecting: Bool, sheet: Bool,
-                            leaving: Bool, modeMenu: Bool, changingPage: Bool) -> Bool {
-        immersive || selecting || sheet || leaving || modeMenu || changingPage
-    }
-
-    static func width(available: CGFloat, leftColumn: CGFloat) -> CGFloat {
-        max(0, min(available / 2, leftColumn, 480) - 16)
-    }
-
-    static func height(_ scaled: CGFloat) -> CGFloat { min(184, max(156, scaled)) }
 }

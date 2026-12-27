@@ -9,6 +9,7 @@ final class ListenTogetherManager: ObservableObject {
     private enum Keys {
         static let serverPreset = "echo.ltw.serverPreset"
         static let customServerURL = "echo.ltw.customServerURL"
+        static let preservedCustomServerURL = "echo.ltw.preservedCustomServerURL"
         static let nickname = "echo.ltw.nickname"
         static let userUuid = "echo.ltw.userUuid"
         static let allowMemberControl = "echo.ltw.allowMemberControl"
@@ -70,8 +71,7 @@ final class ListenTogetherManager: ObservableObject {
 
     var effectiveBaseURL: String {
         switch serverPreset {
-        case .userWorkers: return ListenTogetherServerPreset.defaultUserWorkersURL
-        case .authorLegacy: return ListenTogetherServerPreset.authorLegacyURL
+        case .defaultServer: return ListenTogetherServerPreset.defaultServerURL
         case .custom: return customServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
         }
     }
@@ -92,9 +92,25 @@ final class ListenTogetherManager: ObservableObject {
 
     init(session: URLSession = .shared) {
         client = ListenTogetherClient(session: session)
-        let presetRaw = UserDefaults.standard.string(forKey: Keys.serverPreset) ?? ListenTogetherServerPreset.authorLegacy.rawValue
-        self.serverPreset = ListenTogetherServerPreset(rawValue: presetRaw) ?? .authorLegacy
-        self.customServerURL = UserDefaults.standard.string(forKey: Keys.customServerURL) ?? ListenTogetherServerPreset.defaultUserWorkersURL
+        let defaults = UserDefaults.standard
+        let storedPresetRaw = defaults.string(forKey: Keys.serverPreset)
+        let storedCustomURL = defaults.string(forKey: Keys.customServerURL)
+        let migrated = ListenTogetherServerPreset.migrate(
+            storedPresetRaw: storedPresetRaw,
+            storedCustomURL: storedCustomURL
+        )
+        self.serverPreset = migrated.preset
+        self.customServerURL = migrated.customServerURL
+        if storedPresetRaw != migrated.preset.rawValue {
+            defaults.set(migrated.preset.rawValue, forKey: Keys.serverPreset)
+        }
+        if storedCustomURL != migrated.customServerURL {
+            defaults.set(migrated.customServerURL, forKey: Keys.customServerURL)
+        }
+        // userWorkers 迁移若覆盖了原有的休眠自定义地址，单独备份保存；为 nil 时不清理已有备份
+        if let preservedCustomURL = migrated.preservedCustomServerURL {
+            defaults.set(preservedCustomURL, forKey: Keys.preservedCustomServerURL)
+        }
         self.nickname = LTWIdentity.nickname(UserDefaults.standard.string(forKey: Keys.nickname) ?? "")
         if let existing = UserDefaults.standard.string(forKey: Keys.userUuid), !existing.isEmpty {
             self.userUuid = existing
@@ -227,9 +243,15 @@ final class ListenTogetherManager: ObservableObject {
         guard response.ok, let state = response.state, let id = response.roomId, id == state.roomId,
               let token = response.token, !token.isEmpty else { throw ListenTogetherAPIError.invalidResponse }
         if let server {
-            if server == ListenTogetherServerPreset.defaultUserWorkersURL { serverPreset = .userWorkers }
-            else if server == ListenTogetherServerPreset.authorLegacyURL { serverPreset = .authorLegacy }
-            else { customServerURL = server; serverPreset = .custom }
+            let normalized = ListenTogetherInviteParser.normalizeBaseUrl(server) ?? server
+            let normalizedDefault = ListenTogetherInviteParser.normalizeBaseUrl(ListenTogetherServerPreset.defaultServerURL)
+                ?? ListenTogetherServerPreset.defaultServerURL
+            if normalized == normalizedDefault {
+                serverPreset = .defaultServer
+            } else {
+                customServerURL = normalized
+                serverPreset = .custom
+            }
         }
         if let name = response.nickname, !name.isEmpty { nickname = name }
         else { nickname = LTWIdentity.nickname(nickname, host: state.controllerUserUuid == userUuid) }

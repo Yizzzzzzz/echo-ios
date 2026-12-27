@@ -208,29 +208,12 @@ struct FullPlayerView: View {
     @State private var songWikiTarget: Song?
     @State private var exportingAudioFile: ExportedAudioFileItem?
 
-    private var dismissPreferences: Bool {
-        let sheet = showQueueSheet || showQualitySheet || showSourceSwitchSheet || showDlnaCastSheet ||
-            subtitleSong != nil || showLyricsEditor || showArtworkPreview || editing != nil ||
-            addingToPlaylist != nil || together || showTimer || artistDetailSong != nil ||
-            songWikiTarget != nil || exportingAudioFile != nil
-        return LyricQuickPreferencesLayout.shouldClose(
-            immersive: isImmersive || immersion.running, selecting: lyricsSelectingLines, sheet: sheet,
-            leaving: !isOverlayEffectsSettled || isCollapsingOrDragging, modeMenu: showPlayModeMenu,
-            changingPage: lyricsTransitioning)
-    }
-
     private func openPreferences() {
         closePlayModeMenu()
-        guard !dismissPreferences else { return }
         showLyricPreferences = true
     }
 
     private func closePreferences() { showLyricPreferences = false }
-
-    private var preferencesScrim: some View {
-        Color.clear.contentShape(Rectangle()).onTapGesture(perform: closePreferences)
-            .accessibilityLabel("关闭歌词偏好")
-    }
 
     private var showPlayModeMenu: Bool { playModePopup.isPresented }
 
@@ -680,7 +663,7 @@ struct FullPlayerView: View {
                         if isLandscape {
                             landscapeLayout(size: geometry.size, effectsSettled: effectsSettled)
                         } else if isImmersive {
-                            immersiveLayout(size: geometry.size)
+                            immersiveLayout(size: geometry.size, effectsSettled: effectsSettled)
                                 .transition(.opacity)
                         } else {
                             AnimatableProgressReader(progress: lyricsProgress) { interpolated in
@@ -813,6 +796,7 @@ struct FullPlayerView: View {
                 title: player.currentSong.map { library.displaySong($0).title } ?? "专辑封面"
             )
         }
+        .sheet(isPresented: $showLyricPreferences) { LyricPreferencesSheet() }
         .sheet(isPresented: $showTimer) { SleepTimerSheet() }
         .sheet(item: $editing) { TrackEditor(song: $0) }
         .sheet(item: $addingToPlaylist) { PlaylistInsertPreviewSheet(song: $0) }
@@ -860,7 +844,6 @@ struct FullPlayerView: View {
                 UIApplication.shared.isIdleTimerDisabled = true
             }
         }
-        .onChange(of: dismissPreferences) { _, close in if close { closePreferences() } }
         .onChange(of: isShowingLyrics) { _, showing in
             if showing { closePlayModeMenu() }
         }
@@ -993,7 +976,6 @@ struct FullPlayerView: View {
             onBackToCover: { if !landscape { setShowingLyrics(false) } },
             onDismissPlayer: { _ = closePlayer() },
             onShowTimer: { showTimer = true },
-            onShowDlnaCast: { showDlnaCastSheet = true },
             onShowAddToPlaylist: { addingToPlaylist = $0 },
             onShowQueue: { showQueueSheet = true },
             onShowQuality: { showQualitySheet = true },
@@ -1004,7 +986,6 @@ struct FullPlayerView: View {
             onShowSourceSwitch: { showSourceSwitchSheet = true },
             preferencesOpen: showLyricPreferences,
             onShowLyricPreferences: openPreferences,
-            onCloseLyricPreferences: closePreferences,
             onImmersive: {
                 enterImmersion(landscape: landscape)
             }
@@ -1023,9 +1004,8 @@ struct FullPlayerView: View {
         coverOffsetY: CGFloat = 0
     ) -> some View {
         let horizontalPad: CGFloat = isCompact ? 20 : 24
-        let dock = showLyricPreferences && lyricsPhase == .cover
         let coverSize = min(
-            dock ? max(60, size.height - 510) : size.width,
+            size.width,
             size.width - (isCompact ? 64 : 48),
             max(160, size.height * (isCompact ? 0.34 : 0.42))
         )
@@ -1060,7 +1040,7 @@ struct FullPlayerView: View {
                 )
                 .scaleEffect(coverScale)
                 .offset(y: coverOffsetY)
-                if toolbarPosition == .belowCover && !dock {
+                if toolbarPosition == .belowCover {
                     bottomGlassCapsule(isCompact: isCompact)
                         .padding(.horizontal, horizontalPad)
                         .opacity(chrome)
@@ -1071,7 +1051,7 @@ struct FullPlayerView: View {
                     .padding(.horizontal, horizontalPad)
                     .opacity(chrome)
                     .modifier(chromeTransition)
-                lyricPreviewButton(isCompact: isCompact)
+                lyricPreviewButton(isCompact: isCompact, effectsSettled: effectsSettled)
                     .padding(.horizontal, horizontalPad)
                     .opacity(chrome)
                     .modifier(chromeTransition)
@@ -1093,19 +1073,12 @@ struct FullPlayerView: View {
                 if !active { coverDragCancelled() }
             }
 
-            .overlay { if dock { preferencesScrim } }
+            transportSection(isCompact: isCompact, progressVisible: chrome > 0 && effectsSettled, effectsSettled: effectsSettled)
+                .padding(.horizontal, horizontalPad)
+                .opacity(chrome)
+                .modifier(chromeTransition)
 
-            if !dock || size.height >= 580 {
-                transportSection(isCompact: isCompact, progressVisible: chrome > 0 && effectsSettled, effectsSettled: effectsSettled)
-                    .padding(.horizontal, horizontalPad)
-                    .opacity(chrome)
-                    .modifier(chromeTransition)
-            } else {
-                PlayerProgressBarLeaf(isActive: effectsSettled).padding(.horizontal, horizontalPad)
-            }
-            if dock {
-                LyricQuickPreferencesDock(close: closePreferences).padding(.horizontal, horizontalPad)
-            } else if toolbarPosition == .bottom {
+            if toolbarPosition == .bottom {
                 bottomGlassCapsule(isCompact: isCompact)
                     .padding(.horizontal, horizontalPad)
                     .opacity(chrome)
@@ -1179,16 +1152,6 @@ struct FullPlayerView: View {
                 .frame(width: activeLeftWidth, height: size.height)
             } else {
                 column
-            }
-            if showLyricPreferences && !isImmersive {
-                ZStack(alignment: .bottom) {
-                    preferencesScrim
-                    LyricQuickPreferencesDock(close: closePreferences)
-                        .frame(width: LyricQuickPreferencesLayout.width(available: size.width, leftColumn: activeLeftWidth))
-                        .padding(.bottom, 6)
-                }
-                .frame(width: activeLeftWidth, height: size.height)
-                .clipped()
             }
         }
         .frame(width: size.width, height: size.height, alignment: .topLeading)
@@ -1334,7 +1297,7 @@ struct FullPlayerView: View {
     }
 
     /// 041 沉浸模式：隐藏控件，仅留封面与当前歌词预览，点击任意处恢复
-    private func immersiveLayout(size: CGSize) -> some View {
+    private func immersiveLayout(size: CGSize, effectsSettled: Bool) -> some View {
         let coverSize = min(size.width - 64, size.height * 0.48)
         let chromeTransition = PlayerChromeTransitionModifier(
             driver: effectiveDriver,
@@ -1346,12 +1309,14 @@ struct FullPlayerView: View {
         return VStack(spacing: 28) {
             Spacer()
             largeArtwork(size: max(160, coverSize), cornerRadius: 28, opacity: 1)
-            CurrentLyricTextLeaf(lines: player.lyrics)
-                .font(.system(size: coverLyricFontSize + 2, weight: .semibold))
-                .multilineTextAlignment(.center)
-                .lineLimit(3)
-                .padding(.horizontal, 28)
-                .modifier(chromeTransition)
+            CurrentLyricTextLeaf(
+                lines: player.lyrics,
+                displayMode: LyricDisplayMode(rawValue: lyricDisplayModeRaw) ?? .bilingual,
+                fontSize: coverLyricFontSize + 2,
+                isActive: isImmersive && effectsSettled
+            )
+            .padding(.horizontal, 28)
+            .modifier(chromeTransition)
             Text("轻点任意处退出沉浸")
                 .font(.caption)
                 .foregroundStyle(playerSecondary)
@@ -1588,11 +1553,13 @@ struct FullPlayerView: View {
         .frame(maxWidth: .infinity)
     }
 
-    private func lyricPreviewButton(isCompact: Bool) -> some View {
+    private func lyricPreviewButton(isCompact: Bool, effectsSettled: Bool) -> some View {
         CoverLyricPreviewLeaf(
             lines: player.lyrics,
             fontSize: max(13, isCompact ? coverLyricFontSize - 1 : coverLyricFontSize),
-            isCompact: isCompact
+            isCompact: isCompact,
+            displayMode: LyricDisplayMode(rawValue: lyricDisplayModeRaw) ?? .bilingual,
+            isActive: lyricsPhase == .cover && !isImmersive && effectsSettled
         ) { setShowingLyrics(true) }
     }
 
@@ -1926,18 +1893,40 @@ private struct SourceSwitchSheet: View {
 @MainActor
 private struct CurrentLyricTextLeaf: View {
     let lines: [LyricLine]
+    let displayMode: LyricDisplayMode
+    let fontSize: CGFloat
+    let isActive: Bool
     @EnvironmentObject private var progress: PlaybackProgress
 
-    static func text(lines: [LyricLine], index: Int?) -> String {
-        if let index, lines.indices.contains(index) {
-            return lines[index].text
-        }
+    static func fallbackText(lines: [LyricLine]) -> String {
         if lines.first?.isSubtitle == true { return "" }
         return lines.first?.text ?? "暂无歌词"
     }
 
     var body: some View {
-        Text(Self.text(lines: lines, index: progress.currentLyricIndex))
+        if let index = progress.currentLyricIndex, lines.indices.contains(index) {
+            let line = lines[index]
+            let display = line.sweepDisplay(mode: displayMode)
+            CurrentLineSweepLeaf(
+                line: line,
+                nextLineTime: index + 1 < lines.count ? lines[index + 1].time : nil,
+                displayText: display.text,
+                useWordTimings: display.useWordTimings,
+                fontSize: fontSize,
+                animationEnabled: isActive,
+                centered: true,
+                fontWeight: .semibold,
+                maxLines: 3
+            )
+            .frame(maxWidth: .infinity)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(display.text)
+        } else {
+            Text(Self.fallbackText(lines: lines))
+                .font(.system(size: fontSize, weight: .semibold))
+                .multilineTextAlignment(.center)
+                .lineLimit(3)
+        }
     }
 }
 
@@ -1947,19 +1936,42 @@ private struct CoverLyricPreviewLeaf: View {
     let lines: [LyricLine]
     let fontSize: CGFloat
     let isCompact: Bool
+    let displayMode: LyricDisplayMode
+    let isActive: Bool
     let onTap: () -> Void
     @EnvironmentObject private var progress: PlaybackProgress
 
     var body: some View {
-        let currentLine = CurrentLyricTextLeaf.text(lines: lines, index: progress.currentLyricIndex)
+        let index = progress.currentLyricIndex.flatMap { lines.indices.contains($0) ? $0 : nil }
+        let display = index.map { lines[$0].sweepDisplay(mode: displayMode) }
+        let currentLine = display?.text ?? CurrentLyricTextLeaf.fallbackText(lines: lines)
         Button(action: onTap) {
-            Text(currentLine)
-                .font(.system(size: fontSize, weight: .medium))
-                .foregroundStyle(Color.white.opacity(lines.isEmpty ? 0.52 : 0.86))
-                .lineLimit(isCompact ? 1 : 2)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: .infinity, minHeight: isCompact ? 24 : 34)
-                .contentShape(Rectangle())
+            Group {
+                if let index, let display {
+                    CurrentLineSweepLeaf(
+                        line: lines[index],
+                        nextLineTime: index + 1 < lines.count ? lines[index + 1].time : nil,
+                        displayText: display.text,
+                        useWordTimings: display.useWordTimings,
+                        fontSize: fontSize,
+                        animationEnabled: isActive,
+                        centered: true,
+                        fontWeight: .medium,
+                        maxLines: isCompact ? 1 : 2,
+                        baseAlpha: 0.45,
+                        highlightAlpha: 0.96
+                    )
+                    .accessibilityHidden(true)
+                } else {
+                    Text(currentLine)
+                        .font(.system(size: fontSize, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(lines.isEmpty ? 0.52 : 0.86))
+                        .lineLimit(isCompact ? 1 : 2)
+                        .multilineTextAlignment(.center)
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: isCompact ? 24 : 34)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("打开歌词页，当前歌词：\(currentLine)")

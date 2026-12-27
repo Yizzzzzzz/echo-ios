@@ -596,6 +596,13 @@ enum MoodChorusStore {
         UserDefaults.standard.removeObject(forKey: keyPrefix + songId)
     }
 
+    /// 清空全部情绪与副歌缓存（与播放统计清空联动）
+    static func removeAll(defaults: UserDefaults = .standard) {
+        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix(keyPrefix) {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
     /// 本地启发式情绪键估算（仅根据歌词文本关键词粗分，非真实音频分析）。
     static func estimatedMoodKey(from lyrics: [LyricLine]) -> String? {
         guard !lyrics.isEmpty else { return nil }

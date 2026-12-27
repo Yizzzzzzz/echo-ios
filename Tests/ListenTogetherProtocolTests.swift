@@ -143,11 +143,89 @@ final class ListenTogetherProtocolTests: XCTestCase {
 
     func testInviteRoundTrip() throws {
         let url = try XCTUnwrap(ListenTogetherInviteParser.buildInviteURL(roomId: "abc123", inviterNickname: "测试",
-            baseUrl: ListenTogetherServerPreset.authorLegacyURL, joinSecret: "test-only"))
+            baseUrl: ListenTogetherServerPreset.defaultServerURL, joinSecret: "test-only"))
         let invite = try XCTUnwrap(ListenTogetherInviteParser.parse(rawText: "一起听 \(url.absoluteString)"))
         XCTAssertEqual(invite.roomId, "ABC123")
         XCTAssertEqual(invite.joinSecret, "test-only")
         XCTAssertEqual(invite.baseUrl, "https://neriplayer.hancat.work")
+    }
+
+    func testServerPresetMigrationMatrix() {
+        XCTAssertEqual(ListenTogetherServerPreset.allCases, [.defaultServer, .custom])
+        XCTAssertEqual(ListenTogetherServerPreset.defaultServer.displayName, "默认服务器")
+        XCTAssertEqual(ListenTogetherServerPreset.custom.displayName, "自定义服务器")
+        XCTAssertEqual(ListenTogetherServerPreset.defaultServerURL, "https://neriplayer.hancat.work")
+        XCTAssertEqual(ListenTogetherServerPreset.defaultServer.presetURL, "https://neriplayer.hancat.work")
+        XCTAssertNil(ListenTogetherServerPreset.custom.presetURL)
+
+        // 旧 authorLegacy / defaultServer / nil / 未知 -> defaultServer
+        XCTAssertEqual(
+            ListenTogetherServerPreset.migrate(storedPresetRaw: nil, storedCustomURL: nil),
+            .init(preset: .defaultServer, customServerURL: "")
+        )
+        XCTAssertEqual(
+            ListenTogetherServerPreset.migrate(storedPresetRaw: "authorLegacy", storedCustomURL: nil),
+            .init(preset: .defaultServer, customServerURL: "")
+        )
+        XCTAssertEqual(
+            ListenTogetherServerPreset.migrate(storedPresetRaw: "authorLegacy", storedCustomURL: "https://saved.example.com"),
+            .init(preset: .defaultServer, customServerURL: "https://saved.example.com")
+        )
+        XCTAssertEqual(
+            ListenTogetherServerPreset.migrate(storedPresetRaw: "defaultServer", storedCustomURL: ""),
+            .init(preset: .defaultServer, customServerURL: "")
+        )
+        XCTAssertEqual(
+            ListenTogetherServerPreset.migrate(storedPresetRaw: "legacyUnknown", storedCustomURL: "https://keep.example.com"),
+            .init(preset: .defaultServer, customServerURL: "https://keep.example.com")
+        )
+
+        // 旧 userWorkers -> custom；customServerURL 始终使用旧 workers 地址，若存在不同的休眠自定义地址则单独保留
+        XCTAssertEqual(
+            ListenTogetherServerPreset.migrate(storedPresetRaw: "userWorkers", storedCustomURL: nil),
+            .init(preset: .custom, customServerURL: ListenTogetherServerPreset.legacyUserWorkersURL)
+        )
+        XCTAssertEqual(
+            ListenTogetherServerPreset.migrate(storedPresetRaw: "userWorkers", storedCustomURL: "   "),
+            .init(preset: .custom, customServerURL: ListenTogetherServerPreset.legacyUserWorkersURL)
+        )
+        XCTAssertEqual(
+            ListenTogetherServerPreset.migrate(storedPresetRaw: "userWorkers", storedCustomURL: "https://my.workers.dev"),
+            .init(
+                preset: .custom,
+                customServerURL: ListenTogetherServerPreset.legacyUserWorkersURL,
+                preservedCustomServerURL: "https://my.workers.dev"
+            )
+        )
+        XCTAssertEqual(
+            ListenTogetherServerPreset.migrate(
+                storedPresetRaw: "userWorkers",
+                storedCustomURL: ListenTogetherServerPreset.legacyUserWorkersURL
+            ),
+            .init(
+                preset: .custom,
+                customServerURL: ListenTogetherServerPreset.legacyUserWorkersURL,
+                preservedCustomServerURL: nil
+            )
+        )
+
+        // 旧 custom -> 保持 custom；缺键回退旧 workers 地址，显式空串/纯空白保持空串，已有地址保持不变
+        XCTAssertEqual(
+            ListenTogetherServerPreset.migrate(storedPresetRaw: "custom", storedCustomURL: "https://custom.example.org"),
+            .init(preset: .custom, customServerURL: "https://custom.example.org")
+        )
+        XCTAssertEqual(
+            ListenTogetherServerPreset.migrate(storedPresetRaw: "custom", storedCustomURL: nil),
+            .init(preset: .custom, customServerURL: ListenTogetherServerPreset.legacyUserWorkersURL)
+        )
+        XCTAssertEqual(
+            ListenTogetherServerPreset.migrate(storedPresetRaw: "custom", storedCustomURL: ""),
+            .init(preset: .custom, customServerURL: "")
+        )
+        XCTAssertEqual(
+            ListenTogetherServerPreset.migrate(storedPresetRaw: "custom", storedCustomURL: "   "),
+            .init(preset: .custom, customServerURL: "")
+        )
     }
 }
 

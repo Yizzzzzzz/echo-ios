@@ -356,4 +356,96 @@ final class LanProtocolTests: XCTestCase {
         XCTAssertEqual(wire.last("SCHEDULED_ACTION", peer: "host")?.scheduledAction?.type, "PAUSE")
         XCTAssertNil(wire.last("LAN_ARM_PLAYBACK", peer: "host"))
     }
+
+    func testNudgeBoundsResetAndLargeCompensation() throws {
+        XCTAssertEqual(LanSessionPolicy.maxNudgeMs, 5_000)
+        XCTAssertEqual(LanSessionPolicy.maxNudgeDeltaMs, 10_000)
+        XCTAssertEqual(LanSessionPolicy.maxEngineCompensationMs, 5_500)
+
+        XCTAssertEqual(LanSessionPolicy.clampedNudge(-6_000), -5_000)
+        XCTAssertEqual(LanSessionPolicy.clampedNudge(-5_000), -5_000)
+        XCTAssertEqual(LanSessionPolicy.clampedNudge(0), 0)
+        XCTAssertEqual(LanSessionPolicy.clampedNudge(5_000), 5_000)
+        XCTAssertEqual(LanSessionPolicy.clampedNudge(6_000), 5_000)
+
+        XCTAssertEqual(LanSessionPolicy.appliedNudge(current: 5_000, delta: 500), 5_000)
+        XCTAssertEqual(LanSessionPolicy.appliedNudge(current: -5_000, delta: -500), -5_000)
+        XCTAssertEqual(LanSessionPolicy.appliedNudge(current: 5_000, delta: -5_000), 0)
+        XCTAssertEqual(LanSessionPolicy.appliedNudge(current: -5_000, delta: 5_000), 0)
+        XCTAssertEqual(LanSessionPolicy.appliedNudge(current: 5_000, delta: -10_000), -5_000)
+        XCTAssertEqual(LanSessionPolicy.appliedNudge(current: -5_000, delta: 10_000), 5_000)
+
+        // 房主端补偿上限 5500ms（超限钳制在 5500ms，起播提前量 = 5500 + 600 = 6100ms）
+        let wire = try loadedRoom()
+        let engine = wire.engine
+        for id in ["host", "guest"] {
+            engine.request(id, LanMessage(type: "AUDIO_SOURCE_READY", mediaId: media, loadGeneration: 1))
+        }
+        engine.request("guest", LanMessage(type: "LAN_OUTPUT_READY", mediaId: media, revision: 1,
+                                           loadGeneration: 1, clientCompensationMs: 6_500, clientNudgeMs: 5_000))
+        engine.request("host", LanMessage(type: "LAN_OUTPUT_READY", mediaId: media, revision: 1,
+                                          loadGeneration: 1, clientCompensationMs: 100, clientNudgeMs: 0))
+        let action = try XCTUnwrap(wire.last("SCHEDULED_ACTION"))
+        XCTAssertEqual(action.serverTimeToExecute, wire.now + 6_100)
+    }
+
+    @MainActor
+    func testLanManagerNudgeBoundsAndReset() {
+        let manager = LanListenTogetherManager.shared
+        let originalNudge = manager.nudgeMs
+        let defaultsKey = "echo.lan.nudge"
+        let originalStored = UserDefaults.standard.object(forKey: defaultsKey)
+        defer {
+            manager.resetNudge()
+            if originalNudge != 0 {
+                manager.nudge(originalNudge)
+            }
+            if let originalStored {
+                UserDefaults.standard.set(originalStored, forKey: defaultsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: defaultsKey)
+            }
+        }
+
+        manager.resetNudge()
+        XCTAssertEqual(manager.nudgeMs, 0)
+        manager.nudge(6_000)
+        XCTAssertEqual(manager.nudgeMs, 5_000)
+        XCTAssertEqual(UserDefaults.standard.integer(forKey: defaultsKey), 5_000)
+        manager.resetNudge()
+        XCTAssertEqual(manager.nudgeMs, 0)
+        XCTAssertEqual(UserDefaults.standard.integer(forKey: defaultsKey), 0)
+        manager.nudge(-6_000)
+        XCTAssertEqual(manager.nudgeMs, -5_000)
+        manager.resetNudge()
+        XCTAssertEqual(manager.nudgeMs, 0)
+    }
+
+    func testLanVolumeOrderingCancelsAndFlushes() {
+        var order = LanVolumeOrderState()
+
+        // 房间音量变更时取消所有排队中的成员音量
+        order.queueMember("a", 0.3)
+        XCTAssertEqual(order.cancelQueuedMembersForRoomChange(), ["a"])
+        XCTAssertNil(order.takeQueuedMember("a"))
+
+        // 成员音量变更前冲刷排队中的房间音量，且仅返回一次
+        order.queueRoom(0.5)
+        XCTAssertEqual(order.flushQueuedRoomForMemberChange(), 0.5)
+        XCTAssertNil(order.flushQueuedRoomForMemberChange())
+
+        // 防抖提交按最新意图序列号及 pending 一致性判定
+        order.noteRoomIntent()
+        order.noteMemberIntent("a")
+        XCTAssertFalse(order.debouncedRoomApplies(value: 0.5, pending: 0.5))
+        XCTAssertTrue(order.debouncedMemberApplies(id: "a", value: 0.3, pending: 0.3))
+        XCTAssertFalse(order.debouncedMemberApplies(id: "a", value: 0.3, pending: 0.2))
+        XCTAssertFalse(order.debouncedMemberApplies(id: "a", value: 0.3, pending: nil))
+
+        order.noteRoomIntent()
+        XCTAssertFalse(order.debouncedMemberApplies(id: "a", value: 0.3, pending: 0.3))
+        XCTAssertTrue(order.debouncedRoomApplies(value: 0.5, pending: 0.5))
+        XCTAssertFalse(order.debouncedRoomApplies(value: 0.5, pending: 0.4))
+        XCTAssertFalse(order.debouncedRoomApplies(value: 0.5, pending: nil))
+    }
 }

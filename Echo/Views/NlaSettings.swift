@@ -118,6 +118,7 @@ struct NlaSongActions: View {
     @EnvironmentObject private var player: AudioPlayerManager
     @ObservedObject var nla: NlaController
     let quick: Bool
+    var compact = false
 
     private var loading: Bool { player.lyricSourceStatus.loadState == .loading }
 
@@ -134,13 +135,23 @@ struct NlaSongActions: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if quick { Text("逐字歌词本地对齐").font(.subheadline.weight(.medium)) }
-            Text(explanation).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: compact ? 4 : 8) {
+            if compact {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    if quick {
+                        Text("逐字歌词本地对齐").font(.caption.weight(.medium))
+                            .layoutPriority(1)
+                    }
+                    Text(explanation).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+                }
+            } else {
+                if quick { Text("逐字歌词本地对齐").font(.subheadline.weight(.medium)) }
+                Text(explanation).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             if !nla.status.isEmpty {
                 HStack {
                     if nla.busy { ProgressView().controlSize(.small) }
-                    Text(nla.status).font(.caption).fixedSize(horizontal: false, vertical: true)
+                    Text(nla.status).font(compact ? .caption2 : .caption).fixedSize(horizontal: false, vertical: true)
                 }
             }
             EchoGlassContainer(spacing: 8) {

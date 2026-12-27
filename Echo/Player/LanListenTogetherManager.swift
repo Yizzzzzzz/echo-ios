@@ -4,6 +4,65 @@ import SwiftUI
 import UIKit
 import AVFoundation
 
+/// 局域网音量调节的排队与防抖顺序状态（防止房间音量与成员音量跨通道乱序覆盖）
+struct LanVolumeOrderState: Equatable {
+    private(set) var queuedRoomVolume: Float?
+    private(set) var queuedMemberVolumes: [String: Float] = [:]
+    private var sequence = 0
+    private var roomIntentSequence = 0
+    private var memberIntentSequences: [String: Int] = [:]
+
+    mutating func noteRoomIntent() {
+        sequence += 1
+        roomIntentSequence = sequence
+    }
+
+    mutating func noteMemberIntent(_ id: String) {
+        sequence += 1
+        memberIntentSequences[id] = sequence
+    }
+
+    mutating func queueRoom(_ v: Float) {
+        queuedRoomVolume = v
+    }
+
+    mutating func queueMember(_ id: String, _ v: Float) {
+        queuedMemberVolumes[id] = v
+    }
+
+    mutating func takeQueuedRoom() -> Float? {
+        defer { queuedRoomVolume = nil }
+        return queuedRoomVolume
+    }
+
+    mutating func takeQueuedMember(_ id: String) -> Float? {
+        queuedMemberVolumes.removeValue(forKey: id)
+    }
+
+    mutating func cancelQueuedMembersForRoomChange() -> [String] {
+        let ids = Array(queuedMemberVolumes.keys)
+        queuedMemberVolumes.removeAll()
+        return ids
+    }
+
+    mutating func flushQueuedRoomForMemberChange() -> Float? {
+        takeQueuedRoom()
+    }
+
+    func debouncedRoomApplies(value: Float, pending: Float?) -> Bool {
+        roomIntentSequence > 0 && roomIntentSequence >= (memberIntentSequences.values.max() ?? 0) && pending == value
+    }
+
+    func debouncedMemberApplies(id: String, value: Float, pending: Float?) -> Bool {
+        guard let s = memberIntentSequences[id] else { return false }
+        return s > roomIntentSequence && pending == value
+    }
+
+    mutating func reset() {
+        self = Self()
+    }
+}
+
 /// 页面入口（@MainActor，详见 docs/lan-api.md）。观察 shared 的 phase / room / nearby / error，
 /// 页签出现与消失配对 startScanning / stopScanning。createRoom、join、leave、destroyRoom 管理会话。
 /// togglePlayPause、sync、setVolume、setPermissions、nudge 和 editQueue 均经房主仲裁。
@@ -24,7 +83,7 @@ final class LanListenTogetherManager: ObservableObject {
     @Published private(set) var presentation: LanSharedPresentation?
     @Published private(set) var coverURL: URL?
     @Published private(set) var rttMs = 0.0
-    @Published private(set) var nudgeMs = min(2000, max(-2000, UserDefaults.standard.integer(forKey: "echo.lan.nudge")))
+    @Published private(set) var nudgeMs = LanSessionPolicy.clampedNudge(UserDefaults.standard.integer(forKey: "echo.lan.nudge"))
     @Published private(set) var receivedBytes: Int64 = 0
     @Published private(set) var totalBytes: Int64 = 0
     @Published private(set) var sentBytes: Int64 = 0
@@ -33,9 +92,21 @@ final class LanListenTogetherManager: ObservableObject {
     @Published private(set) var lastInPlaylist: Bool?
     @Published private(set) var pendingPlayback: Bool?
     @Published private(set) var backgrounded = false
+    /// 只读观测 iOS 系统输出音量（AVAudioSession.outputVolume），仅用于展示与低音量提示，不改变协议语义。
+    @Published private(set) var systemVolume: Float = min(1, max(0, AVAudioSession.sharedInstance().outputVolume))
+    /// 乐观待确认音量（防滑杆松手瞬间弹回，超时约 1.5s 自动回滚）。
+    @Published private(set) var pendingRoomVolume: Float?
+    @Published private(set) var pendingMemberVolumes: [String: Float] = [:]
+    /// 本地 CoreMedia host clock (`LanClock.now` 毫秒域) 下的同步起播时刻，已由 `LanSchedule.play` 结合 `ntp.offset` 换算。
+    @Published private(set) var scheduledStartAtHostMs: Double?
     var active: Bool { phase != .idle }
     var synced: Bool { phase == .connected }
     var preparing: Bool { room?.playback.preparing == true || [.loading, .arming].contains(barrier.stage) }
+    var awaitingScheduledStart: Bool {
+        guard active, !preparing, let startAt = scheduledStartAtHostMs else { return false }
+        return startAt > now
+    }
+    var isSystemVolumeLow: Bool { systemVolume < 0.15 }
     var playing: Bool { pendingPlayback ?? (room?.playback.playing == true || room?.playback.playAfterPreparation == true) }
     var readyCount: Int { room?.members.filter(\.ready).count ?? 0 }
     var outputReadyCount: Int { room?.members.filter(\.outputReady).count ?? 0 }
@@ -49,6 +120,12 @@ final class LanListenTogetherManager: ObservableObject {
     var errorMessage: String? { error?.errorDescription }
     func canSetVolume(for member: LanMember) -> Bool {
         synced && LanSessionPolicy.mayAdjust(member, selfID: selfID, host: hosting, permissions: room?.permissions ?? LanPermissions())
+    }
+    func effectiveRoomVolume() -> Float {
+        min(1, max(0, pendingRoomVolume ?? room?.volume ?? 1))
+    }
+    func effectiveVolume(for member: LanMember) -> Float {
+        min(1, max(0, pendingMemberVolumes[member.id] ?? pendingRoomVolume ?? member.volume))
     }
 
     private(set) var applying = false
@@ -84,6 +161,16 @@ final class LanListenTogetherManager: ObservableObject {
     private var waiting = [LanMessage]()
     private var startup: Task<Void, Never>?
     private var subscriptions = Set<AnyCancellable>()
+    private var systemVolumeObservation: NSKeyValueObservation?
+    private var roomVolumeThrottleTask: Task<Void, Never>?
+    private var roomVolumeRollbackTask: Task<Void, Never>?
+    private var lastRoomVolumeSentAt = 0.0
+    private var memberVolumeThrottleTasks = [String: Task<Void, Never>]()
+    private var memberVolumeRollbackTasks = [String: Task<Void, Never>]()
+    private var lastMemberVolumeSentAt = [String: Double]()
+    private var volumeOrder = LanVolumeOrderState()
+    private static let volumeThrottleMs = 100.0
+    private static let volumeRollbackNs: UInt64 = 1_500_000_000
     private var now: Double { LanClock.now }
     private var latency: Double { AVAudioSession.sharedInstance().outputLatency * 1000 }
     private let permissionsKey = "echo.lan.permissions"
@@ -91,6 +178,14 @@ final class LanListenTogetherManager: ObservableObject {
     private init() {
         discovery.changed = { [weak self] in self?.nearby = $0 }
         discovery.failed = { [weak self] in self?.scanning = false; self?.error = .discovery }
+    }
+
+    deinit {
+        systemVolumeObservation?.invalidate()
+        roomVolumeThrottleTask?.cancel()
+        roomVolumeRollbackTask?.cancel()
+        memberVolumeThrottleTasks.values.forEach { $0.cancel() }
+        memberVolumeRollbackTasks.values.forEach { $0.cancel() }
     }
 
     func attachPlayer(_ player: AudioPlayerManager) {
@@ -121,6 +216,7 @@ final class LanListenTogetherManager: ObservableObject {
         phase = .connecting
         hosting = host
         error = nil
+        startObservingSystemVolume()
         player.beginLAN()
         let ticket = epoch
         startup = Task { [weak self] in
@@ -335,6 +431,7 @@ final class LanListenTogetherManager: ObservableObject {
         let wasBackgrounded = backgrounded
         backgrounded = false
         guard active, wasBackgrounded else { return }
+        systemVolume = min(1, max(0, AVAudioSession.sharedInstance().outputVolume))
         if hosting { server?.tick(); engine?.tick(); engine?.heartbeat() }
         else if phase == .reconnecting || (synced && now - lastResponse > 15_000) {
             cancelConnection()
@@ -346,6 +443,45 @@ final class LanListenTogetherManager: ObservableObject {
     func destroyRoom() { if hosting { leave() } }
     func leave() { finish(nil) }
 
+    private func startObservingSystemVolume() {
+        systemVolumeObservation?.invalidate()
+        let session = AVAudioSession.sharedInstance()
+        systemVolume = min(1, max(0, session.outputVolume))
+        systemVolumeObservation = session.observe(\.outputVolume, options: [.initial, .new]) { [weak self] session, change in
+            let clamped = min(1, max(0, change.newValue ?? session.outputVolume))
+            Task { @MainActor [weak self] in
+                self?.systemVolume = clamped
+            }
+        }
+    }
+
+    private func stopObservingSystemVolume() {
+        systemVolumeObservation?.invalidate()
+        systemVolumeObservation = nil
+    }
+
+    private func clearVolumePendingState() {
+        roomVolumeThrottleTask?.cancel()
+        roomVolumeThrottleTask = nil
+        roomVolumeRollbackTask?.cancel()
+        roomVolumeRollbackTask = nil
+        lastRoomVolumeSentAt = 0
+        pendingRoomVolume = nil
+        memberVolumeThrottleTasks.values.forEach { $0.cancel() }
+        memberVolumeThrottleTasks.removeAll()
+        memberVolumeRollbackTasks.values.forEach { $0.cancel() }
+        memberVolumeRollbackTasks.removeAll()
+        lastMemberVolumeSentAt.removeAll()
+        pendingMemberVolumes.removeAll()
+        volumeOrder.reset()
+    }
+
+    private func applyCurrentSelfGain() {
+        guard let selfID, let member = room?.members.first(where: { $0.id == selfID }) else { return }
+        let gain = pendingMemberVolumes[selfID] ?? pendingRoomVolume ?? member.volume
+        player?.setLANGain(gain)
+    }
+
     private func cancelConnection() {
         client?.close()
         client = nil
@@ -355,6 +491,8 @@ final class LanListenTogetherManager: ObservableObject {
         metadata?.cancel()
         playbackTask?.cancel()
         adjustment?.cancel()
+        clearVolumePendingState()
+        scheduledStartAtHostMs = nil
         channels.values.forEach { $0.stop() }
         channels.removeAll()
         waiting.removeAll()
@@ -373,6 +511,7 @@ final class LanListenTogetherManager: ObservableObject {
         guard active else { return }
         epoch = UUID()
         startup?.cancel()
+        stopObservingSystemVolume()
         cancelConnection()
         server?.stop()
         server = nil
@@ -462,6 +601,7 @@ final class LanListenTogetherManager: ObservableObject {
             guard barrier.hold(m) else { return }
             publication?.cancel()
             playbackTask?.cancel()
+            scheduledStartAtHostMs = nil
             player?.holdLAN(position: m.trackTimeSeconds)
             waiting.removeAll { ($0.revision ?? $0.event?.revision ?? .max) < barrier.revision }
         case "LAN_PAUSED_STATE": load(m)
@@ -505,7 +645,23 @@ final class LanListenTogetherManager: ObservableObject {
         if let pendingPlayback, pendingPlayback == (plan.playing || plan.playAfterPreparation) {
             self.pendingPlayback = nil
         }
-        if let member = next.members.first(where: { $0.id == selfID }) { player?.setLANGain(member.volume) }
+        if let pending = pendingRoomVolume, abs(next.volume - pending) <= 0.005 {
+            pendingRoomVolume = nil
+            roomVolumeRollbackTask?.cancel()
+            roomVolumeRollbackTask = nil
+        }
+        for (id, pending) in pendingMemberVolumes {
+            if let member = next.members.first(where: { $0.id == id }) {
+                if abs(member.volume - pending) <= 0.005 {
+                    pendingMemberVolumes.removeValue(forKey: id)
+                    memberVolumeRollbackTasks.removeValue(forKey: id)?.cancel()
+                }
+            } else {
+                pendingMemberVolumes.removeValue(forKey: id)
+                memberVolumeRollbackTasks.removeValue(forKey: id)?.cancel()
+            }
+        }
+        applyCurrentSelfGain()
     }
 
     private func remember(_ values: [Song]) {
@@ -554,22 +710,158 @@ final class LanListenTogetherManager: ObservableObject {
         send(LanMessage(type: "LAN_PERMISSIONS", permissions: permissions))
     }
 
+    func previewLocalVolume(_ value: Float) {
+        guard value.isFinite else { return }
+        player?.setLANGain(min(1, max(0, value)))
+    }
+
     func setVolume(_ value: Float, member: String? = nil) {
+        adjustVolume(value, member: member, commit: true)
+    }
+
+    /// 拖动/步进调节音量：本机实时预览 `setLANGain` + 100ms 节流下发 + 乐观 pending（约 1.5s 超时回滚）。
+    func adjustVolume(_ value: Float, member: String? = nil, commit: Bool = false, debounced: Bool = false) {
         guard value.isFinite else { return }
         let volume = min(1, max(0, value))
+        if debounced {
+            let applies: Bool
+            if let member {
+                applies = volumeOrder.debouncedMemberApplies(id: member, value: volume, pending: pendingMemberVolumes[member])
+            } else {
+                applies = volumeOrder.debouncedRoomApplies(value: volume, pending: pendingRoomVolume)
+            }
+            guard applies else { return }
+        }
         if let member {
-            guard let target = room?.members.first(where: { $0.id == member }), canSetVolume(for: target) else { deny(); return }
+            guard let target = room?.members.first(where: { $0.id == member }), canSetVolume(for: target) else {
+                if commit { deny() }
+                return
+            }
+            if !debounced {
+                volumeOrder.noteMemberIntent(member)
+            }
+            if member == selfID { previewLocalVolume(volume) }
+            pendingMemberVolumes[member] = volume
+            memberVolumeRollbackTasks[member]?.cancel()
+            memberVolumeRollbackTasks[member] = Task { [weak self] in
+                do { try await Task.sleep(nanoseconds: Self.volumeRollbackNs) } catch { return }
+                guard let self, !Task.isCancelled, self.pendingMemberVolumes[member] == volume else { return }
+                self.pendingMemberVolumes.removeValue(forKey: member)
+                self.memberVolumeRollbackTasks.removeValue(forKey: member)
+                if member == self.selfID { self.applyCurrentSelfGain() }
+            }
+            // 先冲刷排队中的房间音量，避免旧的房间音量节流任务晚于本次成员音量发送而覆盖成员设置
+            if let queued = volumeOrder.flushQueuedRoomForMemberChange(), canSetVolume {
+                roomVolumeThrottleTask?.cancel()
+                roomVolumeThrottleTask = nil
+                lastRoomVolumeSentAt = now
+                send(LanMessage(type: "SET_GLOBAL_VOLUME", volume: queued))
+            }
+            dispatchMemberVolume(volume, member: member, commit: commit)
+        } else {
+            guard canSetVolume else {
+                if commit { deny() }
+                return
+            }
+            if !debounced {
+                volumeOrder.noteRoomIntent()
+            }
+            for id in volumeOrder.cancelQueuedMembersForRoomChange() {
+                memberVolumeThrottleTasks.removeValue(forKey: id)?.cancel()
+            }
+            previewLocalVolume(volume)
+            pendingRoomVolume = volume
+            memberVolumeRollbackTasks.values.forEach { $0.cancel() }
+            memberVolumeRollbackTasks.removeAll()
+            pendingMemberVolumes.removeAll()
+            roomVolumeRollbackTask?.cancel()
+            roomVolumeRollbackTask = Task { [weak self] in
+                do { try await Task.sleep(nanoseconds: Self.volumeRollbackNs) } catch { return }
+                guard let self, !Task.isCancelled, self.pendingRoomVolume == volume else { return }
+                self.pendingRoomVolume = nil
+                self.roomVolumeRollbackTask = nil
+                self.applyCurrentSelfGain()
+            }
+            dispatchRoomVolume(volume, commit: commit)
+        }
+    }
+
+    private func dispatchRoomVolume(_ volume: Float, commit: Bool) {
+        if commit {
+            roomVolumeThrottleTask?.cancel()
+            roomVolumeThrottleTask = nil
+            _ = volumeOrder.takeQueuedRoom()
+            lastRoomVolumeSentAt = now
+            send(LanMessage(type: "SET_GLOBAL_VOLUME", volume: volume))
+            return
+        }
+        let elapsed = now - lastRoomVolumeSentAt
+        if elapsed >= Self.volumeThrottleMs {
+            roomVolumeThrottleTask?.cancel()
+            roomVolumeThrottleTask = nil
+            _ = volumeOrder.takeQueuedRoom()
+            lastRoomVolumeSentAt = now
+            send(LanMessage(type: "SET_GLOBAL_VOLUME", volume: volume))
+        } else {
+            volumeOrder.queueRoom(volume)
+            guard roomVolumeThrottleTask == nil else { return }
+            let waitMs = max(1, Self.volumeThrottleMs - elapsed)
+            roomVolumeThrottleTask = Task { [weak self] in
+                do { try await Task.sleep(nanoseconds: UInt64(waitMs * 1e6)) } catch { return }
+                guard let self, !Task.isCancelled else { return }
+                self.roomVolumeThrottleTask = nil
+                guard let next = self.volumeOrder.takeQueuedRoom(), self.canSetVolume else {
+                    return
+                }
+                self.lastRoomVolumeSentAt = self.now
+                self.send(LanMessage(type: "SET_GLOBAL_VOLUME", volume: next))
+            }
+        }
+    }
+
+    private func dispatchMemberVolume(_ volume: Float, member: String, commit: Bool) {
+        if commit {
+            memberVolumeThrottleTasks.removeValue(forKey: member)?.cancel()
+            _ = volumeOrder.takeQueuedMember(member)
+            lastMemberVolumeSentAt[member] = now
+            send(LanMessage(type: "LAN_MEMBER_VOLUME", clientId: member, volume: volume))
+            return
+        }
+        let elapsed = now - (lastMemberVolumeSentAt[member] ?? 0)
+        if elapsed >= Self.volumeThrottleMs {
+            memberVolumeThrottleTasks.removeValue(forKey: member)?.cancel()
+            _ = volumeOrder.takeQueuedMember(member)
+            lastMemberVolumeSentAt[member] = now
             send(LanMessage(type: "LAN_MEMBER_VOLUME", clientId: member, volume: volume))
         } else {
-            guard canSetVolume else { deny(); return }
-            send(LanMessage(type: "SET_GLOBAL_VOLUME", volume: volume))
+            volumeOrder.queueMember(member, volume)
+            guard memberVolumeThrottleTasks[member] == nil else { return }
+            let waitMs = max(1, Self.volumeThrottleMs - elapsed)
+            memberVolumeThrottleTasks[member] = Task { [weak self] in
+                do { try await Task.sleep(nanoseconds: UInt64(waitMs * 1e6)) } catch { return }
+                guard let self, !Task.isCancelled else { return }
+                self.memberVolumeThrottleTasks.removeValue(forKey: member)
+                guard let next = self.volumeOrder.takeQueuedMember(member),
+                      let target = self.room?.members.first(where: { $0.id == member }),
+                      self.canSetVolume(for: target) else { return }
+                self.lastMemberVolumeSentAt[member] = self.now
+                self.send(LanMessage(type: "LAN_MEMBER_VOLUME", clientId: member, volume: next))
+            }
         }
     }
 
     func nudge(_ delta: Int) {
-        let old = nudgeMs
-        nudgeMs = max(-2000, min(2000, old + min(4000, max(-4000, delta))))
-        guard nudgeMs != old else { return }
+        applyNudgeValue(LanSessionPolicy.appliedNudge(current: nudgeMs, delta: delta))
+    }
+
+    func resetNudge() {
+        applyNudgeValue(0)
+    }
+
+    private func applyNudgeValue(_ next: Int) {
+        let clamped = LanSessionPolicy.clampedNudge(next)
+        guard clamped != nudgeMs else { return }
+        nudgeMs = clamped
         UserDefaults.standard.set(nudgeMs, forKey: "echo.lan.nudge")
         guard synced && (playing || preparing) else { return }
         adjustment?.cancel()
@@ -715,6 +1007,7 @@ final class LanListenTogetherManager: ObservableObject {
             return
         }
         playbackTask?.cancel()
+        scheduledStartAtHostMs = nil
         player.holdLAN()
         error = nil
         if currentResource?.mediaId != resource.mediaId {
@@ -757,6 +1050,7 @@ final class LanListenTogetherManager: ObservableObject {
     private func arm(_ m: LanMessage) {
         guard let rev = m.revision, rev >= barrier.revision, let player else { return }
         guard synced, barrier.arm(m) else { rejectBarrier(m, "ARM_PREPARE"); return }
+        scheduledStartAtHostMs = nil
         resolvePresentation(m.presentationResource)
         playbackTask = Task { [weak self] in
             guard !Task.isCancelled else { return }
@@ -779,6 +1073,7 @@ final class LanListenTogetherManager: ObservableObject {
         let time = at - offset - Double(nudgeMs) - latency
         guard abs(at - offset - now) < 86_400_000 else { failed("SYNC_FAILED", "COMMIT_CLOCK"); return }
         if action.type == "PAUSE" {
+            scheduledStartAtHostMs = nil
             playbackTask = Task {
                 do { try await Task.sleep(nanoseconds: UInt64(min(86_400_000, max(0, time - now)) * 1e6)) } catch { return }
                 player.holdLAN(position: action.trackTimeSeconds)
@@ -791,10 +1086,21 @@ final class LanListenTogetherManager: ObservableObject {
         let pos = fallback ? action.trackTimeSeconds + max(0, now + offset - at) / 1000 : target.position
         let hostTime = fallback ? now : target.hostTime
         guard player.scheduleLAN(at: hostTime, position: pos, fallback: fallback) else {
+            scheduledStartAtHostMs = nil
             failed("SYNC_FAILED", "COMMIT_OUTPUT"); return
         }
+        let waitMs = max(0, hostTime - now)
+        scheduledStartAtHostMs = (!fallback && waitMs > 0) ? hostTime : nil
         playbackTask = Task { [weak self] in
-            do { try await Task.sleep(nanoseconds: UInt64(min(86_400_000, max(0, hostTime - now) + 10_000) * 1e6)) }
+            if !fallback && waitMs > 0 {
+                do { try await Task.sleep(nanoseconds: UInt64(min(86_400_000, waitMs) * 1e6)) }
+                catch { return }
+                guard let self, self.barrier.revision == rev else { return }
+                if self.scheduledStartAtHostMs == hostTime {
+                    self.scheduledStartAtHostMs = nil
+                }
+            }
+            do { try await Task.sleep(nanoseconds: 10_000_000_000) }
             catch { return }
             if self?.barrier.revision == rev && !player.isPlaying { self?.failed("SYNC_FAILED", "PLAY_TIMEOUT") }
         }
@@ -808,6 +1114,7 @@ final class LanListenTogetherManager: ObservableObject {
 
     func failed(_ code: String, _ reason: String? = nil) {
         guard let m = barrier.failed(code, reason: reason) else { return }
+        scheduledStartAtHostMs = nil
         player?.holdLAN()
         error = .remote(code)
         send(m)
@@ -816,6 +1123,7 @@ final class LanListenTogetherManager: ObservableObject {
     func interrupted() {
         guard active else { return }
         playbackTask?.cancel()
+        scheduledStartAtHostMs = nil
         player?.holdLAN()
         if hosting { send(LanMessage(type: "PAUSE")) }
         else if preparing { failed("AUDIO_SUSPENDED") }
@@ -824,6 +1132,7 @@ final class LanListenTogetherManager: ObservableObject {
     func trackEnded() {
         guard active, barrier.stage == .committed else { return }
         playbackTask?.cancel()
+        scheduledStartAtHostMs = nil
         if let engine {
             send(LanMessage(type: "LAN_TRACK_FINISHED", mediaId: barrier.mediaId, revision: barrier.revision,
                             audioSource: barrier.key, lastInPlaylist: engine.queue.state.entries.last?.id == engine.queue.state.currentId))

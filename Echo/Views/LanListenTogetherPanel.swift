@@ -3,7 +3,147 @@ import UIKit
 
 // MARK: - LAN Listen Together Panel UI
 // 绑定真实核心 LanListenTogetherManager（Echo/Player/LanListenTogetherManager.swift，
-// 接口契约见 docs/lan-api.md）。页面草稿仅为复制提示与音量滑杆拖动态。
+// 接口契约见 docs/lan-api.md）。
+
+@MainActor
+private struct LanCollapsibleCard<Content: View>: View {
+    let title: String
+    let systemImage: String
+    let useSheetMaterial: Bool
+    @Binding var isExpanded: Bool
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        ListenTogetherCard(useSheetMaterial: useSheetMaterial) {
+            Button {
+                withAnimation(.snappy(duration: 0.24)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Label(title, systemImage: systemImage)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Image(systemName: "chevron.down")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityValue(isExpanded ? "已展开" : "已收起")
+
+            if isExpanded {
+                content()
+            }
+        }
+    }
+}
+
+@MainActor
+private struct LanVolumeSliderRow: View {
+    let value: Float
+    let enabled: Bool
+    let accessibilityLabel: String
+    let onChange: (Float) -> Void
+    /// 第二参为 true 表示防抖兜底提交，false 表示松手或步进直接提交
+    let onCommit: (Float, Bool) -> Void
+
+    @State private var isEditing = false
+    @State private var localValue: Double = 1
+    @State private var debounceTask: Task<Void, Never>?
+
+    private let step: Float = 0.1
+
+    private var displayedValue: Double {
+        isEditing ? localValue : Double(min(1, max(0, value)))
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button {
+                adjust(by: -step)
+            } label: {
+                Image(systemName: "minus.circle.fill")
+                    .font(.body)
+                    .foregroundStyle(enabled && displayedValue > 0.001 ? Color.accentColor : Color.secondary.opacity(0.45))
+            }
+            .buttonStyle(.borderless)
+            .disabled(!enabled || displayedValue <= 0.001)
+            .accessibilityLabel("降低\(accessibilityLabel)")
+
+            Slider(
+                value: Binding(
+                    get: { displayedValue },
+                    set: { newValue in
+                        let clamped = min(1, max(0, newValue))
+                        localValue = clamped
+                        onChange(Float(clamped))
+                        // 点击滑槽 / VoiceOver 步进可能不触发完整的 onEditingChanged(true -> false)，防抖兜底提交终值。
+                        if !isEditing {
+                            debounceTask?.cancel()
+                            debounceTask = Task {
+                                try? await Task.sleep(nanoseconds: 150_000_000)
+                                guard !Task.isCancelled else { return }
+                                onCommit(Float(clamped), true)
+                            }
+                        }
+                    }
+                ),
+                in: 0...1,
+                onEditingChanged: { editing in
+                    isEditing = editing
+                    debounceTask?.cancel()
+                    debounceTask = nil
+                    if !editing {
+                        onCommit(Float(localValue), false)
+                    }
+                }
+            )
+            .disabled(!enabled)
+            .accessibilityLabel(accessibilityLabel)
+
+            Button {
+                adjust(by: step)
+            } label: {
+                Image(systemName: "plus.circle.fill")
+                    .font(.body)
+                    .foregroundStyle(enabled && displayedValue < 0.999 ? Color.accentColor : Color.secondary.opacity(0.45))
+            }
+            .buttonStyle(.borderless)
+            .disabled(!enabled || displayedValue >= 0.999)
+            .accessibilityLabel("提高\(accessibilityLabel)")
+
+            Text("\(Int(round(displayedValue * 100)))%")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: 38, alignment: .trailing)
+        }
+        .onAppear {
+            localValue = Double(min(1, max(0, value)))
+        }
+        .onChange(of: value) { _, newValue in
+            if !isEditing {
+                localValue = Double(min(1, max(0, newValue)))
+            }
+        }
+        .onDisappear {
+            debounceTask?.cancel()
+            debounceTask = nil
+        }
+    }
+
+    private func adjust(by delta: Float) {
+        debounceTask?.cancel()
+        debounceTask = nil
+        let next = min(1, max(0, round((Float(displayedValue) + delta) * 20) / 20))
+        localValue = Double(next)
+        onCommit(next, false)
+    }
+}
 
 @MainActor
 struct LanListenTogetherPanel: View {
@@ -18,11 +158,8 @@ struct LanListenTogetherPanel: View {
     @State private var isAdvancedExpanded = false
     @State private var showLeaveConfirm = false
     @State private var statusMessage: String?
-    /// 音量滑杆拖动态（成员 clientId -> 值；房间音量单独一份），松手才下发，避免连续刷网络。
-    @State private var memberVolumeDrafts: [String: Double] = [:]
-    @State private var roomVolumeDraft: Double?
 
-    private let nudgeSteps: [Int] = [-100, -50, -10, 10, 50, 100]
+    private let nudgeSteps: [Int] = [-500, -100, -50, -10, 10, 50, 100, 500]
 
     private var members: [LanMember] { manager.room?.members ?? [] }
     private var isBusy: Bool {
@@ -45,13 +182,6 @@ struct LanListenTogetherPanel: View {
         .onDisappear {
             // 离页只停扫描，不停活跃会话（stopScanning 保留房主广播与连接）
             manager.stopScanning()
-        }
-        .onChange(of: manager.phase) { _, phase in
-            // 会话结束/断线时清音量草稿，避免旧草稿遮蔽真实音量。
-            if phase == .idle || phase == .reconnecting {
-                memberVolumeDrafts = [:]
-                roomVolumeDraft = nil
-            }
         }
         .confirmationDialog(
             manager.hosting ? "确认解散局域网房间？" : "确认退出局域网房间？",
@@ -123,19 +253,6 @@ struct LanListenTogetherPanel: View {
             }
         }
 
-        if let warning = manager.backgroundWarning {
-            ListenTogetherCard(useSheetMaterial: useSheetMaterial) {
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "moon.zzz.fill")
-                        .foregroundStyle(.orange)
-                        .padding(.top, 2)
-                    Text(warning)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
-
         if cloudInRoom && !manager.active {
             ListenTogetherCard(useSheetMaterial: useSheetMaterial) {
                 HStack(alignment: .top, spacing: 10) {
@@ -185,7 +302,7 @@ struct LanListenTogetherPanel: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 6)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(ListenTogetherPrimaryButtonStyle())
             .disabled(actionBlocked)
         }
 
@@ -262,38 +379,37 @@ struct LanListenTogetherPanel: View {
         }
 
         // 4. 手动地址折叠卡
-        ListenTogetherCard(useSheetMaterial: useSheetMaterial) {
-            DisclosureGroup(isExpanded: $isManualExpanded) {
-                VStack(alignment: .leading, spacing: 10) {
-                    TextField("IP:端口（例如 192.168.1.10:48520）", text: $manualAddress)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .textFieldStyle(.plain)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        .background(EchoSurfaceTokens.level2, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .disabled(actionBlocked)
+        LanCollapsibleCard(
+            title: "手动输入地址加入",
+            systemImage: "network",
+            useSheetMaterial: useSheetMaterial,
+            isExpanded: $isManualExpanded
+        ) {
+            VStack(alignment: .leading, spacing: 10) {
+                TextField("IP:端口（例如 192.168.1.10:48520）", text: $manualAddress)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .textFieldStyle(.plain)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(EchoSurfaceTokens.level2, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .disabled(actionBlocked)
 
-                    let trimmed = manualAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-                    Button {
-                        statusMessage = nil
-                        manager.join(address: trimmed)
-                    } label: {
-                        Label("通过地址加入", systemImage: "arrow.right.circle.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 4)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(trimmed.isEmpty || actionBlocked)
+                let trimmed = manualAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+                Button {
+                    statusMessage = nil
+                    manager.join(address: trimmed)
+                } label: {
+                    Label("通过地址加入", systemImage: "arrow.right.circle.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 4)
                 }
-                .padding(.top, 10)
-            } label: {
-                Label("手动输入地址加入", systemImage: "network")
-                    .font(.headline)
-                    .foregroundStyle(.primary)
+                .buttonStyle(ListenTogetherPrimaryButtonStyle())
+                .disabled(trimmed.isEmpty || actionBlocked)
             }
+            .padding(.top, 4)
         }
     }
 
@@ -342,6 +458,14 @@ struct LanListenTogetherPanel: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+            } else if manager.awaitingScheduledStart {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("全员输出就绪，同步倒计时起播中…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             if manager.totalBytes > 0 || manager.receivedBytes > 0 {
@@ -378,7 +502,7 @@ struct LanListenTogetherPanel: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 6)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(ListenTogetherPrimaryButtonStyle())
                 .disabled(!manager.canPlayPause)
 
                 Button {
@@ -400,12 +524,26 @@ struct LanListenTogetherPanel: View {
             }
         }
 
+        // 后台中断提示（置于播放控制主卡下方、成员设备列表上方）
+        if let warning = manager.backgroundWarning {
+            ListenTogetherCard(useSheetMaterial: useSheetMaterial) {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "moon.zzz.fill")
+                        .foregroundStyle(.orange)
+                        .padding(.top, 2)
+                    Text(warning)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+
         // 2. 成员设备列表（每成员 App 内音量滑杆）
         ListenTogetherCard(useSheetMaterial: useSheetMaterial) {
             VStack(alignment: .leading, spacing: 2) {
                 Label("成员设备 · \(members.count)", systemImage: "person.2")
                     .font(.headline)
-                Text("滑杆调节对应设备 App 内增益，不改变系统音量；无权限的成员不可调")
+                Text("滑杆调节各设备 App 内音量增益（0–100%，受 iOS 系统音量上限限制）；无权限的成员不可调")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -427,163 +565,187 @@ struct LanListenTogetherPanel: View {
             }
         }
 
-        // 3. 房间音量滑杆
+        // 3. 房间音量滑杆（App 内增益 + 本机系统音量状态）
         ListenTogetherCard(useSheetMaterial: useSheetMaterial) {
             HStack {
                 Label("房间音量", systemImage: "speaker.wave.2")
                     .font(.headline)
                 Spacer()
-                Text("\(Int(round(roomVolumeValue * 100)))%")
-                    .font(.subheadline.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                Text("本机系统音量 \(Int(round(Double(manager.systemVolume) * 100)))%")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(manager.isSystemVolumeLow ? Color.orange : Color.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(EchoSurfaceTokens.level2, in: Capsule())
             }
 
-            Slider(
-                value: Binding(
-                    get: { roomVolumeValue },
-                    set: { roomVolumeDraft = $0 }
-                ),
-                in: 0...1,
-                onEditingChanged: { editing in
-                    guard !editing, let draft = roomVolumeDraft else { return }
-                    manager.setVolume(Float(draft))
-                    roomVolumeDraft = nil
-                }
+            LanVolumeSliderRow(
+                value: manager.effectiveRoomVolume(),
+                enabled: manager.canSetVolume,
+                accessibilityLabel: "房间音量增益",
+                onChange: { manager.adjustVolume($0, commit: false) },
+                onCommit: { manager.adjustVolume($0, commit: true, debounced: $1) }
             )
-            .disabled(!manager.canSetVolume)
+
+            if manager.isSystemVolumeLow {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "speaker.slash.fill")
+                        .foregroundStyle(.orange)
+                        .padding(.top, 1)
+                    Text("当前 iOS 系统音量较低（\(Int(round(Double(manager.systemVolume) * 100)))%），App 内增益无法突破系统音量上限，请按侧边音量键调高。")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
 
             Text(manager.canSetVolume
-                 ? "把全部成员设备 App 内增益设为同一值，不影响系统音量。"
-                 : "房主未开启成员音量权限，仅可调节上方自己的设备。")
+                 ? "App 内音量增益（0–100%，受 iOS 系统音量上限限制）；拖动可统一调节全房设备，不影响硬件系统音量。"
+                 : "房主未开启成员房间音量权限，仅可调节上方自己设备的 App 内增益（受 iOS 系统音量上限限制）。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
 
         // 4. 权限折叠卡（仅房主，真实三权限）
         if manager.hosting {
-            ListenTogetherCard(useSheetMaterial: useSheetMaterial) {
-                DisclosureGroup(isExpanded: $isPermissionsExpanded) {
-                    VStack(spacing: 10) {
-                        Toggle(
-                            "允许成员播放 / 暂停",
-                            isOn: permissionBinding(\.playPause)
-                        )
-                        Divider()
-                        Toggle(
-                            "允许成员切歌 / 跳转 / 编辑队列",
-                            isOn: permissionBinding(\.seek)
-                        )
-                        Divider()
-                        Toggle(
-                            "允许成员调节房间音量",
-                            isOn: permissionBinding(\.volume)
-                        )
-                        Text("成员离开房间时全房会自动暂停。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+            LanCollapsibleCard(
+                title: "房间权限",
+                systemImage: "lock.shield",
+                useSheetMaterial: useSheetMaterial,
+                isExpanded: $isPermissionsExpanded
+            ) {
+                VStack(spacing: 10) {
+                    Toggle(isOn: permissionBinding(\.playPause)) {
+                        Text("允许成员播放 / 暂停")
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    .padding(.top, 10)
-                    .disabled(!manager.synced)
-                } label: {
-                    Label("房间权限", systemImage: "lock.shield")
-                        .font(.headline)
-                        .foregroundStyle(.primary)
+                    .padding(.vertical, 3)
+                    .padding(.trailing, 4)
+
+                    Divider()
+
+                    Toggle(isOn: permissionBinding(\.seek)) {
+                        Text("允许成员切歌 / 跳转 / 编辑队列")
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.vertical, 3)
+                    .padding(.trailing, 4)
+
+                    Divider()
+
+                    Toggle(isOn: permissionBinding(\.volume)) {
+                        Text("允许成员调节房间音量")
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.vertical, 3)
+                    .padding(.trailing, 4)
+
+                    Text("成员离开房间时全房会自动暂停。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .padding(.top, 4)
+                .disabled(!manager.synced)
             }
         }
 
         // 5. 高级折叠卡（nudge / RTT / 房间地址 / 传输量）
-        ListenTogetherCard(useSheetMaterial: useSheetMaterial) {
-            DisclosureGroup(isExpanded: $isAdvancedExpanded) {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Text("同步微调 (Nudge)")
-                            .font(.subheadline.weight(.medium))
-                        Spacer()
-                        Text(nudgeDisplayText)
-                            .font(.subheadline.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(.tint)
-                    }
+        LanCollapsibleCard(
+            title: "高级同步与诊断",
+            systemImage: "wrench.and.screwdriver",
+            useSheetMaterial: useSheetMaterial,
+            isExpanded: $isAdvancedExpanded
+        ) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("同步微调 (Nudge)")
+                        .font(.subheadline.weight(.medium))
+                    Spacer()
+                    Text(nudgeDisplayText)
+                        .font(.subheadline.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.tint)
+                }
 
-                    LazyVGrid(
-                        columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3),
-                        spacing: 8
-                    ) {
-                        ForEach(nudgeSteps, id: \.self) { step in
-                            Button {
-                                manager.nudge(step)
-                            } label: {
-                                Text(step > 0 ? "+\(step)ms" : "\(step)ms")
-                                    .font(.caption.monospacedDigit().weight(.medium))
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 6)
-                            }
-                            .buttonStyle(.bordered)
+                LazyVGrid(
+                    columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4),
+                    spacing: 8
+                ) {
+                    ForEach(nudgeSteps, id: \.self) { step in
+                        let atBoundary = (step < 0 && manager.nudgeMs <= -LanSessionPolicy.maxNudgeMs)
+                            || (step > 0 && manager.nudgeMs >= LanSessionPolicy.maxNudgeMs)
+                        Button {
+                            manager.nudge(step)
+                        } label: {
+                            Text(step > 0 ? "+\(step)ms" : "\(step)ms")
+                                .font(.caption.monospacedDigit().weight(.medium))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
                         }
-                    }
-
-                    if manager.nudgeMs != 0 {
-                        Button("重置偏移为 0 ms") {
-                            manager.nudge(-manager.nudgeMs)
-                        }
-                        .font(.caption)
-                        .buttonStyle(.borderless)
-                    }
-
-                    Text("正数提前、负数推迟本机播放；播放中调整可能触发全房重新准备。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-
-                    Divider()
-
-                    VStack(spacing: 8) {
-                        HStack {
-                            Text("往返延迟 (RTT)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Text(manager.hosting ? "本机（房主）" : "\(Int(manager.rttMs.rounded())) ms")
-                                .font(.caption.monospacedDigit())
-                        }
-
-                        HStack {
-                            Text("房间地址")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            if let authority = manager.address?.authority {
-                                Button {
-                                    UIPasteboard.general.string = authority
-                                    statusMessage = "已复制局域网房间地址"
-                                } label: {
-                                    Label(authority, systemImage: "doc.on.doc")
-                                        .font(.caption.monospaced())
-                                }
-                                .buttonStyle(.borderless)
-                            } else {
-                                Text(manager.hosting ? "监听就绪后显示" : "—")
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-
-                        HStack {
-                            Text(manager.hosting ? "累计发送量" : "累计接收量")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Text(byteText(manager.hosting ? manager.sentBytes : manager.receivedBytes))
-                                .font(.caption.monospacedDigit())
-                        }
+                        .buttonStyle(.bordered)
+                        .disabled(atBoundary)
                     }
                 }
-                .padding(.top, 10)
-            } label: {
-                Label("高级同步与诊断", systemImage: "wrench.and.screwdriver")
-                    .font(.headline)
-                    .foregroundStyle(.primary)
+
+                if manager.nudgeMs != 0 {
+                    Button("重置偏移为 0 ms") {
+                        manager.resetNudge()
+                    }
+                    .font(.caption)
+                    .buttonStyle(.borderless)
+                }
+
+                Text("可调范围 ±5000 ms。正数提前、负数推迟本机播放；正向微调越大，起播等待时间越长，播放中调整可能触发全房重新准备。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Divider()
+
+                VStack(spacing: 8) {
+                    HStack {
+                        Text("往返延迟 (RTT)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(manager.hosting ? "本机（房主）" : "\(Int(manager.rttMs.rounded())) ms")
+                            .font(.caption.monospacedDigit())
+                    }
+
+                    HStack {
+                        Text("房间地址")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if let authority = manager.address?.authority {
+                            Button {
+                                UIPasteboard.general.string = authority
+                                statusMessage = "已复制局域网房间地址"
+                            } label: {
+                                Label(authority, systemImage: "doc.on.doc")
+                                    .font(.caption.monospaced())
+                            }
+                            .buttonStyle(.borderless)
+                        } else {
+                            Text(manager.hosting ? "监听就绪后显示" : "—")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    HStack {
+                        Text(manager.hosting ? "累计发送量" : "累计接收量")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(byteText(manager.hosting ? manager.sentBytes : manager.receivedBytes))
+                            .font(.caption.monospacedDigit())
+                    }
+                }
             }
+            .padding(.top, 4)
         }
 
         // 6. 退出 / 解散按钮（重连中也可退出取消重连）
@@ -606,10 +768,10 @@ struct LanListenTogetherPanel: View {
     @ViewBuilder
     private func memberRow(_ member: LanMember) -> some View {
         let isSelf = member.clientId == manager.selfID
-        let value = min(1, max(0, memberVolumeDrafts[member.id] ?? Double(member.volume)))
+        let displayName = member.username.isEmpty ? "未命名设备" : member.username
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Text(member.username.isEmpty ? "未命名设备" : member.username)
+                Text(displayName)
                     .font(.subheadline.weight(.medium))
                     .lineLimit(1)
                 if isSelf {
@@ -632,28 +794,13 @@ struct LanListenTogetherPanel: View {
                 .foregroundStyle(member.outputReady ? Color.green : Color.orange)
             }
 
-            HStack(spacing: 8) {
-                Image(systemName: "speaker.fill")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Slider(
-                    value: Binding(
-                        get: { value },
-                        set: { memberVolumeDrafts[member.id] = $0 }
-                    ),
-                    in: 0...1,
-                    onEditingChanged: { editing in
-                        guard !editing, let draft = memberVolumeDrafts[member.id] else { return }
-                        manager.setVolume(Float(draft), member: member.clientId)
-                        memberVolumeDrafts[member.id] = nil
-                    }
-                )
-                .disabled(!manager.canSetVolume(for: member))
-                Text("\(Int(round(value * 100)))%")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .frame(width: 38, alignment: .trailing)
-            }
+            LanVolumeSliderRow(
+                value: manager.effectiveVolume(for: member),
+                enabled: manager.canSetVolume(for: member),
+                accessibilityLabel: "\(displayName) 音量增益",
+                onChange: { manager.adjustVolume($0, member: member.clientId, commit: false) },
+                onCommit: { manager.adjustVolume($0, member: member.clientId, commit: true, debounced: $1) }
+            )
         }
     }
 
@@ -672,10 +819,6 @@ struct LanListenTogetherPanel: View {
             return presentation.artist.isEmpty ? presentation.name : "\(presentation.name) · \(presentation.artist)"
         }
         return nil
-    }
-
-    private var roomVolumeValue: Double {
-        min(1, max(0, roomVolumeDraft ?? Double(manager.room?.volume ?? 1)))
     }
 
     private func permissionBinding(_ keyPath: WritableKeyPath<LanPermissions, Bool>) -> Binding<Bool> {

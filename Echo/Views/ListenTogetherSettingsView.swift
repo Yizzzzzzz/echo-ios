@@ -39,13 +39,13 @@ struct ListenTogetherSettingsView: View {
                         Text(error)
                             .font(.subheadline)
                             .foregroundStyle(.red)
-                        if manager.serverPreset != .authorLegacy && !isInAnyRoom {
+                        if manager.serverPreset == .custom && !isInAnyRoom {
                             Button {
-                                manager.serverPreset = .authorLegacy
+                                manager.serverPreset = .defaultServer
                                 manager.errorMessage = nil
-                                manager.statusMessage = "已切回原作者服务器（\(ListenTogetherServerPreset.authorLegacyURL)），请重新测试。"
+                                manager.statusMessage = "已切回默认服务器（\(ListenTogetherServerPreset.defaultServerURL)），请重新测试。"
                             } label: {
-                                Label("切回原作者服务器", systemImage: "arrow.uturn.backward.circle")
+                                Label("切回默认服务器", systemImage: "arrow.uturn.backward.circle")
                             }
                             .buttonStyle(.bordered)
                             .tint(.orange)
@@ -99,7 +99,7 @@ struct ListenTogetherSettingsView: View {
                 if isInAnyRoom {
                     Text("入房期间不可切换服务器或测试连通性，退出当前房间后即可修改。")
                 } else {
-                    Text("默认使用原作者服务器；若使用自建 Workers 或自定义地址连接失败，可随时手动切回原作者服务器。")
+                    Text("设置同一个服务器才可以一起听哦")
                 }
             }
 

@@ -331,7 +331,7 @@ final class LanRoomEngine {
     }
 
     private func report(_ id: String, _ value: Double?) {
-        if let value, value.isFinite { compensation[id] = min(5000, max(0, value)) }
+        if let value, value.isFinite { compensation[id] = min(LanSessionPolicy.maxEngineCompensationMs, max(0, value)) }
     }
 
     private func receiveReadiness(_ id: String, _ i: Int, _ m: LanMessage) {

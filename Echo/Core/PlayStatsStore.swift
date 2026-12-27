@@ -10,17 +10,79 @@ struct PlayEvent: Codable, Equatable, Identifiable, Sendable {
     let estimatedDuration: TimeInterval
 }
 
+enum PlayStatsSortMode: String, CaseIterable, Identifiable, Sendable {
+    case playCount
+    case listenTime
+    case recent
+    case firstPlayed
+
+    var id: String { rawValue }
+    var displayName: String {
+        switch self {
+        case .playCount: return "按播放次数"
+        case .listenTime: return "按累计时长"
+        case .recent: return "按最近播放"
+        case .firstPlayed: return "按首次播放"
+        }
+    }
+}
+
 struct RankedSongStat: Identifiable, Equatable, Sendable {
     var id: String { songId }
     let songId: String
     let title: String
     let artist: String
     let count: Int
+    let estimatedSeconds: TimeInterval
+    let lastPlayedAt: Date?
+    let firstPlayedAt: Date?
+
+    init(
+        songId: String,
+        title: String,
+        artist: String,
+        count: Int,
+        estimatedSeconds: TimeInterval = 0,
+        lastPlayedAt: Date? = nil,
+        firstPlayedAt: Date? = nil
+    ) {
+        self.songId = songId
+        self.title = title
+        self.artist = artist
+        self.count = count
+        self.estimatedSeconds = estimatedSeconds
+        self.lastPlayedAt = lastPlayedAt
+        self.firstPlayedAt = firstPlayedAt
+    }
 }
 
 struct RankedArtistStat: Identifiable, Equatable, Sendable {
     var id: String { artist }
     let artist: String
+    let count: Int
+    let estimatedSeconds: TimeInterval
+    let lastPlayedAt: Date?
+    let firstPlayedAt: Date?
+
+    init(
+        artist: String,
+        count: Int,
+        estimatedSeconds: TimeInterval = 0,
+        lastPlayedAt: Date? = nil,
+        firstPlayedAt: Date? = nil
+    ) {
+        self.artist = artist
+        self.count = count
+        self.estimatedSeconds = estimatedSeconds
+        self.lastPlayedAt = lastPlayedAt
+        self.firstPlayedAt = firstPlayedAt
+    }
+}
+
+struct RhythmBucket: Identifiable, Equatable, Sendable {
+    var id: Int { index }
+    let index: Int
+    let estimatedSeconds: TimeInterval
     let count: Int
 }
 
@@ -96,26 +158,74 @@ enum PlayStatsAggregator {
         events: [PlayEvent],
         legacyPlayCounts: [String: Int],
         knownSongs: [String: Song],
-        limit: Int = 20
+        limit: Int = 20,
+        sort: PlayStatsSortMode = .playCount
     ) -> [RankedSongStat] {
         let merged = mergedSongCounts(events: events, legacyPlayCounts: legacyPlayCounts)
         var latestMeta: [String: (title: String, artist: String)] = [:]
+        var songSeconds: [String: TimeInterval] = [:]
+        var songLastPlayed: [String: Date] = [:]
+        var songFirstPlayed: [String: Date] = [:]
         for event in events {
             latestMeta[event.songId] = (event.title, event.artist)
+            songSeconds[event.songId, default: 0] += max(0, event.estimatedDuration)
+            if let existing = songLastPlayed[event.songId] {
+                if event.playedAt > existing { songLastPlayed[event.songId] = event.playedAt }
+            } else {
+                songLastPlayed[event.songId] = event.playedAt
+            }
+            if let existing = songFirstPlayed[event.songId] {
+                if event.playedAt < existing { songFirstPlayed[event.songId] = event.playedAt }
+            } else {
+                songFirstPlayed[event.songId] = event.playedAt
+            }
         }
         let items: [RankedSongStat] = merged.compactMap { songId, count in
             guard count > 0 else { return nil }
+            let estimatedSeconds = songSeconds[songId] ?? 0
+            let lastPlayedAt = songLastPlayed[songId]
+            let firstPlayedAt = songFirstPlayed[songId]
             if let song = knownSongs[songId] {
-                return RankedSongStat(songId: songId, title: song.title, artist: song.artist, count: count)
+                return RankedSongStat(
+                    songId: songId,
+                    title: song.title,
+                    artist: song.artist,
+                    count: count,
+                    estimatedSeconds: estimatedSeconds,
+                    lastPlayedAt: lastPlayedAt,
+                    firstPlayedAt: firstPlayedAt
+                )
             }
             if let meta = latestMeta[songId] {
-                return RankedSongStat(songId: songId, title: meta.title, artist: meta.artist, count: count)
+                return RankedSongStat(
+                    songId: songId,
+                    title: meta.title,
+                    artist: meta.artist,
+                    count: count,
+                    estimatedSeconds: estimatedSeconds,
+                    lastPlayedAt: lastPlayedAt,
+                    firstPlayedAt: firstPlayedAt
+                )
             }
-            return RankedSongStat(songId: songId, title: songId, artist: "未知歌手", count: count)
+            return RankedSongStat(
+                songId: songId,
+                title: songId,
+                artist: "未知歌手",
+                count: count,
+                estimatedSeconds: estimatedSeconds,
+                lastPlayedAt: lastPlayedAt,
+                firstPlayedAt: firstPlayedAt
+            )
         }
-        return Array(items.sorted {
-            if $0.count != $1.count { return $0.count > $1.count }
-            return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+        return Array(items.sorted { lhs, rhs in
+            compareRanked(
+                sort: sort,
+                lhsCount: lhs.count, rhsCount: rhs.count,
+                lhsSeconds: lhs.estimatedSeconds, rhsSeconds: rhs.estimatedSeconds,
+                lhsLast: lhs.lastPlayedAt, rhsLast: rhs.lastPlayedAt,
+                lhsFirst: lhs.firstPlayedAt, rhsFirst: rhs.firstPlayedAt,
+                lhsName: lhs.title, rhsName: rhs.title
+            )
         }.prefix(limit))
     }
 
@@ -123,20 +233,109 @@ enum PlayStatsAggregator {
         events: [PlayEvent],
         legacyPlayCounts: [String: Int],
         knownSongs: [String: Song],
-        limit: Int = 20
+        limit: Int = 20,
+        sort: PlayStatsSortMode = .playCount
     ) -> [RankedArtistStat] {
-        let songs = topSongs(events: events, legacyPlayCounts: legacyPlayCounts, knownSongs: knownSongs, limit: Int.max)
-        var artistCounts: [String: Int] = [:]
+        let songs = topSongs(
+            events: events,
+            legacyPlayCounts: legacyPlayCounts,
+            knownSongs: knownSongs,
+            limit: Int.max,
+            sort: .playCount
+        )
+        struct ArtistAccumulator {
+            var count: Int = 0
+            var estimatedSeconds: TimeInterval = 0
+            var lastPlayedAt: Date?
+            var firstPlayedAt: Date?
+        }
+        var artistStats: [String: ArtistAccumulator] = [:]
         for item in songs {
             let artist = item.artist.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !artist.isEmpty, artist != "未知歌手" else { continue }
-            artistCounts[artist, default: 0] += item.count
+            var acc = artistStats[artist] ?? ArtistAccumulator()
+            acc.count += item.count
+            acc.estimatedSeconds += item.estimatedSeconds
+            if let itemLast = item.lastPlayedAt {
+                if let existing = acc.lastPlayedAt {
+                    if itemLast > existing { acc.lastPlayedAt = itemLast }
+                } else {
+                    acc.lastPlayedAt = itemLast
+                }
+            }
+            if let itemFirst = item.firstPlayedAt {
+                if let existing = acc.firstPlayedAt {
+                    if itemFirst < existing { acc.firstPlayedAt = itemFirst }
+                } else {
+                    acc.firstPlayedAt = itemFirst
+                }
+            }
+            artistStats[artist] = acc
         }
-        let ranked = artistCounts.map { RankedArtistStat(artist: $0.key, count: $0.value) }
-        return Array(ranked.sorted {
-            if $0.count != $1.count { return $0.count > $1.count }
-            return $0.artist.localizedStandardCompare($1.artist) == .orderedAscending
+        let ranked = artistStats.map { artist, acc in
+            RankedArtistStat(
+                artist: artist,
+                count: acc.count,
+                estimatedSeconds: acc.estimatedSeconds,
+                lastPlayedAt: acc.lastPlayedAt,
+                firstPlayedAt: acc.firstPlayedAt
+            )
+        }
+        return Array(ranked.sorted { lhs, rhs in
+            compareRanked(
+                sort: sort,
+                lhsCount: lhs.count, rhsCount: rhs.count,
+                lhsSeconds: lhs.estimatedSeconds, rhsSeconds: rhs.estimatedSeconds,
+                lhsLast: lhs.lastPlayedAt, rhsLast: rhs.lastPlayedAt,
+                lhsFirst: lhs.firstPlayedAt, rhsFirst: rhs.firstPlayedAt,
+                lhsName: lhs.artist, rhsName: rhs.artist
+            )
         }.prefix(limit))
+    }
+
+    private static func compareRanked(
+        sort: PlayStatsSortMode,
+        lhsCount: Int, rhsCount: Int,
+        lhsSeconds: TimeInterval, rhsSeconds: TimeInterval,
+        lhsLast: Date?, rhsLast: Date?,
+        lhsFirst: Date?, rhsFirst: Date?,
+        lhsName: String, rhsName: String
+    ) -> Bool {
+        switch sort {
+        case .playCount:
+            if lhsCount != rhsCount { return lhsCount > rhsCount }
+            return lhsName.localizedStandardCompare(rhsName) == .orderedAscending
+        case .listenTime:
+            if lhsSeconds != rhsSeconds { return lhsSeconds > rhsSeconds }
+            if lhsCount != rhsCount { return lhsCount > rhsCount }
+            return lhsName.localizedStandardCompare(rhsName) == .orderedAscending
+        case .recent:
+            switch (lhsLast, rhsLast) {
+            case let (l?, r?):
+                if l != r { return l > r }
+            case (_?, nil):
+                return true
+            case (nil, _?):
+                return false
+            case (nil, nil):
+                break
+            }
+            if lhsCount != rhsCount { return lhsCount > rhsCount }
+            return lhsName.localizedStandardCompare(rhsName) == .orderedAscending
+        case .firstPlayed:
+            switch (lhsFirst, rhsFirst) {
+            case let (l?, r?):
+                if l != r { return l < r }
+            case (_?, nil):
+                return true
+            case (nil, _?):
+                return false
+            case (nil, nil):
+                break
+            }
+            if lhsCount != rhsCount { return lhsCount > rhsCount }
+            return lhsName.localizedStandardCompare(rhsName) == .orderedAscending
+        }
     }
 
     static func dailyHeatmap(
@@ -170,6 +369,41 @@ enum PlayStatsAggregator {
             }
         }
         return (0..<24).map { HourlyPlayCount(hour: $0, count: buckets[$0]) }
+    }
+
+    /// 按星期统计估算收听节律（周一=0 ... 周日=6；Calendar.weekday 1=周日，换算 (weekday+5)%7）。
+    static func weekdayRhythm(
+        events: [PlayEvent],
+        calendar: Calendar = .current
+    ) -> [RhythmBucket] {
+        var seconds = Array(repeating: 0.0, count: 7)
+        var counts = Array(repeating: 0, count: 7)
+        for event in events {
+            let weekday = calendar.component(.weekday, from: event.playedAt)
+            let index = (weekday + 5) % 7
+            if (0..<7).contains(index) {
+                seconds[index] += max(0, event.estimatedDuration)
+                counts[index] += 1
+            }
+        }
+        return (0..<7).map { RhythmBucket(index: $0, estimatedSeconds: seconds[$0], count: counts[$0]) }
+    }
+
+    /// 按小时统计估算收听节律（0...23 时）。
+    static func hourlyRhythm(
+        events: [PlayEvent],
+        calendar: Calendar = .current
+    ) -> [RhythmBucket] {
+        var seconds = Array(repeating: 0.0, count: 24)
+        var counts = Array(repeating: 0, count: 24)
+        for event in events {
+            let hour = calendar.component(.hour, from: event.playedAt)
+            if (0..<24).contains(hour) {
+                seconds[hour] += max(0, event.estimatedDuration)
+                counts[hour] += 1
+            }
+        }
+        return (0..<24).map { RhythmBucket(index: $0, estimatedSeconds: seconds[$0], count: counts[$0]) }
     }
 
     static func streakDays(
@@ -280,6 +514,8 @@ final class PlayEventStore: ObservableObject {
 
     @Published private(set) var events: [PlayEvent] = []
     @Published private(set) var totalActualListeningSeconds: TimeInterval = 0
+    /// 统计清空版本号：递增后用于阻止播放会话将清空前的累计时长回写
+    @Published private(set) var clearEpoch = 0
     private let fileURL: URL
 
     init(directory: URL? = nil) {
@@ -316,11 +552,21 @@ final class PlayEventStore: ObservableObject {
         UserDefaults.standard.set(totalActualListeningSeconds, forKey: Self.actualSecondsKey)
     }
 
-    func clear() {
+    func clearAll() {
+        pendingSave?.cancel()
+        pendingSave = nil
+        clearEpoch += 1
         events.removeAll()
         totalActualListeningSeconds = 0
         UserDefaults.standard.removeObject(forKey: Self.actualSecondsKey)
-        save()
+        MoodChorusStore.removeAll()
+        writes.sync { [url = self.fileURL] in
+            try? JSONEncoder().encode([PlayEvent]()).write(to: url, options: .atomic)
+        }
+    }
+
+    func clear() {
+        clearAll()
     }
 
     private func load() {

@@ -386,6 +386,11 @@ final class LibraryStore: ObservableObject {
         save()
     }
 
+    func clearPlayCounts() {
+        playCounts.removeAll()
+        save()
+    }
+
     // MARK: - Persistence
 
     private var payload: PersistedLibrary {

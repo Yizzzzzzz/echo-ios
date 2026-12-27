@@ -12,6 +12,14 @@ struct PlayStatsView: View {
 
     @State private var rankingTab: RankingTab = .songs
     @State private var dateRange: StatsDateRange = .all
+    @State private var sortMode: PlayStatsSortMode = .playCount
+    @State private var rhythmMode: RhythmMode = .weekday
+    @State private var selectedRhythmBucket: Int?
+    @State private var chartTouchSelection: Int?
+    @State private var showClearStep1 = false
+    @State private var showClearStep2 = false
+    @State private var showClearStep3 = false
+    @State private var clearTransitionTask: Task<Void, Never>?
     @State private var moodSpectrum: [(mood: String, label: String, count: Int)] = []
 
     private enum StatsDateRange: String, CaseIterable, Identifiable {
@@ -25,6 +33,16 @@ struct PlayStatsView: View {
         case songs = "歌曲排行"
         case artists = "歌手排行"
         var id: String { rawValue }
+    }
+
+    private enum RhythmMode: String, CaseIterable, Identifiable {
+        case weekday = "星期"
+        case hourly = "小时"
+        var id: String { rawValue }
+    }
+
+    private enum ClearConfirmStep {
+        case first, second, third
     }
 
     private var filteredEvents: [PlayEvent] {
@@ -67,7 +85,8 @@ struct PlayStatsView: View {
             events: filteredEvents,
             legacyPlayCounts: effectiveLegacyCounts,
             knownSongs: knownSongsById,
-            limit: 20
+            limit: 20,
+            sort: sortMode
         )
     }
 
@@ -75,7 +94,7 @@ struct PlayStatsView: View {
         let known = knownSongsById
         let ranked = PlayStatsAggregator.topSongs(
             events: filteredEvents, legacyPlayCounts: effectiveLegacyCounts,
-            knownSongs: known, limit: Int.max
+            knownSongs: known, limit: Int.max, sort: sortMode
         )
         return ranked.compactMap { known[$0.songId] }
     }
@@ -85,7 +104,8 @@ struct PlayStatsView: View {
             events: filteredEvents,
             legacyPlayCounts: effectiveLegacyCounts,
             knownSongs: knownSongsById,
-            limit: 20
+            limit: 20,
+            sort: sortMode
         )
     }
 
@@ -97,8 +117,97 @@ struct PlayStatsView: View {
         )
     }
 
-    private var hourly: [HourlyPlayCount] {
-        PlayStatsAggregator.hourlyDistribution(events: filteredEvents)
+    private var isSingleDay: Bool {
+        guard let first = filteredEvents.first else { return false }
+        let cal = Calendar.current
+        return filteredEvents.allSatisfy { cal.isDate($0.playedAt, inSameDayAs: first.playedAt) }
+    }
+
+    private var effectiveRhythmMode: RhythmMode {
+        isSingleDay ? .hourly : rhythmMode
+    }
+
+    private var rhythmBuckets: [RhythmBucket] {
+        switch effectiveRhythmMode {
+        case .weekday:
+            return PlayStatsAggregator.weekdayRhythm(events: filteredEvents)
+        case .hourly:
+            return PlayStatsAggregator.hourlyRhythm(events: filteredEvents)
+        }
+    }
+
+    private static let weekdayShortLabels = ["一", "二", "三", "四", "五", "六", "日"]
+    private static let weekdayFullLabels = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+
+    private func peakBucketIndex(in buckets: [RhythmBucket]) -> Int? {
+        guard let peak = buckets.max(by: {
+            if $0.estimatedSeconds != $1.estimatedSeconds {
+                return $0.estimatedSeconds < $1.estimatedSeconds
+            }
+            if $0.count != $1.count {
+                return $0.count < $1.count
+            }
+            return $0.index > $1.index
+        }), peak.estimatedSeconds > 0 || peak.count > 0 else {
+            return buckets.first?.index
+        }
+        return peak.index
+    }
+
+    private var activeRhythmBucket: RhythmBucket? {
+        let buckets = rhythmBuckets
+        guard !buckets.isEmpty else { return nil }
+        if let selected = selectedRhythmBucket, buckets.indices.contains(selected) {
+            return buckets[selected]
+        }
+        if let peak = peakBucketIndex(in: buckets), buckets.indices.contains(peak) {
+            return buckets[peak]
+        }
+        return buckets.first
+    }
+
+    private func resetSelectedRhythmBucket() {
+        chartTouchSelection = nil
+        selectedRhythmBucket = peakBucketIndex(in: rhythmBuckets)
+    }
+
+    private var clearSummaryMessage: String {
+        let allEvents = eventStore.events
+        let allTotalPlays = PlayStatsAggregator.totalPlays(events: allEvents, legacyPlayCounts: library.playCounts)
+        let eventCount = allEvents.count
+        let estimatedMinutes = Int((allEvents.reduce(0.0) { $0 + max(0, $1.estimatedDuration) } / 60.0).rounded())
+        let actualMinutes = Int((eventStore.totalActualListeningSeconds / 60.0).rounded())
+        if eventStore.totalActualListeningSeconds > 0 && actualMinutes > 0 {
+            return "将删除 \(allTotalPlays) 次播放记录（\(eventCount) 条详细记录，估算收听 \(estimatedMinutes) 分钟，实测收听 \(actualMinutes) 分钟）。"
+        }
+        return "将删除 \(allTotalPlays) 次播放记录（\(eventCount) 条详细记录，估算收听 \(estimatedMinutes) 分钟）。"
+    }
+
+    private func advanceClearStep(to next: ClearConfirmStep) {
+        clearTransitionTask?.cancel()
+        clearTransitionTask = Task { @MainActor in
+            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            switch next {
+            case .first: showClearStep1 = true
+            case .second: showClearStep2 = true
+            case .third: showClearStep3 = true
+            }
+        }
+    }
+
+    private func performClearAllStats() {
+        clearTransitionTask?.cancel()
+        clearTransitionTask = nil
+        eventStore.clearAll()
+        player.resetPlaySessionAfterStatsClear()
+        library.clearPlayCounts()
+        moodSpectrum = []
+        rankingTab = .songs
+        dateRange = .all
+        sortMode = .playCount
+        rhythmMode = .weekday
+        selectedRhythmBucket = nil
+        chartTouchSelection = nil
     }
 
     private var heatmap: [DailyPlayCount] {
@@ -151,9 +260,75 @@ struct PlayStatsView: View {
         .listStyle(.insetGrouped)
         .navigationTitle("播放统计")
         .playlistActions("歌曲排行", visible: rankingTab == .songs, load: rankedSongs)
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Menu {
+                    Picker("排序方式", selection: $sortMode) {
+                        ForEach(PlayStatsSortMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down")
+                }
+                .accessibilityLabel("排序方式")
+
+                Button {
+                    clearTransitionTask?.cancel()
+                    showClearStep1 = true
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .accessibilityLabel("清空统计数据")
+            }
+        }
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             moodSpectrum = Self.loadMoodSpectrum()
+            resetSelectedRhythmBucket()
+        }
+        .onDisappear {
+            clearTransitionTask?.cancel()
+            clearTransitionTask = nil
+        }
+        .onChange(of: dateRange) { _, _ in
+            resetSelectedRhythmBucket()
+        }
+        .onChange(of: effectiveRhythmMode) { _, _ in
+            resetSelectedRhythmBucket()
+        }
+        .onChange(of: filteredEvents.count) { _, _ in
+            resetSelectedRhythmBucket()
+        }
+        .alert("清空统计数据", isPresented: $showClearStep1) {
+            Button("取消", role: .cancel) {
+                clearTransitionTask?.cancel()
+            }
+            Button("继续") {
+                advanceClearStep(to: .second)
+            }
+        } message: {
+            Text("将删除全部播放统计数据，此操作不可恢复。确定要继续吗？")
+        }
+        .alert("再次确认", isPresented: $showClearStep2) {
+            Button("取消", role: .cancel) {
+                clearTransitionTask?.cancel()
+            }
+            Button("我确定") {
+                advanceClearStep(to: .third)
+            }
+        } message: {
+            Text(clearSummaryMessage)
+        }
+        .alert("最后确认", isPresented: $showClearStep3) {
+            Button("取消", role: .cancel) {
+                clearTransitionTask?.cancel()
+            }
+            Button("清空", role: .destructive) {
+                performClearAllStats()
+            }
+        } message: {
+            Text("删除后无法找回，确定立即清空吗？")
         }
     }
 
@@ -274,25 +449,70 @@ struct PlayStatsView: View {
     }
 
     private var hourlyChartSection: some View {
-        Section("24 小时节律") {
+        let mode = effectiveRhythmMode
+        let buckets = rhythmBuckets
+        let activeBucket = activeRhythmBucket
+        return Section {
             if filteredEvents.isEmpty {
-                Text("暂无时段记录")
+                Text("暂无节律记录")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             } else {
-                Chart(hourly) { item in
+                if !isSingleDay {
+                    Picker("节律维度", selection: $rhythmMode) {
+                        ForEach(RhythmMode.allCases) { item in
+                            Text(item.rawValue).tag(item)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                if let activeBucket {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(rhythmBucketLabel(for: activeBucket, mode: mode))
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Text(Self.formatEstimatedDuration(activeBucket.estimatedSeconds))
+                            .font(.subheadline.weight(.medium).monospacedDigit())
+                            .foregroundStyle(theme.accentColor)
+                    }
+                    .padding(.top, 2)
+                }
+
+                Chart(buckets) { item in
                     BarMark(
-                        x: .value("时段", item.hour),
-                        y: .value("次数", item.count)
+                        x: .value(mode == .weekday ? "星期" : "时段", item.index),
+                        y: .value("估算分钟", item.estimatedSeconds / 60.0)
                     )
-                    .foregroundStyle(theme.accentColor.gradient)
+                    .foregroundStyle(
+                        activeBucket?.index == item.index
+                            ? theme.accentColor
+                            : theme.accentColor.opacity(0.28)
+                    )
                     .cornerRadius(3)
                 }
+                .chartXSelection(value: $chartTouchSelection)
+                .onChange(of: chartTouchSelection) { _, newValue in
+                    guard let newValue else { return }
+                    if rhythmBuckets.indices.contains(newValue) {
+                        selectedRhythmBucket = newValue
+                    }
+                }
                 .chartXAxis {
-                    AxisMarks(values: [0, 6, 12, 18, 23]) { value in
-                        AxisValueLabel {
-                            if let hour = value.as(Int.self) {
-                                Text("\(hour)时")
+                    if mode == .weekday {
+                        AxisMarks(values: [0, 1, 2, 3, 4, 5, 6]) { value in
+                            AxisValueLabel {
+                                if let idx = value.as(Int.self), Self.weekdayShortLabels.indices.contains(idx) {
+                                    Text(Self.weekdayShortLabels[idx])
+                                }
+                            }
+                        }
+                    } else {
+                        AxisMarks(values: [0, 6, 12, 18, 23]) { value in
+                            AxisValueLabel {
+                                if let hour = value.as(Int.self) {
+                                    Text("\(hour)时")
+                                }
                             }
                         }
                     }
@@ -300,6 +520,58 @@ struct PlayStatsView: View {
                 .frame(height: 160)
                 .padding(.vertical, 6)
             }
+        } header: {
+            Text("收听节律")
+        } footer: {
+            Text("柱高为按歌曲时长估算的收听时长")
+        }
+    }
+
+    private func rhythmBucketLabel(for bucket: RhythmBucket, mode: RhythmMode) -> String {
+        switch mode {
+        case .weekday:
+            if Self.weekdayFullLabels.indices.contains(bucket.index) {
+                return Self.weekdayFullLabels[bucket.index]
+            }
+            return "星期"
+        case .hourly:
+            return String(format: "%02d:00 - %02d:59", bucket.index, bucket.index)
+        }
+    }
+
+    private static func formatEstimatedDuration(_ seconds: TimeInterval) -> String {
+        let clamped = max(0, seconds)
+        let totalSeconds = Int(clamped.rounded())
+        if totalSeconds == 0 { return "0 分钟" }
+        if totalSeconds < 60 { return "\(totalSeconds) 秒" }
+        let minutes = Int((clamped / 60.0).rounded())
+        if minutes >= 60 {
+            let hours = minutes / 60
+            let remMinutes = minutes % 60
+            return remMinutes == 0 ? "\(hours) 小时" : "\(hours) 小时 \(remMinutes) 分钟"
+        }
+        return "\(minutes) 分钟"
+    }
+
+    private func rankingMetricText(
+        count: Int,
+        estimatedSeconds: TimeInterval,
+        lastPlayedAt: Date?,
+        firstPlayedAt: Date?
+    ) -> String {
+        switch sortMode {
+        case .playCount:
+            return "\(count) 次"
+        case .listenTime:
+            if estimatedSeconds <= 0 { return "0 分钟" }
+            if estimatedSeconds < 60 { return "<1 分钟" }
+            return "\(Int((estimatedSeconds / 60.0).rounded())) 分钟"
+        case .recent:
+            guard let date = lastPlayedAt else { return "无记录" }
+            return date.formatted(date: .numeric, time: .omitted)
+        case .firstPlayed:
+            guard let date = firstPlayedAt else { return "无记录" }
+            return date.formatted(date: .numeric, time: .omitted)
         }
     }
 
@@ -373,7 +645,12 @@ struct PlayStatsView: View {
                                         .lineLimit(1)
                                 }
                                 Spacer()
-                                Text("\(item.count) 次")
+                                Text(rankingMetricText(
+                                    count: item.count,
+                                    estimatedSeconds: item.estimatedSeconds,
+                                    lastPlayedAt: item.lastPlayedAt,
+                                    firstPlayedAt: item.firstPlayedAt
+                                ))
                                     .font(.caption.monospacedDigit())
                                     .foregroundStyle(.secondary)
                             }
@@ -404,7 +681,12 @@ struct PlayStatsView: View {
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
                                 Spacer()
-                                Text("\(item.count) 次")
+                                Text(rankingMetricText(
+                                    count: item.count,
+                                    estimatedSeconds: item.estimatedSeconds,
+                                    lastPlayedAt: item.lastPlayedAt,
+                                    firstPlayedAt: item.firstPlayedAt
+                                ))
                                     .font(.caption.monospacedDigit())
                                     .foregroundStyle(.secondary)
                             }

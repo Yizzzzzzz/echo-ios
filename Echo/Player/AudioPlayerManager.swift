@@ -489,6 +489,7 @@ final class AudioPlayerManager: ObservableObject {
     private var cachedArtwork: MPMediaItemArtwork?
     private var playSessionStartedAt: Date?
     private var playSessionSongId: String?
+    private var statsClearEpochSeen = 0
 
     private var metadataObservation: AnyCancellable?
     private weak var libraryStore: LibraryStore?
@@ -498,6 +499,7 @@ final class AudioPlayerManager: ObservableObject {
     private let lyricsClient = LyricsClient()
 
     init() {
+        statsClearEpochSeen = PlayEventStore.shared.clearEpoch
         player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
         observeSession()
         configureRemoteCommands()
@@ -585,7 +587,25 @@ final class AudioPlayerManager: ObservableObject {
         store.saveCursor(currentSong.map { PlaybackCursor(songID: $0.id, seconds: currentTime) })
     }
 
+    /// 统计清空时重置当前播放会话起点，避免将清空前的累计时长再次写回
+    func resetPlaySessionAfterStatsClear() {
+        statsClearEpochSeen = PlayEventStore.shared.clearEpoch
+        playSessionStartedAt = isPlaying ? Date() : nil
+        if isPlaying {
+            playSessionSongId = currentSong?.id
+        }
+    }
+
     private func flushPlaySessionDuration() {
+        let currentEpoch = PlayEventStore.shared.clearEpoch
+        if currentEpoch != statsClearEpochSeen {
+            statsClearEpochSeen = currentEpoch
+            playSessionStartedAt = isPlaying ? Date() : nil
+            if isPlaying {
+                playSessionSongId = currentSong?.id
+            }
+            return
+        }
         guard let started = playSessionStartedAt, let songId = playSessionSongId else { return }
         let now = Date()
         let delta = now.timeIntervalSince(started)
@@ -2529,6 +2549,7 @@ extension AudioPlayerManager {
         wantsPlayback = false
         resetItem()
         player.automaticallyWaitsToMinimizeStalling = false
+        setLANGain(1)
     }
 
     func endLAN(restore: ([Song], Int?, Double, PlayMode)?) {
