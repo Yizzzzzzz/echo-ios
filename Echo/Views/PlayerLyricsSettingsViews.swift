@@ -161,12 +161,12 @@ struct LyricsSettingsView: View {
                     }
                 }
                 .onChange(of: preferredSourceRaw) { _, _ in
-                    player.reloadLyrics()
+                    player.reloadLyrics(forceRefresh: false)
                 }
                 Toggle("优先逐字歌词", isOn: $player.preferWordLyrics)
                 Toggle("过滤作词 / 作曲等制作人员行", isOn: $filterLyricCredits)
                     .onChange(of: filterLyricCredits) { _, _ in
-                        player.reloadLyrics()
+                        player.reloadLyrics(forceRefresh: false)
                     }
                 Picker("默认显示模式", selection: $displayModeRaw) {
                     ForEach(LyricDisplayMode.allCases) { mode in

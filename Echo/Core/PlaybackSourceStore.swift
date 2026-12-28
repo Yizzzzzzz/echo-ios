@@ -245,7 +245,7 @@ enum CanonicalSongIdentity {
 
 extension Song {
     func pinKey() -> String? {
-        guard platform != .bilibili else { return nil }
+        guard platform != .bilibili && platform != .ximalaya else { return nil }
         let idTrimmed = platformId.trimmingCharacters(in: .whitespacesAndNewlines)
         if !idTrimmed.isEmpty {
             return "\(platform.rawValue):\(idTrimmed)"
@@ -369,7 +369,7 @@ final class PlaybackSourceStore: @unchecked Sendable {
     }
 
     func readEntry(for song: Song, now: Date = Date()) -> SourcePinEntry? {
-        guard song.platform != .bilibili else { return nil }
+        guard song.platform != .bilibili && song.platform != .ximalaya else { return nil }
         let result: SourcePinEntry? = lock.withLock {
             let primary = song.pinKey()
             let canonical = song.canonicalBaseKey()
@@ -421,7 +421,8 @@ final class PlaybackSourceStore: @unchecked Sendable {
         isEpochCurrent: Bool = true,
         now: Date = Date()
     ) -> Bool {
-        guard !isListenTogetherActive, isEpochCurrent, source.isPinnable, song.platform != .bilibili else {
+        guard !isListenTogetherActive, isEpochCurrent, source.isPinnable,
+              song.platform != .bilibili && song.platform != .ximalaya else {
             return false
         }
         let primary = song.pinKey()

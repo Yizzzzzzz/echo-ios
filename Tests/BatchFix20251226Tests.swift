@@ -47,7 +47,7 @@ final class BatchFix20251226Tests: XCTestCase {
     }
 
     func testAppVersionFallbackMatchesMarketingVersion() {
-        XCTAssertEqual(AppVersionInfo.fallbackVersion, "1.0.0")
+        XCTAssertEqual(AppVersionInfo.fallbackVersion, "1.0.1")
     }
 
     // MARK: - Item 6: UIKit Menu Open Freeze, Pending Cache & Open-Time Song Binding
@@ -439,6 +439,7 @@ final class BatchFix20251226Tests: XCTestCase {
         XCTAssertTrue(Resolver.supportsDirectPlayback(for: .netease))
         XCTAssertTrue(Resolver.supportsDirectPlayback(for: .kugou))
         XCTAssertTrue(Resolver.supportsDirectPlayback(for: .bilibili))
+        XCTAssertTrue(Resolver.supportsDirectPlayback(for: .ximalaya))
         XCTAssertFalse(Resolver.supportsDirectPlayback(for: .qq))
         XCTAssertFalse(Resolver.supportsDirectPlayback(for: .kuwo))
         XCTAssertFalse(Resolver.supportsDirectPlayback(for: .migu))

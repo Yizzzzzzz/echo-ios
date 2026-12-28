@@ -22,7 +22,7 @@ enum SongShareHelper {
                 return URL(string: "https://www.bilibili.com/video/av\(aid)\(suffix)")
             }
             return nil
-        case .qq, .kugou, .kuwo, .migu:
+        case .qq, .kugou, .kuwo, .migu, .ximalaya:
             // 安卓 SongShareHelp.kt 仅对网易云 / B站 / YouTube 拼公开链接，其余平台不编造 URL
             return nil
         }

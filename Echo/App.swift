@@ -18,6 +18,7 @@ struct EchoApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @State private var didRunAutoUpdateCheck = false
     @State private var didRunStartupSourceBootstrap = false
+    @State private var sourceRetryScheduled = false
     @State private var availableUpdate: UpdateReleaseInfo?
 
     private var currentCoverURL: URL? {
@@ -53,19 +54,19 @@ struct EchoApp: App {
                 if !safeModeManager.shouldEnterSafeMode {
                     safeModeManager.markLaunchHealthy()
                     LogStore.shared.log("Echo 启动完成", level: .info, category: "App")
-                    if !didRunStartupSourceBootstrap {
-                        didRunStartupSourceBootstrap = true
-                        Task(priority: .utility) {
-                            await LxScriptStore.shared.ensureDefaultSources()
-                            await LxProbeCoordinator.shared.probeOnStartupIfNeeded()
-                        }
-                    }
+                    startSourcesIfNeeded()
                     runAutoUpdateCheckIfNeeded()
                     CloudSyncAutoSync.shared.syncIfConfigured(library: libraryStore)
                 }
                 coverColor.update(coverURL: currentCoverURL)
                 themeManager.coverPalette = coverColor.palette
                 prewarmPlayerBackdrop(for: currentCoverURL)
+            }
+            .onChange(of: safeModeManager.shouldEnterSafeMode) { _, inSafeMode in
+                if !inSafeMode { startSourcesIfNeeded() }
+            }
+            .onReceive(NetworkPathObserver.shared.$isConnected.removeDuplicates().dropFirst()) { connected in
+                if connected { retrySourcesIfNeeded(.networkRecovered) }
             }
             .onChange(of: currentCoverURL) { _, newURL in
                 coverColor.update(coverURL: newURL)
@@ -87,6 +88,7 @@ struct EchoApp: App {
                     prewarmPlayerBackdrop(for: currentCoverURL)
                     themeManager.applyColorSchemePreference()
                     if !safeModeManager.shouldEnterSafeMode {
+                        if NetworkPathObserver.shared.isConnected { retrySourcesIfNeeded(.foreground) }
                         CloudSyncAutoSync.shared.syncIfConfigured(library: libraryStore)
                     }
                 }
@@ -128,6 +130,31 @@ struct EchoApp: App {
             } message: { info in
                 Text("v\(info.version)\n\(info.notes)")
             }
+        }
+    }
+
+    private func startSourcesIfNeeded() {
+        guard !didRunStartupSourceBootstrap, !safeModeManager.shouldEnterSafeMode else { return }
+        didRunStartupSourceBootstrap = true
+        Task(priority: .utility) { @MainActor in
+            await LxScriptStore.shared.ensureDefaultSources(trigger: .startup)
+            await LxProbeCoordinator.shared.probeOnStartupIfNeeded()
+        }
+    }
+
+    private func retrySourcesIfNeeded(_ trigger: LxScriptStore.SeedTrigger) {
+        guard didRunStartupSourceBootstrap, !safeModeManager.shouldEnterSafeMode,
+              !sourceRetryScheduled else { return }
+        let store = LxScriptStore.shared
+        guard store.hasPendingDefaultSources, store.automaticRetryDelay != nil else { return }
+        sourceRetryScheduled = true
+        Task(priority: .utility) { @MainActor in
+            let ready = await store.waitForAutomaticRetry()
+            sourceRetryScheduled = false
+            guard ready, !safeModeManager.shouldEnterSafeMode,
+                  NetworkPathObserver.shared.isConnected else { return }
+            await store.ensureDefaultSources(trigger: trigger)
+            await LxProbeCoordinator.shared.probeOnStartupIfNeeded()
         }
     }
 

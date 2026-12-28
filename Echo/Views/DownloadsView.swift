@@ -7,11 +7,16 @@ struct DownloadsView: View {
     @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var theme: ThemeManager
+    private enum DeleteTarget: Equatable {
+        case single(id: String, title: String)
+        case batch(ids: Set<String>)
+        case allCompleted(ids: Set<String>)
+    }
+
     @State private var query = ""
-    @State private var clearing = false
     @State private var isSelecting = false
     @State private var selectedIds: Set<String> = []
-    @State private var confirmingBatchDelete = false
+    @State private var deleteConfirmation = DestructiveConfirmationState<DeleteTarget>()
 
     private var filteredDownloaded: [DownloadItem] {
         let all = downloads.downloadedItems
@@ -94,9 +99,10 @@ struct DownloadsView: View {
                         SongRowView(song: item.song, isCurrent: player.currentSong?.id == item.song.id, actions: SongRowActions.playback(item.song, player: player, selection: playSelection)) {
                             playSelection(player, song: item.song, in: songs)
                         }
-                        .swipeActions {
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button("删除", role: .destructive) {
-                                downloads.deleteDownloaded(songId: item.id)
+                                let title = library.displaySong(item.song).title
+                                deleteConfirmation.request(.single(id: item.id, title: title))
                             }
                         }
                     }
@@ -126,7 +132,7 @@ struct DownloadsView: View {
                         }
                     }
                     Button("删除(\(visibleSelectedIds.count))", role: .destructive) {
-                        confirmingBatchDelete = true
+                        deleteConfirmation.request(.batch(ids: visibleSelectedIds))
                     }
                     .disabled(visibleSelectedIds.isEmpty)
                 }
@@ -148,7 +154,7 @@ struct DownloadsView: View {
                                 Label("多选删除", systemImage: "checkmark.circle")
                             }
                             Button(role: .destructive) {
-                                clearing = true
+                                deleteConfirmation.request(.allCompleted(ids: Set(downloads.downloadedItems.map(\.id))))
                             } label: {
                                 Label("删除已完成", systemImage: "trash")
                             }
@@ -160,16 +166,39 @@ struct DownloadsView: View {
                 }
             }
         }
-        .confirmationDialog("删除全部已完成下载？", isPresented: $clearing) {
-            Button("删除已完成", role: .destructive) { downloads.clearAllDownloaded() }
-        }
-        .confirmationDialog("删除选中的 \(visibleSelectedIds.count) 首已下载歌曲？", isPresented: $confirmingBatchDelete) {
-            Button("删除选中", role: .destructive) {
-                for id in visibleSelectedIds {
+        .echoDestructiveConfirmation($deleteConfirmation) { target in
+            switch target {
+            case .single(_, let title):
+                return DestructiveConfirmationSpec(
+                    title: "删除已下载歌曲「\(title)」？",
+                    message: "将删除本地已下载的音频文件，删除后需重新下载才能离线播放。",
+                    confirmTitle: "删除已下载文件"
+                )
+            case .batch(let ids):
+                return DestructiveConfirmationSpec(
+                    title: "删除选中的 \(ids.count) 首已下载歌曲？",
+                    message: "将删除所选歌曲的本地音频文件，删除后无法离线播放。",
+                    confirmTitle: "删除选中"
+                )
+            case .allCompleted(let ids):
+                return DestructiveConfirmationSpec(
+                    title: "删除全部已完成下载？",
+                    message: "将删除全部 \(ids.count) 首已下载的本地音频文件，删除后无法离线播放。",
+                    confirmTitle: "删除全部已完成"
+                )
+            }
+        } onConfirm: { target in
+            switch target {
+            case .single(let id, _):
+                downloads.deleteDownloaded(songId: id)
+            case .batch(let ids):
+                for id in ids {
                     downloads.deleteDownloaded(songId: id)
                 }
                 selectedIds.removeAll()
                 isSelecting = false
+            case .allCompleted(let ids):
+                downloads.clearDownloaded(ids: ids)
             }
         }
     }

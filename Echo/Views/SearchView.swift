@@ -10,7 +10,7 @@ enum SearchCategory: String, CaseIterable, Identifiable {
 
     func label(for platform: Platform) -> String {
         switch self {
-        case .song: return "歌曲"
+        case .song: return platform == .ximalaya ? "声音" : "歌曲"
         case .playlist: return "歌单"
         case .video: return "视频"
         case .creator: return platform == .bilibili ? "UP主" : "歌手"
@@ -30,7 +30,7 @@ enum SearchCategory: String, CaseIterable, Identifiable {
         switch platform {
         case .netease: return [.song, .playlist, .creator]
         case .bilibili: return [.video, .creator]
-        case .kugou, .kuwo, .migu, .qq: return [.song]
+        case .kugou, .kuwo, .migu, .qq, .ximalaya: return [.song]
         }
     }
 }
@@ -68,6 +68,7 @@ struct SearchView: View {
     @State private var confirmingClearHistory = false
     @State private var linkDestination: SearchLinkDestination?
     @State private var linkNotice: String?
+    @State private var ximalayaAlbumSeed: Song?
 
     private let searchClient = SearchClient()
 
@@ -251,7 +252,18 @@ struct SearchView: View {
                 .background { blankTapTarget }
             }
             .scrollDismissesKeyboard(.immediately)
+            .sheet(item: $ximalayaAlbumSeed) { seed in
+                XimalayaAlbumView(seed: seed)
+            }
         }
+    }
+
+    private func searchRowActions(for song: Song) -> SongRowActions {
+        var actions = SongRowActions.playback(song, player: player, selection: playSelection)
+        if song.platform == .ximalaya {
+            actions.onViewAlbum = { ximalayaAlbumSeed = song }
+        }
+        return actions
     }
 
     private func clearResults() {
@@ -296,7 +308,7 @@ struct SearchView: View {
                 if !results.isEmpty {
                     VStack(spacing: 0) {
                         ForEach(Array(results.enumerated()), id: \.element.id) { index, song in
-                            SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions.playback(song, player: player, selection: playSelection)) {
+                            SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: searchRowActions(for: song)) {
                                 playSelection(player, song: song, in: results)
                             }
                             .padding(.horizontal, 14)

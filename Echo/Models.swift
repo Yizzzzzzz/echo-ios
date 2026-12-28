@@ -1,7 +1,7 @@
 import Foundation
 
 enum Platform: String, CaseIterable, Codable, Identifiable {
-    case kugou, kuwo, netease, bilibili, migu, qq
+    case kugou, kuwo, netease, bilibili, migu, qq, ximalaya
     var id: String { rawValue }
     var displayName: String {
         switch self {
@@ -11,10 +11,11 @@ enum Platform: String, CaseIterable, Codable, Identifiable {
         case .bilibili: return "哔哩哔哩"
         case .migu: return "咪咕"
         case .qq: return "QQ音乐"
+        case .ximalaya: return "喜马拉雅"
         }
     }
     /// Android search order: 酷狗/酷我/网易云/哔哩哔哩/咪咕, others after.
-    static let searchOrder: [Platform] = [.kugou, .kuwo, .netease, .bilibili, .migu, .qq]
+    static let searchOrder: [Platform] = [.kugou, .kuwo, .netease, .bilibili, .migu, .qq, .ximalaya]
 
     /// Platform source code matching LX scripts & Android PlaybackSources.kt.
     var sourceCode: String {
@@ -25,6 +26,7 @@ enum Platform: String, CaseIterable, Codable, Identifiable {
         case .bilibili: return "bilibili"
         case .migu: return "mg"
         case .qq: return "tx"
+        case .ximalaya: return "xm"
         }
     }
 
@@ -36,6 +38,7 @@ enum Platform: String, CaseIterable, Codable, Identifiable {
         case "bilibili", "bili": return .bilibili
         case "mg", "migu": return .migu
         case "tx", "qq": return .qq
+        case "xm", "ximalaya": return .ximalaya
         default: return nil
         }
     }

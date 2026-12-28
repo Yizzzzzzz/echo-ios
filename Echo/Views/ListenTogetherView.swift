@@ -92,6 +92,13 @@ struct ListenTogetherView: View {
         manager.serverPreset == .custom
     }
 
+    private struct LeaveCloudRoomTarget: Equatable {
+        let roomId: String
+        let isHost: Bool
+    }
+
+    @State private var leaveCloudRoomConfirmation = DestructiveConfirmationState<LeaveCloudRoomTarget>()
+
     var body: some View {
         VStack(spacing: 0) {
             Picker("一起听模式", selection: $selectedTab) {
@@ -152,6 +159,17 @@ struct ListenTogetherView: View {
             if phase != .idle {
                 selectedTab = .lan
             }
+        }
+        .echoDestructiveConfirmation($leaveCloudRoomConfirmation) { target in
+            DestructiveConfirmationSpec(
+                title: target.isHost ? "退出云端一起听房间？" : "离开云端一起听房间？",
+                message: target.isHost
+                    ? "将断开与云端房间 \(target.roomId) 的连接，停止向其他成员同步播放进度。"
+                    : "将离开云端房间 \(target.roomId) 并恢复为本机独立播放。",
+                confirmTitle: "退出房间"
+            )
+        } onConfirm: { _ in
+            Task { await manager.leaveRoom() }
         }
     }
 
@@ -476,7 +494,9 @@ struct ListenTogetherView: View {
                 .disabled(manager.isBusy)
 
                 Button(role: .destructive) {
-                    Task { await manager.leaveRoom() }
+                    leaveCloudRoomConfirmation.request(
+                        LeaveCloudRoomTarget(roomId: state.roomId, isHost: manager.isHost)
+                    )
                 } label: {
                     Label("退出房间", systemImage: "rectangle.portrait.and.arrow.right")
                         .font(.subheadline.weight(.semibold))

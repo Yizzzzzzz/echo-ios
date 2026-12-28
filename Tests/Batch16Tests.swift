@@ -395,7 +395,7 @@ final class Batch16Tests: XCTestCase {
     func testCachedLyricsUseProductionRankingAndHonorManualWordSource() async throws {
         let song = makeSong()
         let cache = LyricsCache()
-        let client = LyricsClient(cache: cache)
+        let client = LyricsClient(cache: cache, finalCache: nil)
         let word = LyricsClient.parseQRC("[1000,500]词(1000,500)")
         let plain = LyricsClient.lineLyrics("[00:01.00]原文")
         func store(_ key: LyricOffsetSourceKey, _ lines: [LyricLine]) {

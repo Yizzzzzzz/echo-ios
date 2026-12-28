@@ -199,6 +199,9 @@ struct FullPlayerView: View {
     @State private var selectLinesRequest = 0
     @State private var lyricsSelectingLines = false
     @State private var playModeMenuCloseTask: Task<Void, Never>?
+    @State private var playModeToast = PlayModeToastTracker()
+    @State private var playModeToastDismissTask: Task<Void, Never>?
+    @Namespace private var playModeSelectionNamespace
     @State private var showArtworkPreview = false
     @State private var editing: Song?
     @State private var addingToPlaylist: Song?
@@ -587,7 +590,8 @@ struct FullPlayerView: View {
                 return
             }
             guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.14)) {
+            let policy = PlayModeAnimationPolicy(reduceMotion: reduceMotion)
+            withAnimation(policy.popupCloseAnimation) {
                 _ = playModePopup.autoClose(for: generation)
             }
         }
@@ -597,7 +601,8 @@ struct FullPlayerView: View {
         playModeMenuCloseTask?.cancel()
         playModeMenuCloseTask = nil
         guard playModePopup.isPresented else { return }
-        withAnimation(.easeOut(duration: 0.14)) {
+        let policy = PlayModeAnimationPolicy(reduceMotion: reduceMotion)
+        withAnimation(policy.popupCloseAnimation) {
             playModePopup.close()
         }
     }
@@ -609,8 +614,9 @@ struct FullPlayerView: View {
         if playModePopup.isPresented {
             outcome = playModePopup.tapButton()
         } else {
+            let policy = PlayModeAnimationPolicy(reduceMotion: reduceMotion)
             var opened: (shouldCycle: Bool, generation: UInt64) = (false, 0)
-            withAnimation(.easeOut(duration: 0.18)) {
+            withAnimation(policy.popupOpenAnimation) {
                 opened = playModePopup.tapButton()
             }
             outcome = opened
@@ -626,6 +632,28 @@ struct FullPlayerView: View {
         if player.playMode != mode { player.playMode = mode }
         let generation = playModePopup.tapItem()
         schedulePlayModeMenuAutoClose(generation: generation)
+    }
+
+    private func handleCommittedPlayModeChange(from oldValue: PlayMode, to newValue: PlayMode) {
+        let policy = PlayModeAnimationPolicy(reduceMotion: reduceMotion)
+        var committedGeneration: UInt64?
+        withAnimation(policy.toastAppearAnimation) {
+            committedGeneration = playModeToast.didCommitModeChange(from: oldValue, to: newValue)
+        }
+        guard let generation = committedGeneration else { return }
+        playModeToastDismissTask?.cancel()
+        playModeToastDismissTask = Task { @MainActor in
+            do {
+                try await Task.sleep(nanoseconds: PlayModeAnimationPolicy.toastDurationNanoseconds)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            let dismissPolicy = PlayModeAnimationPolicy(reduceMotion: reduceMotion)
+            withAnimation(dismissPolicy.toastDismissAnimation) {
+                _ = playModeToast.autoDismiss(for: generation)
+            }
+        }
     }
 
     // GeometryReader 原点是安全区左上角。只有背景和裁剪面向外延伸，控件维持原坐标。
@@ -685,9 +713,14 @@ struct FullPlayerView: View {
                                     .accessibilityLabel("关闭播放模式菜单")
 
                                 if let btnFrame = playModeButtonFrame {
+                                    let policy = PlayModeAnimationPolicy(reduceMotion: reduceMotion)
                                     VStack(alignment: .leading, spacing: 8) {
                                         playModePopupCard
-                                            .transition(.scale(scale: 0.88, anchor: .bottomLeading).combined(with: .opacity))
+                                            .transition(
+                                                policy.usesSpring
+                                                    ? .scale(scale: 0.88, anchor: .bottomLeading).combined(with: .opacity)
+                                                    : .identity
+                                            )
                                         playModeButton(isCompact: isCompact)
                                     }
                                     .padding(.leading, max(12, min(btnFrame.minX, max(12, geometry.size.width - 180))))
@@ -696,6 +729,26 @@ struct FullPlayerView: View {
                             }
                             .frame(width: geometry.size.width, height: geometry.size.height, alignment: .bottomLeading)
                             .zIndex(50)
+                        }
+
+                        if let toastMode = playModeToast.activeMode {
+                            let policy = PlayModeAnimationPolicy(reduceMotion: reduceMotion)
+                            VStack {
+                                PlayModeToastCapsule(mode: toastMode)
+                                    .padding(.top, isCompact ? 50 : 58)
+                                    .transition(
+                                        policy.usesToastMotionOffset
+                                            ? .asymmetric(
+                                                insertion: .move(edge: .top).combined(with: .opacity).combined(with: .scale(scale: 0.92)),
+                                                removal: .opacity.combined(with: .scale(scale: 0.96))
+                                            )
+                                            : .identity
+                                    )
+                                Spacer(minLength: 0)
+                            }
+                            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .top)
+                            .allowsHitTesting(false)
+                            .zIndex(60)
                         }
                     }
                     .frame(width: geometry.size.width, height: geometry.size.height)
@@ -862,6 +915,9 @@ struct FullPlayerView: View {
         .onChange(of: keepScreenOn) { _, newValue in
             UIApplication.shared.isIdleTimerDisabled = newValue
         }
+        .onChange(of: player.playMode, initial: false) { oldValue, newValue in
+            handleCommittedPlayModeChange(from: oldValue, to: newValue)
+        }
         .onDisappear {
             closePreferences()
             immersion.interrupt()
@@ -872,6 +928,9 @@ struct FullPlayerView: View {
             playModeMenuCloseTask?.cancel()
             playModeMenuCloseTask = nil
             playModePopup.close()
+            playModeToastDismissTask?.cancel()
+            playModeToastDismissTask = nil
+            playModeToast.clear()
             if UIApplication.shared.isIdleTimerDisabled {
                 UIApplication.shared.isIdleTimerDisabled = false
             }
@@ -1660,19 +1719,16 @@ struct FullPlayerView: View {
     }
 
     private func playModeButton(isCompact: Bool) -> some View {
-        Button { handlePlayModeButtonTap() } label: {
-            Image(systemName: player.playMode.iconName)
-                .font(.system(size: isCompact ? 18 : 20, weight: .medium))
-                .foregroundStyle(player.playMode == .sequence ? Color.white.opacity(0.88) : Color.white)
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(player.playMode.label)
+        PlayModeControlButton(
+            mode: player.playMode,
+            isCompact: isCompact,
+            action: handlePlayModeButtonTap
+        )
     }
 
     private var playModePopupCard: some View {
         let orderedModes: [PlayMode] = [.shuffle, .sequence, .repeatOne]
+        let policy = PlayModeAnimationPolicy(reduceMotion: reduceMotion)
         return VStack(spacing: 2) {
             ForEach(orderedModes, id: \.self) { mode in
                 let selected = player.playMode == mode
@@ -1695,15 +1751,24 @@ struct FullPlayerView: View {
                     .foregroundStyle(selected ? Color.white : Color.white.opacity(0.82))
                     .padding(.horizontal, 10)
                     .frame(maxWidth: .infinity, minHeight: 38, maxHeight: 38)
-                    .background(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(selected ? Color.white.opacity(0.16) : Color.clear)
-                    )
+                    .background {
+                        if selected {
+                            if policy.usesMatchedGeometrySelection {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(Color.white.opacity(0.16))
+                                    .matchedGeometryEffect(id: "playModeSelection", in: playModeSelectionNamespace)
+                            } else {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(Color.white.opacity(0.16))
+                            }
+                        }
+                    }
                     .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
             }
         }
+        .animation(policy.selectionCapsuleAnimation, value: player.playMode)
         .padding(6)
         .frame(width: 168)
         .playerDarkLiquidGlass(cornerRadius: 14, interactive: false)
@@ -1778,6 +1843,7 @@ struct PlayQueueSheet: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var theme: ThemeManager
+    @State private var clearQueueConfirmation = DestructiveConfirmationState<Int>()
 
     var body: some View {
         NavigationStack {
@@ -1818,12 +1884,21 @@ struct PlayQueueSheet: View {
                 }
                 ToolbarItem(placement: .bottomBar) {
                     Button("清空队列，保留当前歌曲", role: .destructive) {
-                        player.clearQueueKeepingCurrent()
+                        clearQueueConfirmation.request(max(0, player.queue.count - 1))
                     }.disabled(player.queue.count < 2)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("完成") { dismiss() }
                 }
+            }
+            .echoDestructiveConfirmation($clearQueueConfirmation) { removedCount in
+                DestructiveConfirmationSpec(
+                    title: "清空播放队列？",
+                    message: "将移除除当前播放歌曲外的 \(removedCount) 首待播歌曲，队列顺序无法撤销恢复。",
+                    confirmTitle: "清空队列"
+                )
+            } onConfirm: { _ in
+                player.clearQueueKeepingCurrent()
             }
         }
         .echoPresentedSemanticReset()

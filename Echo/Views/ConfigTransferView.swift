@@ -31,6 +31,7 @@ struct ConfigTransferView: View {
     @State private var pendingImportData: Data?
     @State private var importPassword = ""
     @State private var showPasswordPrompt = false
+    @State private var importOverwriteConfirmation = DestructiveConfirmationState<EchoConfigPackage>()
 
     @State private var statusMessage = ""
     @State private var errorMessage = ""
@@ -113,11 +114,25 @@ struct ConfigTransferView: View {
                 pendingImportData = nil
                 importPassword = ""
             }
-            Button("解密并导入") {
-                performImport()
+            Button("解密并继续") {
+                decryptPendingImport()
             }
         } message: {
-            Text("请输入导出此配置文件时设置的密码。")
+            Text("请输入导出此配置文件时设置的密码。解密后将再次确认是否覆盖现有配置。")
+        }
+        .echoDestructiveConfirmation($importOverwriteConfirmation) { pkg in
+            let credCount = pkg.includesCredentials ? (pkg.credentials?.values.filter { !$0.isEmpty }.count ?? 0) : 0
+            let credDetail = credCount > 0
+                ? "以及 \(credCount) 项同步凭据（GitHub PAT / WebDAV 密码）"
+                : "（不含同步凭据）"
+            return DestructiveConfirmationSpec(
+                title: "覆盖当前应用配置？",
+                message: "将导入 \(pkg.settings.count) 项设置\(credDetail)，并直接覆盖当前同名配置项，无法自动撤销。",
+                confirmTitle: "覆盖并导入"
+            )
+        } onConfirm: { pkg in
+            statusMessage = EchoConfigTransferService.applyConfig(pkg)
+            errorMessage = ""
         }
     }
 
@@ -142,15 +157,19 @@ struct ConfigTransferView: View {
         }
     }
 
-    private func performImport() {
+    private func decryptPendingImport() {
         guard let data = pendingImportData else { return }
         errorMessage = ""
         statusMessage = ""
         do {
             let pkg = try ConfigExportCrypto.decrypt(data: data, password: importPassword)
-            statusMessage = EchoConfigTransferService.applyConfig(pkg)
             pendingImportData = nil
             importPassword = ""
+            // 密码 alert 关闭同帧弹 confirmationDialog 可能被 SwiftUI 吞掉，延迟到 alert 退场后呈现。
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                importOverwriteConfirmation.request(pkg)
+            }
         } catch {
             errorMessage = error.localizedDescription
         }

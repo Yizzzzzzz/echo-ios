@@ -11,6 +11,8 @@ extension CredentialPlatform {
             return Color(red: 0x31 / 255.0, green: 0xC2 / 255.0, blue: 0x7C / 255.0)
         case .kugou:
             return Color(red: 0x00 / 255.0, green: 0xA9 / 255.0, blue: 0xFF / 255.0)
+        case .ximalaya:
+            return Color(red: 0xF8 / 255.0, green: 0x64 / 255.0, blue: 0x42 / 255.0)
         }
     }
 }
@@ -54,6 +56,11 @@ struct PlatformIconView: View {
         case .kugou:
             KugouIconShape()
                 .fill(platform.brandColor, style: FillStyle(eoFill: true))
+        case .ximalaya:
+            Image(systemName: platform.systemImage)
+                .resizable()
+                .scaledToFit()
+                .foregroundStyle(platform.brandColor)
         }
     }
 }

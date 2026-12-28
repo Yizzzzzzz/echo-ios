@@ -112,6 +112,9 @@ final class AudioPlayerManager: ObservableObject {
         if let resolverError = error as? ResolverError, resolverError == .previewOnly {
             return (previewOnlyFailureMessage, false)
         }
+        if let xmError = error as? XimalayaError {
+            return (xmError.localizedDescription, false)
+        }
         if isResolutionFailure && !hasCustomSources {
             return (noCustomSourcePrompt, true)
         }
@@ -150,6 +153,7 @@ final class AudioPlayerManager: ObservableObject {
     /// Rate for display interpolation: the renderer always plays at 1x.
     var displayPlaybackRate: Double { (isCastDisplayActive || lanManaged) ? 1.0 : Double(playbackRate) }
     private var attempts = PlaybackAttempts()
+    private var ximalayaDirectRefreshUsed = false
     private var localOnly = false
     private var initiatedByUser = true
     private var activeResourceLoader: CachingResourceLoaderDelegate?
@@ -946,8 +950,8 @@ final class AudioPlayerManager: ObservableObject {
             showPlayerToast(SourceSwitchOutcome.unsupported(reason: "本地音乐不支持切换在线音源").toastMessage)
             return
         }
-        if song.platform == .bilibili {
-            showPlayerToast(SourceSwitchOutcome.unsupported(reason: "哔哩哔哩音频仅支持原平台直链").toastMessage)
+        if song.platform == .bilibili || song.platform == .ximalaya {
+            showPlayerToast(SourceSwitchOutcome.unsupported(reason: "\(song.platform.displayName)音频仅支持原平台直链").toastMessage)
             return
         }
         if source == .direct && !Resolver.supportsDirectPlayback(for: song.platform) {
@@ -1405,6 +1409,7 @@ final class AudioPlayerManager: ObservableObject {
         itemObservations.removeAll()
         playingAudio = nil
         attempts = PlaybackAttempts()
+        ximalayaDirectRefreshUsed = false
         localOnly = false
         activeResourceLoader?.cancel()
         activeResourceLoader = nil
@@ -1563,6 +1568,7 @@ final class AudioPlayerManager: ObservableObject {
 
         initiatedByUser = userInitiated
         attempts = PlaybackAttempts(scriptCount: LxScriptStore.shared.scripts.count)
+        ximalayaDirectRefreshUsed = false
         if position > 0 { pendingPosition = position }
         if !preserveLyrics { ListenTogetherCoordinator.shared.publish("SET_TRACK") }
         if let first = roomLinks.first {
@@ -1787,6 +1793,7 @@ final class AudioPlayerManager: ObservableObject {
         }
         if failed.sourceName == "房间共享音频" {
             attempts = PlaybackAttempts(scriptCount: LxScriptStore.shared.scripts.count)
+            ximalayaDirectRefreshUsed = false
             loadAudio(song, download: downloadStore?.localFileURL(for: song.id),
                       local: localMusicStore?.localFileURL(for: song), useCache: true, bypassNegativeCache: true)
             return
@@ -1795,8 +1802,17 @@ final class AudioPlayerManager: ObservableObject {
            requestEpoch.isCurrent(itemPlaybackEpoch), !ListenTogetherCoordinator.shared.isInAnyRoom {
             PlaybackSourceStore.shared.recordPinFailure(for: song, failedSource: pin)
         }
+        // 喜马拉雅直链过期（长暂停后主备链均失效）允许一次受限刷新：
+        // 清空尝试记录重新解析直链，pendingPosition 已保留播放位置，不无限重试。
+        if song.platform == .ximalaya, !failed.url.isFileURL, !localOnly,
+           !ximalayaDirectRefreshUsed, !ListenTogetherCoordinator.shared.isInAnyRoom {
+            ximalayaDirectRefreshUsed = true
+            attempts = PlaybackAttempts(scriptCount: LxScriptStore.shared.scripts.count)
+            loadAudio(song, bypassNegativeCache: true)
+            return
+        }
         if localOnly || attempts.exhausted || (!failed.url.isFileURL &&
-                    (song.platform == .bilibili || (!ListenTogetherCoordinator.shared.isInAnyRoom && FixedAudioSourceStore.source(for: song) == .direct))) {
+                    (song.platform == .bilibili || song.platform == .ximalaya || (!ListenTogetherCoordinator.shared.isInAnyRoom && FixedAudioSourceStore.source(for: song) == .direct))) {
             let terminalError: Error? = sawPreviewRejection ? ResolverError.previewOnly : error
             fail(terminalError, stage: .item)
         } else {
@@ -1846,6 +1862,7 @@ final class AudioPlayerManager: ObservableObject {
         loadTask = nil
         playingAudio = nil
         attempts = PlaybackAttempts()
+        ximalayaDirectRefreshUsed = false
         localOnly = false
         activeResourceLoader?.cancel()
         activeResourceLoader = nil
@@ -1878,7 +1895,8 @@ final class AudioPlayerManager: ObservableObject {
         } else {
             errorMessage = decision.errorMessage
             let isPreviewOnly = (effectiveError as? ResolverError) == .previewOnly
-            if (decision.shouldPromptImportSource || isPreviewOnly) && initiatedByUser {
+            let isXimalayaError = effectiveError is XimalayaError
+            if (decision.shouldPromptImportSource || isPreviewOnly || isXimalayaError) && initiatedByUser {
                 playbackAlertMessage = decision.errorMessage
             }
         }
@@ -1938,7 +1956,8 @@ final class AudioPlayerManager: ObservableObject {
     func reloadLyrics(
         sourceOverride: LyricSourcePreference? = nil,
         forSongID expectedSongID: String? = nil,
-        userInitiated: Bool = false
+        userInitiated: Bool = false,
+        forceRefresh: Bool = true
     ) {
         guard let song = currentSong else { return }
         if let expectedSongID, song.id != expectedSongID {
@@ -1951,7 +1970,7 @@ final class AudioPlayerManager: ObservableObject {
         fetchLyrics(
             for: song,
             sourceOverride: sourceOverride,
-            forceRefresh: true,
+            forceRefresh: forceRefresh,
             notifyResult: userInitiated
         )
     }
@@ -2030,99 +2049,52 @@ final class AudioPlayerManager: ObservableObject {
         lyricSourceLabel = ""
         let epoch = requestEpoch.current
         let downloadedAudio = song.isBiliSubtitleEligible ? downloadedFileURL(for: song.id) : nil
+        let display: LyricsClient.LinePreview = { [weak self] result in
+            guard !Task.isCancelled, let self, self.requestEpoch.isCurrent(epoch),
+                  self.currentSong?.id == song.id else { return }
+            let lines = result.sourceKey == .bilibili ? result.lines : LyricsClient.filterCreditLines(result.lines)
+            let status = LyricSourceStatus.resolved(
+                preferred: effectivePreferred, isManualOverride: isManualOverride,
+                actualSourceKey: result.sourceKey, actualSourceLabel: result.sourceLabel, lines: lines
+            )
+            // An unsuccessful word search returns the same preview. Don't restart local alignment.
+            guard self.lyricSourceStatus != status || self.originalLyrics != lines else { return }
+            self.originalLyrics = lines
+            self.lyricSourceKey = result.sourceKey
+            self.lyricSourceStatus = status
+            self.lyricSourceLabel = status.actualHitDisplay
+            let live = self.livePlaybackTime()
+            if live != self.currentTime { self.currentTime = live }
+            self.sampleLyrics()
+        }
         lyricsTask = Task { [weak self, lyricsClient, preferWordLyrics, epochTracker = requestEpoch] in
+            let result: LyricFetchResult
             do {
-                let result = try await lyricsClient.fetchLyrics(
+                result = try await lyricsClient.fetchLyrics(
                     song,
                     preferWords: preferWordLyrics,
                     sourceOverride: sourceOverride,
                     forceRefresh: forceRefresh,
                     selection: selection,
                     downloadedAudio: downloadedAudio,
-                    isCurrent: { epochTracker.isCurrent(epoch) }
+                    isCurrent: { epochTracker.isCurrent(epoch) },
+                    onLineLyrics: display
                 )
-                guard !Task.isCancelled, let self,
-                      self.requestEpoch.isCurrent(epoch),
-                      self.currentSong?.id == song.id else { return }
-                let status: LyricSourceStatus
-                if !result.lines.isEmpty || selection.manual != nil {
-                    let filtered = result.sourceKey == .bilibili ? result.lines : LyricsClient.filterCreditLines(result.lines)
-                    self.originalLyrics = filtered
-                    self.lyricSourceKey = result.sourceKey
-                    status = LyricSourceStatus.resolved(
-                        preferred: effectivePreferred,
-                        isManualOverride: isManualOverride,
-                        actualSourceKey: result.sourceKey,
-                        actualSourceLabel: result.sourceLabel,
-                        lines: filtered
-                    )
-                } else if let embedded, !embedded.isEmpty {
-                    let filtered = LyricsClient.filterCreditLines(LocalMusicStore.parseEmbeddedLyrics(embedded))
-                    self.originalLyrics = filtered
-                    self.lyricSourceKey = nil
-                    status = LyricSourceStatus.resolved(
-                        preferred: effectivePreferred,
-                        isManualOverride: isManualOverride,
-                        actualSourceKey: nil,
-                        actualSourceLabel: "内嵌歌词",
-                        lines: filtered
-                    )
-                } else {
-                    self.originalLyrics = []
-                    self.lyricSourceKey = nil
-                    status = LyricSourceStatus.resolved(
-                        preferred: effectivePreferred,
-                        isManualOverride: isManualOverride,
-                        actualSourceKey: nil,
-                        actualSourceLabel: "无歌词",
-                        lines: []
-                    )
-                }
-                self.lyricSourceStatus = status
-                self.lyricSourceLabel = status.actualHitDisplay
-                let live = self.livePlaybackTime()
-                if live != self.currentTime { self.currentTime = live }
-                self.sampleLyrics()
-                if notifyResult {
-                    self.showPlayerToast(status.manualSwitchToastMessage())
-                }
+            } catch is CancellationError {
+                return
             } catch {
-                if Task.isCancelled { return }
-                guard let self, self.requestEpoch.isCurrent(epoch), self.currentSong?.id == song.id else { return }
-                let status: LyricSourceStatus
-                if let embedded, !embedded.isEmpty {
-                    let filtered = LyricsClient.filterCreditLines(LocalMusicStore.parseEmbeddedLyrics(embedded))
-                    self.originalLyrics = filtered
-                    self.lyricSourceKey = nil
-                    status = LyricSourceStatus.resolved(
-                        preferred: effectivePreferred,
-                        isManualOverride: isManualOverride,
-                        actualSourceKey: nil,
-                        actualSourceLabel: "内嵌歌词",
-                        lines: filtered
-                    )
-                    self.lyricSourceStatus = status
-                    self.lyricSourceLabel = status.actualHitDisplay
-                    let live = self.livePlaybackTime()
-                    if live != self.currentTime { self.currentTime = live }
-                    self.sampleLyrics()
-                } else {
-                    self.originalLyrics = []
-                    self.lyricSourceKey = nil
-                    status = LyricSourceStatus.resolved(
-                        preferred: effectivePreferred,
-                        isManualOverride: isManualOverride,
-                        actualSourceKey: nil,
-                        actualSourceLabel: "无歌词",
-                        lines: []
-                    )
-                    self.lyricSourceStatus = status
-                    self.lyricSourceLabel = status.actualHitDisplay
-                    self.currentLyricIndex = nil
-                }
-                if notifyResult {
-                    self.showPlayerToast(status.manualSwitchToastMessage())
-                }
+                result = LyricFetchResult(lines: [], sourceKey: nil, sourceLabel: "无歌词")
+            }
+            guard !Task.isCancelled, let self, self.requestEpoch.isCurrent(epoch),
+                  self.currentSong?.id == song.id else { return }
+            if result.lines.isEmpty, selection.manual == nil, let embedded, !embedded.isEmpty {
+                display(LyricFetchResult(lines: LocalMusicStore.parseEmbeddedLyrics(embedded),
+                                         sourceKey: nil, sourceLabel: "内嵌歌词"))
+            } else {
+                display(result)
+            }
+            if notifyResult {
+                self.showPlayerToast(self.lyricSourceStatus.manualSwitchToastMessage())
             }
         }
     }

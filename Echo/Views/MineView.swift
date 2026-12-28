@@ -51,8 +51,15 @@ struct MineView: View {
     @State private var localSearchQuery = ""
     @State private var favSubTab = "歌单"
     @State private var neteaseSubTab = "歌单"
+    private struct PendingPlaylistDelete: Equatable {
+        let id: UUID
+        let name: String
+        let songCount: Int
+    }
+
     @State private var creating = false
     @State private var newPlaylistName = ""
+    @State private var deletePlaylistConfirmation = DestructiveConfirmationState<PendingPlaylistDelete>()
     @State private var selectingPlatform = false
     @State private var biliFolders: [BiliFavFolder] = []
     @State private var biliLoading = false
@@ -93,6 +100,7 @@ struct MineView: View {
         case .netease: return "网易云"
         case .bilibili: return "哔哩哔哩"
         case .kugou: return "酷狗"
+        case .ximalaya: return "喜马拉雅"
         }
     }
 
@@ -128,6 +136,9 @@ struct MineView: View {
             case .kugou:
                 platformNick = kugouNickname.trimmingCharacters(in: .whitespacesAndNewlines)
                 platformAvatarURL = PlatformCookieUtils.normalizeImageURL(kugouAvatar)
+            case .ximalaya:
+                platformNick = PlatformProfileStorage.nickname(for: .ximalaya) ?? ""
+                platformAvatarURL = PlatformProfileStorage.avatarURL(for: .ximalaya)
             }
             let cleanPlatformNick = PlatformProfileStorage.isPlaceholderNickname(platformNick) ? "" : platformNick
             let fallbackTrimmed = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -257,6 +268,15 @@ struct MineView: View {
                 Button("取消", role: .cancel) {}
                 Button("创建") { library.createPlaylist(name: newPlaylistName) }
                     .disabled(newPlaylistName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .echoDestructiveConfirmation($deletePlaylistConfirmation) { target in
+                DestructiveConfirmationSpec(
+                    title: "删除歌单「\(target.name)」？",
+                    message: "将删除该歌单及其内的 \(target.songCount) 首歌曲编排，删除后可在「已删除歌单」中尝试恢复。",
+                    confirmTitle: "删除歌单"
+                )
+            } onConfirm: { target in
+                library.deletePlaylist(id: target.id)
             }
             .sheet(isPresented: $showSettings) {
                 NavigationStack {
@@ -967,7 +987,9 @@ struct MineView: View {
                     Label("打开歌单", systemImage: "music.note.list")
                 }
                 Button(role: .destructive) {
-                    library.deletePlaylist(id: list.id)
+                    deletePlaylistConfirmation.request(
+                        PendingPlaylistDelete(id: list.id, name: list.name, songCount: list.songs.count)
+                    )
                 } label: {
                     Label("删除歌单", systemImage: "trash")
                 }

@@ -1,5 +1,97 @@
+import Photos
 import SwiftUI
 import UIKit
+
+/// 同机扫码存图提示与二维码导出辅助（四平台共用）
+enum QrAlbumScanHelper {
+    static func appDisplayName(
+        for platform: CredentialPlatform,
+        qqChannel: QqMusicLoginChannel = .qq
+    ) -> String {
+        switch platform {
+        case .netease: return "网易云音乐 App"
+        case .qq: return qqChannel == .qq ? "手机 QQ" : "微信"
+        case .kugou: return "酷狗音乐 App"
+        case .bilibili: return "哔哩哔哩 App"
+        case .ximalaya: return "喜马拉雅 App"
+        }
+    }
+
+    static func sameDeviceHint(
+        for platform: CredentialPlatform,
+        qqChannel: QqMusicLoginChannel = .qq
+    ) -> String {
+        "同机扫码：保存二维码到相册后，打开\(appDisplayName(for: platform, qqChannel: qqChannel))「扫一扫 → 相册」识别登录"
+    }
+
+    static func savedNotice(
+        for platform: CredentialPlatform,
+        qqChannel: QqMusicLoginChannel = .qq
+    ) -> String {
+        "已保存到相册，请打开\(appDisplayName(for: platform, qqChannel: qqChannel))「扫一扫 → 相册」识别二维码"
+    }
+
+    /// 添加白色静区并放大至清晰分辨率，确保各平台 App 扫相册稳定识别。
+    static func exportableImage(from qrImage: UIImage) -> UIImage {
+        let canvasSide: CGFloat = 600
+        let padding: CGFloat = 48
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: canvasSide, height: canvasSide))
+        return renderer.image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: canvasSide, height: canvasSide))
+            ctx.cgContext.interpolationQuality = .none
+            let drawRect = CGRect(
+                x: padding,
+                y: padding,
+                width: canvasSide - padding * 2,
+                height: canvasSide - padding * 2
+            )
+            qrImage.draw(in: drawRect)
+        }
+    }
+}
+
+enum QrPhotoSaveResult: Equatable, Sendable {
+    case saved(String)
+    case permissionDenied(String)
+    case failed(String)
+
+    var message: String {
+        switch self {
+        case .saved(let text), .permissionDenied(let text), .failed(let text):
+            return text
+        }
+    }
+
+    var isError: Bool {
+        switch self {
+        case .saved: return false
+        case .permissionDenied, .failed: return true
+        }
+    }
+}
+
+enum QrPhotoSaver {
+    static func saveToAlbum(
+        _ qrImage: UIImage,
+        platform: CredentialPlatform,
+        qqChannel: QqMusicLoginChannel = .qq
+    ) async -> QrPhotoSaveResult {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else {
+            return .permissionDenied("未获得相册写入权限，请在系统「设置 → 隐私与安全性 → 照片」开启写入权限后重试。")
+        }
+        let imageToSave = QrAlbumScanHelper.exportableImage(from: qrImage)
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.creationRequestForAsset(from: imageToSave)
+            }
+            return .saved(QrAlbumScanHelper.savedNotice(for: platform, qqChannel: qqChannel))
+        } catch {
+            return .failed("保存失败：\(error.localizedDescription)")
+        }
+    }
+}
 
 /// 通用三平台扫码登录弹层（网易云 / QQ音乐[QQ+微信双通道] / 酷狗）
 @MainActor
@@ -17,9 +109,13 @@ struct PlatformQrLoginSheet: View {
     @State private var isExpired = false
     @State private var isNetworkPaused = false
     @State private var isLoading = false
+    @State private var isSavingQr = false
+    @State private var saveQrResult: QrPhotoSaveResult?
     @State private var pollTask: Task<Void, Never>?
     @State private var flowGeneration = 0
     @State private var resumePollAction: (() -> Void)?
+    @State private var overwriteConfirmation = DestructiveConfirmationState<CredentialPlatform>()
+    @State private var overwriteConfirmed = false
 
     private static let maxConsecutiveErrors = 10
     private static let maxErrorStreakSeconds: TimeInterval = 30
@@ -47,6 +143,8 @@ struct PlatformQrLoginSheet: View {
             return "使用酷狗音乐 App 扫码"
         case .bilibili:
             return "使用哔哩哔哩 App 扫码"
+        case .ximalaya:
+            return "暂不支持扫码，请用 Cookie 登录"
         }
     }
 
@@ -123,6 +221,17 @@ struct PlatformQrLoginSheet: View {
                             .foregroundStyle(.red)
                             .multilineTextAlignment(.center)
                     }
+                    if let saveQrResult {
+                        Text(saveQrResult.message)
+                            .font(.caption)
+                            .foregroundStyle(saveQrResult.isError ? Color.red : Color.green)
+                            .multilineTextAlignment(.center)
+                    } else if qrImage != nil && !isExpired {
+                        Text(QrAlbumScanHelper.sameDeviceHint(for: platform, qqChannel: qqChannel))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
                 }
                 .padding(.horizontal, 24)
 
@@ -134,6 +243,15 @@ struct PlatformQrLoginSheet: View {
                             Label("继续等待", systemImage: "play.circle")
                         }
                         .buttonStyle(.borderedProminent)
+                    }
+                    if let qrImage, !isExpired {
+                        Button {
+                            saveCurrentQr(qrImage)
+                        } label: {
+                            Label(isSavingQr ? "保存中…" : "保存二维码", systemImage: "square.and.arrow.down")
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isLoading || isSavingQr)
                     }
                     Button {
                         startQrFlow()
@@ -157,6 +275,16 @@ struct PlatformQrLoginSheet: View {
             .onAppear {
                 startQrFlow()
             }
+            .echoDestructiveConfirmation($overwriteConfirmation) { target in
+                DestructiveConfirmationSpec(
+                    title: "覆盖已有\(target.displayName)凭据？",
+                    message: "扫码登录成功后将覆盖当前保存的\(target.displayName)凭据与账号资料，旧凭据无法恢复。",
+                    confirmTitle: "继续扫码登录"
+                )
+            } onConfirm: { _ in
+                overwriteConfirmed = true
+                startQrFlow()
+            }
             .onDisappear {
                 flowGeneration += 1
                 pollTask?.cancel()
@@ -166,6 +294,15 @@ struct PlatformQrLoginSheet: View {
     }
 
     private func startQrFlow() {
+        // 已有凭据时扫码成功将覆盖 Keychain，未确认前任何入口都不启动流程。
+        if !overwriteConfirmed,
+           DestructiveActionPolicy.requiresCookieOverwriteConfirmation(
+               existingCredentialLength: PlatformCredentialStore.shared.meta(for: platform).length
+           ) {
+            statusText = "已有登录凭据，确认后开始扫码"
+            overwriteConfirmation.request(platform)
+            return
+        }
         flowGeneration += 1
         let gen = flowGeneration
         pollTask?.cancel()
@@ -175,6 +312,7 @@ struct PlatformQrLoginSheet: View {
         resumePollAction = nil
         subtleHint = nil
         errorMessage = nil
+        saveQrResult = nil
         qrImage = nil
         statusText = "正在获取二维码…"
 
@@ -189,7 +327,23 @@ struct PlatformQrLoginSheet: View {
             case .bilibili:
                 isLoading = false
                 errorMessage = "请使用哔哩哔哩专用扫码入口"
+            case .ximalaya:
+                isLoading = false
+                statusText = "喜马拉雅暂不支持扫码登录"
+                errorMessage = "暂不支持扫码，请用 Cookie 登录"
             }
+        }
+    }
+
+    private func saveCurrentQr(_ image: UIImage) {
+        guard !isSavingQr else { return }
+        isSavingQr = true
+        saveQrResult = nil
+        let currentChannel = qqChannel
+        Task {
+            let result = await QrPhotoSaver.saveToAlbum(image, platform: platform, qqChannel: currentChannel)
+            isSavingQr = false
+            saveQrResult = result
         }
     }
 

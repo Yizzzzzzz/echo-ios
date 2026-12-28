@@ -52,6 +52,7 @@ struct LocalMusicView: View {
     @State private var isImporting = false
     @State private var statusMessage = ""
     @State private var viewMode: ViewMode = .songs
+    @State private var deleteConfirmation = DestructiveConfirmationState<LocalTrack>()
 
     private var artistGroups: [ArtistGroup] {
         ArtistGroup.group(localMusic.songs, display: library.displaySong)
@@ -130,9 +131,9 @@ struct LocalMusicView: View {
                             SongRowView(song: track.song, isCurrent: player.currentSong?.id == track.song.id, actions: SongRowActions.playback(track.song, player: player, selection: playSelection)) {
                                 playSelection(player, song: track.song, in: songs)
                             }
-                            .swipeActions {
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                 Button("删除", role: .destructive) {
-                                    localMusic.delete(trackId: track.id)
+                                    deleteConfirmation.request(track)
                                 }
                             }
                         }
@@ -191,6 +192,17 @@ struct LocalMusicView: View {
             if isEmpty && viewMode == .albums {
                 viewMode = .songs
             }
+        }
+        .echoDestructiveConfirmation($deleteConfirmation) { track in
+            let display = library.displaySong(track.song)
+            let sizeText = ByteCountFormatter.string(fromByteCount: track.fileSize, countStyle: .file)
+            return DestructiveConfirmationSpec(
+                title: "删除本地歌曲「\(display.title)」？",
+                message: "将永久删除本地导入的音频文件（\(sizeText)）及相关封面缓存，无法恢复。",
+                confirmTitle: "永久删除文件"
+            )
+        } onConfirm: { track in
+            localMusic.delete(trackId: track.id)
         }
         .fileImporter(
             isPresented: $importingFiles,

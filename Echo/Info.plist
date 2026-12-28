@@ -17,7 +17,7 @@
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoads</key><true/></dict>
 <key>NSBonjourServices</key><array><string>_neriplayer._tcp</string></array>
 <key>NSLocalNetworkUsageDescription</key><string>用于 DLNA 投屏及局域网一起听，发现电视、音箱和附近房间，创建或加入房间并同步歌曲、封面与歌词。</string>
-<key>NSPhotoLibraryAddUsageDescription</key><string>用于将歌曲专辑封面保存到您的相册。</string>
+<key>NSPhotoLibraryAddUsageDescription</key><string>用于将歌曲专辑封面和第三方平台登录二维码保存到您的相册。</string>
 <key>LSSupportsOpeningDocumentsInPlace</key><true/>
 <key>CFBundleDocumentTypes</key>
 <array>

@@ -415,6 +415,10 @@ private struct MineCategoryOrderSettingsView: View {
 }
 
 enum ThemePresetSelection {
+    static func isCoverColorSelected(coverColorEnabled: Bool) -> Bool {
+        coverColorEnabled
+    }
+
     static func isPlatformThemeSelected(
         _ theme: EchoTheme,
         current: EchoTheme,
@@ -433,6 +437,16 @@ enum ThemePresetSelection {
         !coverColorEnabled
             && useCustomSeedColor
             && seedColorHex.caseInsensitiveCompare(hex) == .orderedSame
+    }
+
+    @MainActor
+    static func selectCoverColor(
+        theme: ThemeManager,
+        coverColor: CoverColorStore
+    ) {
+        theme.useCustomSeedColor = false
+        coverColor.isEnabled = true
+        theme.coverPalette = coverColor.palette
     }
 
     @MainActor

@@ -125,9 +125,122 @@ enum LxProbeSort {
     }
 }
 
+/// Shared by the workers of this store, never persisted across launches.
+actor LxDefaultDomainHealth {
+    private var failures: [String: Int] = [:]
+
+    func candidates(for source: LxDefaultSource) -> [URL] {
+        let urls = source.candidateURLs
+        let demoted = urls.filter { failures[$0.host ?? "", default: 0] >= 3 }
+        return urls.filter { !demoted.contains($0) } + demoted
+    }
+
+    func record(host: String, success: Bool) {
+        if success {
+            failures[host] = 0
+        } else {
+            failures[host, default: 0] += 1
+            if failures[host] == 3 {
+                lxLog("默认音源 \(host) 连续失败 3 次，本次会话移至候选末尾")
+            }
+        }
+    }
+}
+
 enum LxScriptBatchImporter {
     static let defaultMaxConcurrency = 5
     static let defaultPerLinkTimeout: TimeInterval = 15
+
+    static let maxScriptBytes = 2 * 1024 * 1024
+    typealias DefaultFetcher = @Sendable (URL) async throws -> (data: Data, status: Int, contentType: String?)
+
+    private static let defaultSourceSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 20
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpAdditionalHeaders = [
+            "User-Agent": "Echo/iOS",
+            "Accept": "application/javascript, text/javascript, text/plain, */*"
+        ]
+        return URLSession(configuration: config)
+    }()
+
+    static let fetchDefault: DefaultFetcher = { url in
+        let (data, response) = try await defaultSourceSession.data(from: url)
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        return (data, http.statusCode, http.mimeType)
+    }
+
+    enum DefaultError: Error, Sendable {
+        case http(Int)
+        case network(Int)
+        case invalid(String)
+
+        var reason: String {
+            switch self {
+            case .http(let status): return "服务器返回 HTTP \(status)"
+            case .network(let code):
+                switch code {
+                case URLError.notConnectedToInternet.rawValue: return "网络不可用（\(code)）"
+                case URLError.timedOut.rawValue: return "连接超时（\(code)）"
+                default: return "网络请求失败（\(code)）"
+                }
+            case .invalid(let reason): return reason
+            }
+        }
+    }
+
+    static func validateScriptText(_ text: String, contentType: String?) throws {
+        guard text.utf8.count <= maxScriptBytes else { throw DefaultError.invalid("脚本超过 2 MB") }
+        let mime = contentType?.lowercased() ?? ""
+        let body = text.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}")))
+        guard !body.isEmpty else { throw DefaultError.invalid("脚本为空") }
+        guard !mime.contains("html"), !body.hasPrefix("<") else {
+            throw DefaultError.invalid("返回了 HTML 页面")
+        }
+        let isJSONLiteral = (body.hasPrefix("[") || body.hasPrefix("\"")) &&
+            (try? JSONSerialization.jsonObject(with: Data(body.utf8), options: .fragmentsAllowed)) != nil
+        if mime.contains("json") || body.hasPrefix("{") || isJSONLiteral {
+            throw DefaultError.invalid("返回了 JSON 数据")
+        }
+        guard body.contains("lx"), body.contains("inited") || body.contains("EVENT_NAMES") else {
+            throw DefaultError.invalid("脚本缺少 LX 初始化协议")
+        }
+    }
+
+    static func fetchDefaultScriptWithFallback(
+        source: LxDefaultSource,
+        domainHealth: LxDefaultDomainHealth,
+        fetcher: DefaultFetcher = fetchDefault
+    ) async -> Result<(text: String, usedHost: String), DefaultError> {
+        var firstError: DefaultError?
+        for url in await domainHealth.candidates(for: source) {
+            if Task.isCancelled { break }
+            let host = url.host ?? ""
+            let failure: DefaultError
+            do {
+                let response = try await fetcher(url)
+                guard (200...299).contains(response.status) else { throw DefaultError.http(response.status) }
+                guard response.data.count <= maxScriptBytes else { throw DefaultError.invalid("脚本超过 2 MB") }
+                guard let text = String(data: response.data, encoding: .utf8) else {
+                    throw DefaultError.invalid("脚本不是 UTF-8 编码")
+                }
+                try validateScriptText(text, contentType: response.contentType)
+                await domainHealth.record(host: host, success: true)
+                return .success((text, host))
+            } catch let error as DefaultError {
+                failure = error
+            } catch {
+                if Task.isCancelled { break }
+                failure = .network((error as NSError).code)
+            }
+            if firstError == nil { firstError = failure }
+            await domainHealth.record(host: host, success: false)
+            lxLog("默认音源 \(source.slug) · \(host) 失败，\(failure.reason)")
+        }
+        return .failure(firstError ?? .network(URLError.cancelled.rawValue))
+    }
 
     static func fetchScriptText(from url: URL, timeout: TimeInterval = defaultPerLinkTimeout) async throws -> String {
         guard ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
@@ -187,28 +300,122 @@ enum LxScriptBatchImporter {
 final class LxScriptStore: ObservableObject {
     static let shared = LxScriptStore()
     private static let key = "echo.lx.scripts.v1"
+    private static let manualOffKey = "echo.lx.scripts.manualOff.v1"
+    private static let migratedManualOffKey = "echo.lx.scripts.manualOff.migrated.v1"
     private static let handledDefaultsKey = "echo.lx.defaults.handled.v1"
+    private static let deletedDefaultsKey = "echo.lx.defaults.deleted.v1"
+    private static let migratedDefaultsKey = "echo.lx.defaults.migrated.v2"
+
+    enum SeedTrigger: String, Sendable {
+        case startup, networkRecovered, foreground, manualRetry, restore
+    }
+
+    enum SeedState: Equatable {
+        case idle
+        case seeding(completed: Int, total: Int)
+        case partialFailure(imported: Int, failed: Int, lastError: String)
+        case failed(failed: Int, lastError: String)
+
+        var isSeeding: Bool {
+            if case .seeding = self { return true }
+            return false
+        }
+    }
+
     @Published private(set) var scripts: [LxScript]
+    @Published private(set) var defaultSeedState: SeedState = .idle
     private(set) var orderVersion: UInt64 = 0
     private(set) var persistCount: Int = 0
     private let userDefaults: UserDefaults
-    private var handledDefaultURLs: Set<String>
-    private var isSeedingDefaults = false
+    private let fetcher: LxScriptBatchImporter.DefaultFetcher
+    private let domainHealth = LxDefaultDomainHealth()
+    private var manualOff: Set<UUID>
+    private var deletedDefaultSlugs: Set<String>
+    private var skippedDefaultSlugs: Set<String> = []
+    private var activeBootstrapTask: Task<Void, Never>?
+    private let now: () -> TimeInterval
+    private var autoRetryCount = 0
+    private var lastAutoAttempt: TimeInterval = 0
+    private static let autoCooldowns: [TimeInterval] = [0, 15, 45]
 
-    init(userDefaults: UserDefaults = .standard) {
+    init(
+        userDefaults: UserDefaults = .standard,
+        fetcher: @escaping LxScriptBatchImporter.DefaultFetcher = LxScriptBatchImporter.fetchDefault,
+        now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) {
         self.userDefaults = userDefaults
-        let data = userDefaults.data(forKey: Self.key) ?? Data()
-        scripts = (try? JSONDecoder().decode([LxScript].self, from: data)) ?? []
-        handledDefaultURLs = Set(userDefaults.stringArray(forKey: Self.handledDefaultsKey) ?? [])
+        self.fetcher = fetcher
+        self.now = now
+        var loaded: [LxScript] = []
+        var decodeFailed = false
+        if let data = userDefaults.data(forKey: Self.key), !data.isEmpty {
+            do {
+                loaded = try JSONDecoder().decode([LxScript].self, from: data)
+            } catch {
+                // A legitimate [] means the user may have deliberately removed every source.
+                decodeFailed = data.count > 2
+                LogStore.shared.log("LX 音源解码失败（\(data.count) 字节），忽略旧 handled：\(decodeFailed)",
+                                    level: .warning, category: "LX")
+            }
+        }
+        scripts = loaded
+        var deleted = Set(userDefaults.stringArray(forKey: Self.deletedDefaultsKey) ?? [])
+        if !userDefaults.bool(forKey: Self.migratedDefaultsKey) {
+            let legacy = Set(userDefaults.stringArray(forKey: Self.handledDefaultsKey) ?? [])
+            deleted.formUnion(LxDefaultSources.migrateLegacyHandledURLs(
+                legacy, existingScripts: loaded, storeDecodeFailed: decodeFailed
+            ))
+            userDefaults.set(deleted.sorted(), forKey: Self.deletedDefaultsKey)
+            userDefaults.set(true, forKey: Self.migratedDefaultsKey)
+            if !legacy.isEmpty {
+                LogStore.shared.log("LX 默认音源迁移，旧记录 \(legacy.count)，保留删除记录 \(deleted.count)", category: "LX")
+            }
+        }
+        deletedDefaultSlugs = deleted
+
+        // Legacy disabled scripts may have been turned off deliberately. Never infer this again.
+        if userDefaults.bool(forKey: Self.migratedManualOffKey) {
+            let ids = userDefaults.stringArray(forKey: Self.manualOffKey) ?? []
+            manualOff = Set(ids.compactMap(UUID.init(uuidString:)))
+        } else {
+            manualOff = Set(loaded.filter { !$0.enabled }.map(\.id))
+            persistManualOff()
+            userDefaults.set(true, forKey: Self.migratedManualOffKey)
+        }
+    }
+
+    private func persistManualOff() {
+        userDefaults.set(manualOff.map(\.uuidString).sorted(), forKey: Self.manualOffKey)
     }
 
     private func persist() {
-        persistCount += 1
-        if let data = try? JSONEncoder().encode(scripts) { userDefaults.set(data, forKey: Self.key) }
+        do {
+            let data = try JSONEncoder().encode(scripts)
+            if data.count > 3 * 1024 * 1024 {
+                LogStore.shared.log("LX 音源存储超过 3 MB（\(data.count) 字节）", level: .warning, category: "LX")
+            }
+            userDefaults.set(data, forKey: Self.key)
+            persistCount += 1
+        } catch {
+            LogStore.shared.log("LX 音源编码失败，未能保存", level: .error, category: "LX")
+        }
     }
 
-    private func persistHandledDefaults() {
-        userDefaults.set(Array(handledDefaultURLs).sorted(), forKey: Self.handledDefaultsKey)
+    private func persistDeletedDefaults() {
+        userDefaults.set(deletedDefaultSlugs.sorted(), forKey: Self.deletedDefaultsKey)
+    }
+
+    private func didImportScripts() {
+        orderVersion &+= 1
+        persist()
+        let present = Set(scripts.compactMap { LxDefaultSources.slug(forURL: $0.sourceURL) })
+        if !deletedDefaultSlugs.isDisjoint(with: present) {
+            deletedDefaultSlugs.subtract(present)
+            persistDeletedDefaults()
+        }
+        if !defaultSeedState.isSeeding && !hasPendingDefaultSources {
+            defaultSeedState = .idle
+        }
     }
 
     @discardableResult
@@ -259,16 +466,9 @@ final class LxScriptStore: ObservableObject {
                 sourceURL: item.sourceURL
             )
             scripts.append(script)
-            if LxDefaultSources.isDefaultURL(item.sourceURL) {
-                handledDefaultURLs.insert(item.sourceURL.trimmingCharacters(in: .whitespacesAndNewlines))
-            }
             succeeded += 1
         }
-        if succeeded > 0 {
-            orderVersion &+= 1
-            persist()
-            persistHandledDefaults()
-        }
+        if succeeded > 0 { didImportScripts() }
         return (succeeded, urls.count - succeeded)
     }
 
@@ -286,133 +486,185 @@ final class LxScriptStore: ObservableObject {
             sourceURL: normalizedURL
         )
         scripts.append(script)
-        orderVersion &+= 1
-        if let normalizedURL, LxDefaultSources.isDefaultURL(normalizedURL) {
-            handledDefaultURLs.insert(normalizedURL)
-            persistHandledDefaults()
-        }
-        persist()
+        didImportScripts()
         return script
     }
 
-    func ensureDefaultSources() async {
-        guard !isSeedingDefaults else { return }
-        isSeedingDefaults = true
-        defer { isSeedingDefaults = false }
-
-        let alreadyPresent = LxDefaultSources.alreadyPresentDefaultURLs(
-            handledURLs: handledDefaultURLs,
-            existingScripts: scripts
-        )
-        if !alreadyPresent.isEmpty {
-            handledDefaultURLs.formUnion(alreadyPresent)
-            persistHandledDefaults()
-        }
-
-        let pending = LxDefaultSources.pendingDefaultSources(
-            handledURLs: handledDefaultURLs,
-            existingScripts: scripts
-        )
-        guard !pending.isEmpty else { return }
-
-        struct SeedResult: Sendable {
-            let source: LxDefaultSource
-            let text: String?
-        }
-
-        let fetched: [SeedResult] = await LxScriptBatchImporter.runBoundedConcurrent(
-            items: pending,
-            maxConcurrency: 4,
-            operation: { source in
-                guard let url = URL(string: source.url),
-                      let text = try? await LxScriptBatchImporter.fetchScriptText(
-                        from: url,
-                        timeout: LxScriptBatchImporter.defaultPerLinkTimeout
-                      ),
-                      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                    return SeedResult(source: source, text: nil)
-                }
-                return SeedResult(source: source, text: text)
-            }
-        )
-
-        var importedCount = 0
-        var failedCount = 0
-        var handledChanged = false
-        var existingNames = Set(scripts.map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
-        var existingURLs = Set(
-            scripts.compactMap { $0.sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-        )
-
-        for item in fetched {
-            guard let text = item.text else {
-                failedCount += 1
-                continue
-            }
-            let url = item.source.url
-            if handledDefaultURLs.contains(url) || existingURLs.contains(url) {
-                if handledDefaultURLs.insert(url).inserted {
-                    handledChanged = true
-                }
-                continue
-            }
-            let draft = LxScript(id: UUID(), name: item.source.slug, text: text, enabled: true, sourceURL: url)
-            let declaredName = draft.metadata("name").trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolvedName = declaredName.isEmpty ? item.source.slug : declaredName
-            let nameKey = resolvedName.lowercased()
-            if existingNames.contains(nameKey) {
-                if handledDefaultURLs.insert(url).inserted {
-                    handledChanged = true
-                }
-                continue
-            }
-            let script = LxScript(id: draft.id, name: resolvedName, text: text, enabled: true, sourceURL: url)
-            scripts.append(script)
-            existingNames.insert(nameKey)
-            existingURLs.insert(url)
-            if handledDefaultURLs.insert(url).inserted {
-                handledChanged = true
-            }
-            importedCount += 1
-        }
-
-        if importedCount > 0 {
-            orderVersion &+= 1
-            persist()
-        }
-        if handledChanged {
-            persistHandledDefaults()
-        }
-        LogStore.shared.log(
-            "内置 LX 音源初始化完成：成功 \(importedCount)，失败 \(failedCount)（失败项下次启动重试）",
-            level: failedCount > 0 && importedCount == 0 ? .warning : .info,
-            category: "LX"
+    private var pendingDefaults: [LxDefaultSource] {
+        LxDefaultSources.pendingDefaultSources(
+            deletedSlugs: deletedDefaultSlugs, skippedSlugs: skippedDefaultSlugs, existingScripts: scripts
         )
     }
 
+    var hasPendingDefaultSources: Bool { !pendingDefaults.isEmpty }
+
+    var automaticRetryDelay: TimeInterval? {
+        guard autoRetryCount < Self.autoCooldowns.count else { return nil }
+        return max(0, lastAutoAttempt + Self.autoCooldowns[autoRetryCount] - now())
+    }
+
+    // Coalesce recovery events in the app, then recheck any early failures of a slow round.
+    // A single delayed retry keeps an edge received during cooldown (e.g. cellular permission).
+    func waitForAutomaticRetry() async -> Bool {
+        await activeBootstrapTask?.value
+        // 冷却时钟为 systemUptime（休眠暂停），Task.sleep 时钟不同；
+        // 循环等到冷却真正归零，避免提前唤醒后被 ensure 的 ==0 校验静默吞掉。
+        while !Task.isCancelled, hasPendingDefaultSources {
+            guard let delay = automaticRetryDelay else { return false }
+            if delay <= 0 { break }
+            try? await Task.sleep(for: .seconds(delay))
+        }
+        return !Task.isCancelled && hasPendingDefaultSources && automaticRetryDelay == 0
+    }
+
+    func ensureDefaultSources(trigger: SeedTrigger = .startup) async {
+        if let activeBootstrapTask {
+            await activeBootstrapTask.value
+            return
+        }
+        let pending = pendingDefaults
+        guard !pending.isEmpty else { return }
+        if trigger != .manualRetry && trigger != .restore {
+            guard automaticRetryDelay == 0 else { return }
+            lastAutoAttempt = now()
+            autoRetryCount += 1
+        }
+        defaultSeedState = .seeding(completed: 0, total: pending.count)
+        let task = Task(priority: .utility) { @MainActor in
+            defer { self.activeBootstrapTask = nil }
+            await self.seed(pending, trigger: trigger)
+        }
+        activeBootstrapTask = task
+        await task.value
+    }
+
+    /// Explicit restore may include tombstones excluded from an already-running round.
+    func restoreDefaultSources() async {
+        let missing = LxDefaultSources.missingDefaultSourcesForRestore(existingScripts: scripts)
+        guard !missing.isEmpty else { return }
+        let slugs = Set(missing.map(\.slug))
+        // Clear only the exclusions that existed at the tap. Later deletions must still win.
+        let hasDeleted = !deletedDefaultSlugs.isDisjoint(with: slugs)
+        let hasSkipped = !skippedDefaultSlugs.isDisjoint(with: slugs)
+        if hasDeleted {
+            deletedDefaultSlugs.subtract(slugs)
+            persistDeletedDefaults()
+        }
+        skippedDefaultSlugs.subtract(slugs)
+        if let activeBootstrapTask {
+            await activeBootstrapTask.value
+            guard hasDeleted || hasSkipped else { return }
+        }
+        await ensureDefaultSources(trigger: .restore)
+    }
+
+    private func seed(_ pending: [LxDefaultSource], trigger: SeedTrigger) async {
+        let total = pending.count
+        LogStore.shared.log("默认音源 \(trigger.rawValue)，待补 \(total)，自动轮次 \(autoRetryCount)", category: "LX")
+        let health = domainHealth
+        let fetch = fetcher
+        var imported = 0
+        var failed = 0
+        var firstError: String?
+        let batchSize = 4
+        for start in stride(from: 0, to: total, by: batchSize) {
+            guard !Task.isCancelled else { break }
+            let batch = Array(pending[start..<min(start + batchSize, total)])
+            // Limit the initial wave to the failure threshold before using the full batch.
+            let results = await LxScriptBatchImporter.runBoundedConcurrent(
+                items: batch, maxConcurrency: start == 0 ? 3 : batchSize,
+                operation: { source in
+                    await LxScriptBatchImporter.fetchDefaultScriptWithFallback(
+                        source: source, domainHealth: health, fetcher: fetch
+                    )
+                },
+                onProgress: { completed, _ in
+                    await MainActor.run {
+                        self.defaultSeedState = .seeding(completed: start + completed, total: total)
+                    }
+                }
+            )
+            // Re-read user edits after each await. Commit in catalog order, never replace an existing script.
+            var available = Set(pendingDefaults.map(\.slug))
+            var names = Set(scripts.map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+            var additions: [LxScript] = []
+            for (source, result) in zip(batch, results) {
+                guard available.remove(source.slug) != nil else { continue }
+                switch result {
+                case .failure(let error):
+                    failed += 1
+                    if firstError == nil { firstError = error.reason }
+                case .success(let download):
+                    let draft = LxScript(id: UUID(), name: source.slug, text: download.text, enabled: true)
+                    let title = draft.metadata("name")
+                    let name = title.isEmpty ? source.slug : title
+                    guard names.insert(name.lowercased()).inserted else {
+                        skippedDefaultSlugs.insert(source.slug)
+                        LogStore.shared.log("默认音源 \(source.slug) 同名，跳过", category: "LX")
+                        continue
+                    }
+                    additions.append(LxScript(id: draft.id, name: name, text: download.text,
+                                              enabled: true, sourceURL: source.canonicalURL))
+                    LogStore.shared.log("默认音源 \(source.slug) 命中 \(download.usedHost)", category: "LX")
+                }
+            }
+            if !additions.isEmpty {
+                scripts.append(contentsOf: additions)
+                imported += additions.count
+                orderVersion &+= 1
+                persist()
+            }
+        }
+
+        if let firstError, hasPendingDefaultSources {
+            defaultSeedState = imported > 0
+                ? .partialFailure(imported: imported, failed: failed, lastError: firstError)
+                : .failed(failed: failed, lastError: firstError)
+        } else {
+            defaultSeedState = .idle
+        }
+        LogStore.shared.log(
+            "默认音源 \(trigger.rawValue) 完成，成功 \(imported)，失败 \(failed)，首个错误 \(firstError ?? "无")",
+            level: failed > 0 ? .warning : .info, category: "LX"
+        )
+    }
+
+    /// User toggle only. Probe changes must leave the user's preference intact.
     func setEnabled(id: UUID, enabled: Bool) {
         guard let i = scripts.firstIndex(where: { $0.id == id }) else { return }
+        if enabled { manualOff.remove(id) } else { manualOff.insert(id) }
+        persistManualOff()
         scripts[i].enabled = enabled
         orderVersion &+= 1
         persist()
     }
 
-    @discardableResult
-    func sortByProbe(_ results: [UUID: LxProbeResult], expectedOrderVersion: UInt64? = nil) -> Bool {
-        if let expected = expectedOrderVersion, orderVersion != expected {
-            return false
+    func applyProbe(
+        _ results: [UUID: LxProbeResult], trigger: LxProbeTrigger, expectedOrderVersion: UInt64
+    ) -> (reordered: Bool, allFailed: Bool) {
+        // Re-read toggles after probing. A concurrent edit still vetoes automatic reordering.
+        let decision = LxProbeDecision.evaluate(
+            results: results, scripts: scripts, manualOff: manualOff, trigger: trigger
+        )
+        var updated = scripts
+        var reordered = false
+        if orderVersion == expectedOrderVersion,
+           let ordered = LxProbeSort.sortedScripts(scripts, results: results),
+           ordered.map(\.id) != scripts.map(\.id) {
+            updated = ordered
+            reordered = true
         }
-        guard let ordered = LxProbeSort.sortedScripts(scripts, results: results) else {
-            return false
+        if reordered || !decision.changes.isEmpty {
+            for i in updated.indices {
+                if let enabled = decision.changes[updated[i].id] {
+                    updated[i].enabled = enabled
+                }
+            }
+            scripts = updated
+            orderVersion &+= 1
+            persist()
         }
-        guard ordered.map(\.id) != scripts.map(\.id) else {
-            return false
-        }
-        scripts = ordered
-        orderVersion &+= 1
-        persist()
-        return true
+        return (reordered, decision.allFailed)
     }
 
     func pinToTop(id: UUID) {
@@ -445,11 +697,11 @@ final class LxScriptStore: ObservableObject {
     }
 
     func delete(id: UUID) {
+        if manualOff.remove(id) != nil { persistManualOff() }
         if let removed = scripts.first(where: { $0.id == id }),
-           let url = removed.sourceURL?.trimmingCharacters(in: .whitespacesAndNewlines),
-           LxDefaultSources.isDefaultURL(url) {
-            handledDefaultURLs.insert(url)
-            persistHandledDefaults()
+           let slug = LxDefaultSources.slug(forURL: removed.sourceURL) {
+            deletedDefaultSlugs.insert(slug)
+            persistDeletedDefaults()
         }
         let before = scripts.count
         scripts.removeAll { $0.id == id }
@@ -469,6 +721,49 @@ enum LxProbeResult: Sendable, Equatable {
     var latency: Int? {
         if case .available(let ms, _) = self { return ms }
         return nil
+    }
+}
+
+enum LxProbeTrigger: Sendable {
+    case startup, manual
+}
+
+struct LxProbeDecision: Equatable, Sendable {
+    let changes: [UUID: Bool]
+    let allFailed: Bool
+
+    static func evaluate(
+        results: [UUID: LxProbeResult], scripts: [LxScript], manualOff: Set<UUID>, trigger: LxProbeTrigger
+    ) -> Self {
+        // 仅以当前仍存在的脚本结果判定；探活期间被删源的旧结果不参与。
+        let currentResults = scripts.compactMap { results[$0.id] }
+        let allFailed = !currentResults.isEmpty && currentResults.allSatisfy {
+            switch $0 {
+            case .timeout, .unavailable: return true
+            case .available, .checking: return false
+            }
+        }
+        // 放行自动禁用须至少有一个可用且最终处于启用态的源：
+        // 唯一可用源若被手动关闭（manualOff），不得把其余已启用源全关。
+        let hasUsableEnabledSource = scripts.contains {
+            results[$0.id]?.latency != nil && ($0.enabled || !manualOff.contains($0.id))
+        }
+        guard trigger == .manual, hasUsableEnabledSource else {
+            return Self(changes: [:], allFailed: allFailed)
+        }
+        var changes: [UUID: Bool] = [:]
+        for script in scripts {
+            guard let result = results[script.id] else { continue }
+            switch result {
+            case .available:
+                if !script.enabled && !manualOff.contains(script.id) { changes[script.id] = true }
+            case .timeout, .unavailable:
+                if script.enabled { changes[script.id] = false }
+            case .checking:
+                continue
+            }
+        }
+        return Self(changes: changes, allFailed: false)
     }
 }
 
@@ -531,31 +826,28 @@ final class LxProbeCoordinator: ObservableObject {
     @discardableResult
     func probeOnStartupIfNeeded() async -> [UUID: LxProbeResult] {
         guard !hasRunStartupProbe else { return results }
-        hasRunStartupProbe = true
+        guard !store.scripts.isEmpty else { return [:] }
         guard isOnline() else {
             LogStore.shared.log("当前离线，跳过启动自动音源探活", level: .info, category: "LX")
             return [:]
         }
-        guard !store.scripts.isEmpty else { return [:] }
-        return await startOrJoin(concurrency: 2, yieldForPlayback: true, isStartup: true)
+        hasRunStartupProbe = true
+        return await startOrJoin(.startup)
     }
 
     @discardableResult
     func probeManually() async -> [UUID: LxProbeResult] {
         guard !store.scripts.isEmpty else { return [:] }
-        return await startOrJoin(concurrency: 4, yieldForPlayback: false, isStartup: false)
+        return await startOrJoin(.manual)
     }
 
-    private func startOrJoin(
-        concurrency: Int,
-        yieldForPlayback: Bool,
-        isStartup: Bool
-    ) async -> [UUID: LxProbeResult] {
+    private func startOrJoin(_ trigger: LxProbeTrigger) async -> [UUID: LxProbeResult] {
         if let existing = activeTask {
             return await existing.value
         }
 
         // Disabled scripts must not execute arbitrary JS or HTTP on app launch.
+        let isStartup = trigger == .startup
         let snapshot = isStartup ? store.scripts.filter(\.enabled) : store.scripts
         guard !snapshot.isEmpty else { return [:] }
         let startOrderVersion = store.orderVersion
@@ -563,7 +855,8 @@ final class LxProbeCoordinator: ObservableObject {
         results = [:]
         summary = isStartup ? "正在后台探活音源…" : ""
 
-        let beforeEach: (@Sendable () async -> Void)? = yieldForPlayback ? yieldToPlayback : nil
+        let concurrency = isStartup ? 2 : 4
+        let beforeEach: (@Sendable () async -> Void)? = isStartup ? yieldToPlayback : nil
         let runner = self.runner
         let priority: TaskPriority = isStartup ? .utility : .userInitiated
         let collected = LockedProbeResults()
@@ -575,21 +868,24 @@ final class LxProbeCoordinator: ObservableObject {
             }
             let finalResults = collected.snapshot()
             if let self {
-                let available = finalResults.values.filter { $0.latency != nil }.count
-                if available > 0 {
-                    let reordered = self.store.sortByProbe(
-                        finalResults,
-                        expectedOrderVersion: startOrderVersion
-                    )
-                    self.summary = reordered
-                        ? "探活完成：可用 \(available) / \(finalResults.count)，已按延迟排序"
-                        : "探活完成：可用 \(available) / \(finalResults.count)"
+                // 汇总仅计当前仍存在的脚本，探活期间被删源不计入。
+                let currentIds = Set(self.store.scripts.map(\.id))
+                let currentResults = finalResults.filter { currentIds.contains($0.key) }
+                let available = currentResults.values.filter { $0.latency != nil }.count
+                let outcome = self.store.applyProbe(
+                    finalResults, trigger: trigger, expectedOrderVersion: startOrderVersion
+                )
+                let summary = "探活完成：可用 \(available) / \(currentResults.count)"
+                if outcome.allFailed && !isStartup {
+                    self.summary = summary + "，已保留原有开关和顺序，请检查网络。"
+                } else if available == 0 {
+                    self.summary = summary + "（保留原有顺序）"
                 } else {
-                    self.summary = "探活完成：可用 0 / \(finalResults.count)（保留原有顺序）"
+                    self.summary = summary + (outcome.reordered ? "，已按延迟排序" : "")
                 }
                 if isStartup {
                     LogStore.shared.log(
-                        "启动自动音源探活完成：可用 \(available) / \(finalResults.count)",
+                        "启动自动音源探活完成：可用 \(available) / \(currentResults.count)",
                         level: .info,
                         category: "LX"
                     )
@@ -720,6 +1016,7 @@ extension Song {
             source = platform == .qq ? "tx" : "wy"
             add("128k"); add("320k"); add("flac")
         case .bilibili: source = "bilibili"
+        case .ximalaya: source = "xm"
         }
         if types.isEmpty { add("128k") }
         let seconds = Int(exactly: (duration ?? 0).rounded(.down)) ?? 0
@@ -771,7 +1068,6 @@ private func jsString(_ value: JSValue?) -> String {
 // JSContext stays on queue. The lock protects only completion and HTTP cancellation,
 // so the caller can time out even while JavaScript is executing synchronously.
 private final class ScriptRuntime: @unchecked Sendable {
-    private static let maxScriptBytes = 2 * 1024 * 1024
     private static let maxResponseBytes = 2 * 1024 * 1024
 
     private let queue = DispatchQueue(label: "echo.lx.javascript")
@@ -823,7 +1119,7 @@ private final class ScriptRuntime: @unchecked Sendable {
     }
 
     private func evaluate(_ script: LxScript, _ song: Song?, _ quality: String) {
-        guard script.text.utf8.count <= Self.maxScriptBytes else {
+        guard script.text.utf8.count <= LxScriptBatchImporter.maxScriptBytes else {
             lxLog("LX 脚本过大，已跳过 [\(script.name)] (\(script.text.utf8.count) bytes)")
             finish("")
             return

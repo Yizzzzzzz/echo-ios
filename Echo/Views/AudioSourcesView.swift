@@ -9,9 +9,12 @@ struct AudioSourcesView: View {
     @State private var mode: SourceImport?
     @State private var deleting: LxScript?
     @State private var inspecting: LxScript?
+    @State private var confirmingRestore = false
+    @State private var showingAllPresent = false
 
     var body: some View {
         List {
+            defaultSourceStatus
             Section {
                 Text("已启用 \(store.scripts.filter(\.enabled).count) / 共 \(store.scripts.count) 个自定义音源")
                     .font(.headline)
@@ -24,8 +27,32 @@ struct AudioSourcesView: View {
                     }
                     .disabled(probeCoordinator.isProbing || store.scripts.isEmpty)
                 }.buttonStyle(.echoBorderlessCapsule)
-                Text(probeCoordinator.summary.isEmpty ? "仅检查脚本初始化，探活完成后按可用性和延迟排序并保存（置顶顺序保留）。" : probeCoordinator.summary)
-                    .font(.caption).foregroundStyle(.secondary)
+                if !store.scripts.isEmpty {
+                    Button("恢复默认音源") {
+                        if LxDefaultSources.missingDefaultSourcesForRestore(existingScripts: store.scripts).isEmpty {
+                            showingAllPresent = true
+                        } else {
+                            confirmingRestore = true
+                        }
+                    }
+                    .disabled(store.defaultSeedState.isSeeding)
+                    .confirmationDialog("恢复默认音源", isPresented: $confirmingRestore, titleVisibility: .visible) {
+                        Button("恢复默认音源") { restoreDefaults() }
+                        Button("取消", role: .cancel) {}
+                    } message: {
+                        Text("仅补充缺失的默认音源，跳过同名音源，不会覆盖或删除现有音源。")
+                    }
+                    .alert("所有默认音源均已存在", isPresented: $showingAllPresent) {
+                        Button("好", role: .cancel) {}
+                    }
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("一键探活检查全部音源的脚本初始化，按结果自动启用或禁用，并按延迟排序。手动关闭的音源不会自动开启，置顶顺序保留。")
+                    if !probeCoordinator.summary.isEmpty {
+                        Text(probeCoordinator.summary)
+                    }
+                }
+                .font(.caption).foregroundStyle(.secondary)
             }
             Section {
                 Toggle(isOn: $gd) {
@@ -37,9 +64,6 @@ struct AudioSourcesView: View {
                 }.onChange(of: gd) { _, enabled in GdMusic.isEnabled = enabled }
             }
             Section {
-                if store.scripts.isEmpty {
-                    Text("还没有导入任何自定义音源").foregroundStyle(.secondary)
-                }
                 ForEach(store.scripts) { script in
                     let index = store.scripts.firstIndex(where: { $0.id == script.id }) ?? 0
                     HStack {
@@ -88,7 +112,60 @@ struct AudioSourcesView: View {
             Button("取消", role: .cancel) {}
             Button("删除", role: .destructive) { store.delete(id: source.id) }
         } message: { source in
-            Text("确定要删除「\(source.name)」吗？删除后将无法恢复，需要重新导入。")
+            if LxDefaultSources.isDefaultURL(source.sourceURL) {
+                Text("确定要删除「\(source.name)」吗？删除后不会自动添加，可通过“恢复默认音源”重新下载。")
+            } else {
+                Text("确定要删除「\(source.name)」吗？删除后将无法恢复，需要重新导入。")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var defaultSourceStatus: some View {
+        switch store.defaultSeedState {
+        case .idle:
+            EmptyView()
+        case .seeding(let completed, let total):
+            Section {
+                ProgressView(value: Double(completed), total: Double(total)) {
+                    Text("正在加载默认音源（\(completed)/\(total)）…")
+                }
+            }
+        case .failed(let failed, let reason):
+            retrySection("\(failed) 个默认音源加载失败，\(reason)")
+        case .partialFailure(let imported, let failed, let reason):
+            retrySection("已加载 \(imported) 个默认音源，\(failed) 个失败，\(reason)")
+        }
+        if store.scripts.isEmpty && !store.defaultSeedState.isSeeding {
+            Section {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("暂无自定义音源，可联网恢复默认音源，或自行导入脚本。")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                    Button("恢复默认音源") { restoreDefaults() }
+                        .buttonStyle(.borderedProminent)
+                }
+            }
+        }
+    }
+
+    private func retrySection(_ message: String) -> some View {
+        Section {
+            Text(message).font(.subheadline)
+            Button("重试加载") {
+                Task {
+                    await store.ensureDefaultSources(trigger: .manualRetry)
+                    await probeCoordinator.probeOnStartupIfNeeded()
+                }
+            }
+        }
+    }
+
+    private func restoreDefaults() {
+        Task {
+            let wasEmpty = store.scripts.isEmpty
+            await store.restoreDefaultSources()
+            // An initial probe can reorder scripts. Keep an existing list untouched on restore.
+            if wasEmpty { await probeCoordinator.probeOnStartupIfNeeded() }
         }
     }
 }

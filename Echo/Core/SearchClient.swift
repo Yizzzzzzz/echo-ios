@@ -117,6 +117,16 @@ struct SearchClient: Sendable {
                 guard legacy.string("code") == "0" else { throw URLError(.badServerResponse) }
                 return try Self.parse(platform, legacy.object("data").object("song")["list"])
             }
+        case .ximalaya:
+            let cookie = await MainActor.run {
+                PlatformCredentialStore.shared.loadCredentialIfEnabled(for: .ximalaya)
+            }
+            return try await XimalayaClient(session: session).searchTracks(
+                keyword: keyword,
+                page: p,
+                pageSize: n,
+                cookie: cookie
+            )
         }
         let root = try await get(path, headers: ["Referer":"https://music.163.com/"])
         let songs: [Song]
@@ -160,6 +170,11 @@ struct SearchClient: Sendable {
 
     static func parse(_ platform: Platform, _ input: Any?) throws -> [Song] {
         guard let rows = input as? [JSONObject] else { throw URLError(.cannotParseResponse) }
+        if platform == .ximalaya {
+            let songs = try XimalayaClient.parseSearchTracks(["tracks": rows])
+            if songs.isEmpty && !rows.isEmpty { throw URLError(.cannotParseResponse) }
+            return songs
+        }
         let songs = rows.compactMap { row -> Song? in
             func clean(_ text: String) -> String {
                 text.replacingOccurrences(of: "&nbsp;", with: " ").replacingOccurrences(of: "&amp;", with: "&")
@@ -213,6 +228,8 @@ struct SearchClient: Sendable {
                 album = row.object("album").string("name"); albumID = row.object("album").string("mid")
                 if albumID.isEmpty { albumID = s("albummid"); album = s("albumname") }
                 if !albumID.isEmpty { image = "https://y.qq.com/music/photo_new/T002R800x800M000" + albumID + ".jpg" }
+            case .ximalaya:
+                return nil
             }
             raw["albumId"] = albumID
             guard !id.isEmpty, !clean(title).isEmpty else { return nil }

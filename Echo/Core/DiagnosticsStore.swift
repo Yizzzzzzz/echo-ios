@@ -212,10 +212,34 @@ final class CrashAndSafeModeManager: ObservableObject {
         return lines.joined(separator: "\n")
     }
 
+    /// 通用设置重置白名单：仅删除启动/首页/播放/外观等通用偏好。
+    /// 用户内容与策略一律保留：自定义歌词与逐歌偏移、凭据启用状态、平台资料、
+    /// 音源脚本/墓碑/手动关闭记录、同步与服务器配置、关注/固定源/统计等。
+    static func isGeneralSettingsKey(_ key: String) -> Bool {
+        // 歌词偏好可重置，但自定义覆盖、逐歌偏移、CC 缓存属于用户内容。
+        if key.hasPrefix("echo.lyrics.") {
+            return !key.hasPrefix("echo.lyrics.override.")
+                && !key.hasPrefix("echo.lyrics.defaultOffset.")
+                && !key.hasPrefix("echo.lyrics.cc.")
+        }
+        let prefixes = [
+            "echo.bg.", "echo.floatingLyrics.", "echo.home.", "echo.mine.",
+            "echo.player.", "echo.quality.", "echo.ui.", "echo.theme.",
+            "echo.coverColor.", "echo.liquidGlass.", "echo.download.",
+            "echo.search.", "echo.nav.", "echo.nla.", "echo.cache."
+        ]
+        if prefixes.contains(where: { key.hasPrefix($0) }) { return true }
+        let exact: Set<String> = [
+            "echo.selectedTheme", "echo.colorScheme", "echo.startTab", "echo.lastTab",
+            "echo.gd.enabled", "echo.update.autoCheck", "echo.dlna.proxy",
+            "echo.lan.nudge", "echo.lan.permissions"
+        ]
+        return exact.contains(key)
+    }
+
     func resetGeneralSettings() {
         let defaults = UserDefaults.standard
-        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix("echo.") {
-            if key == Self.developerModeKey { continue }
+        for key in defaults.dictionaryRepresentation().keys where Self.isGeneralSettingsKey(key) {
             defaults.removeObject(forKey: key)
         }
         LogStore.shared.log("已通过安全模式重置应用设置", level: .info, category: "SafeMode")

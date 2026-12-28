@@ -19,12 +19,15 @@ struct LyricFetchResult: Codable, Equatable, Sendable {
 struct LyricsClient: Sendable {
     var client = SearchClient()
     var cache = LyricsCache.shared
+    var finalCache: FinalLyricsCache? = .shared
     var subtitleLoader: @MainActor @Sendable () -> BiliSubtitleLoader = { .shared }
 
-    func lyrics(_ song: Song, preferWords: Bool) async throws -> [LyricLine] {
-        let result = try await fetchLyrics(song, preferWords: preferWords, sourceOverride: nil)
+    func lyrics(_ song: Song, preferWords: Bool, forceRefresh: Bool = false) async throws -> [LyricLine] {
+        let result = try await fetchLyrics(song, preferWords: preferWords, forceRefresh: forceRefresh)
         return result.lines
     }
+
+    typealias LinePreview = @MainActor @Sendable (LyricFetchResult) -> Void
 
     /// Resolve manual lyrics and CC before touching external word or translation caches.
     func fetchLyrics(
@@ -34,7 +37,8 @@ struct LyricsClient: Sendable {
         forceRefresh: Bool = false,
         selection: LyricSelection? = nil,
         downloadedAudio: URL? = nil,
-        isCurrent: (@Sendable () -> Bool)? = nil
+        isCurrent: (@Sendable () -> Bool)? = nil,
+        onLineLyrics: LinePreview? = nil
     ) async throws -> LyricFetchResult {
         func checkCurrent() -> Bool {
             !Task.isCancelled && (isCurrent?() ?? true)
@@ -65,19 +69,6 @@ struct LyricsClient: Sendable {
         }
 
         let preferred = sourceOverride ?? LyricSourcePreference.current
-        let nativeSource: LyricSourcePreference? = {
-            switch song.platform {
-            case .netease: return .netease
-            case .qq: return .qq
-            case .kugou: return .kugou
-            default: return nil
-            }
-        }()
-
-        // 自动模式下优先复用上次成功的单曲歌词来源。
-        let remembered: LyricSourcePreference? = (!preferWords && sourceOverride == nil && preferred == .auto)
-            ? cache.preferredSource(for: song)
-            : nil
         func finalize(_ result: LyricFetchResult) -> LyricFetchResult {
             if !result.lines.isEmpty, checkCurrent(), let pref = result.sourceKey?.preferenceSource {
                 cache.recordPreferredSource(pref, for: song)
@@ -103,6 +94,55 @@ struct LyricsClient: Sendable {
             }
         }
 
+        guard checkCurrent() else { throw CancellationError() }
+        let key = FinalLyricsCache.Key(songID: song.id, preferWords: preferWords, preferred: preferred)
+        let cached = finalCache?.lookup(key, forceRefresh: forceRefresh)
+        if let cached {
+            guard key.needsWordUpgrade(cached), sourceOverride != .lrclib else { return cached }
+            await onLineLyrics?(cached)
+        }
+
+        // Keep the search in the caller's cancellable task. A line preview never starts
+        // a second race, and the per-provider caches still decide when to retry the network.
+        var result = try await matchLyrics(
+            song, preferWords: preferWords, preferred: preferred, sourceOverride: sourceOverride,
+            forceRefresh: forceRefresh, isCurrent: isCurrent, onLineLyrics: cached == nil ? onLineLyrics : nil
+        )
+        guard checkCurrent() else { throw CancellationError() }
+        if let cached {
+            guard result.hasLyrics, result.lines.contains(where: \.hasWordTiming) else { return cached }
+            result = Self.fillingMissingTracks(of: result, from: cached)
+        }
+        finalCache?.store(result, for: key)
+        return finalize(result)
+    }
+
+    private func matchLyrics(
+        _ song: Song,
+        preferWords: Bool,
+        preferred: LyricSourcePreference,
+        sourceOverride: LyricSourcePreference?,
+        forceRefresh: Bool,
+        isCurrent: (@Sendable () -> Bool)?,
+        onLineLyrics: LinePreview?
+    ) async throws -> LyricFetchResult {
+        func checkCurrent() -> Bool {
+            !Task.isCancelled && (isCurrent?() ?? true)
+        }
+
+        let nativeSource: LyricSourcePreference? = {
+            switch song.platform {
+            case .netease: return .netease
+            case .qq: return .qq
+            case .kugou: return .kugou
+            default: return nil
+            }
+        }()
+
+        // 自动模式下优先复用上次成功的单曲歌词来源。
+        let remembered: LyricSourcePreference? = (!preferWords && sourceOverride == nil && preferred == .auto)
+            ? cache.preferredSource(for: song)
+            : nil
         // 逐字能力优先：QQ 逐字默认排第一；无 QQ 逐字时依次尝试 AMLL / 网易 / 酷狗等逐字源，
         // 均无逐字才回退最佳行歌词，并尽量借高优先级来源补齐翻译/音译副轨。
         let orderedSources = Self.wordFirstSourceOrder(
@@ -125,15 +165,16 @@ struct LyricsClient: Sendable {
                 preferWords: preferWords,
                 forceAMLL: forceAMLL,
                 forceRefresh: forceRefresh,
-                isCurrent: isCurrent
+                isCurrent: isCurrent,
+                onLineLyrics: preferWords ? onLineLyrics : nil
             )
             if let best = best, best.lines.contains(where: { $0.hasWordTiming }) {
-                return finalize(best)
+                return best
             }
         }
 
         if let best = best, !preferWords {
-            return finalize(best)
+            return best
         }
         // 逐字优先时行歌词不封顶：继续尝试其余逐字来源（网易 YRC / 酷狗 KRC / QQ QRC 等），
         // 找到逐字源时从已有行歌词补齐缺失译文/音译；都无逐字才回退最佳行歌词。
@@ -149,17 +190,20 @@ struct LyricsClient: Sendable {
                 isCurrent: isCurrent
             ) else { continue }
             if !preferWords || (sourceOverride == .lrclib && source == .lrclib) {
-                return finalize(result)
+                return result
             }
             if result.lines.contains(where: { $0.hasWordTiming }) {
                 let merged = Self.fillingMissingTracks(of: result, from: best)
-                return finalize(merged)
+                return merged
             }
-            if best == nil { best = result }
+            if best == nil {
+                best = result
+                if result.hasLyrics, checkCurrent() { await onLineLyrics?(result) }
+            }
         }
 
         if let best {
-            return finalize(best)
+            return best
         }
         return LyricFetchResult(lines: [], sourceKey: nil, sourceLabel: "无歌词")
     }
@@ -243,7 +287,8 @@ struct LyricsClient: Sendable {
         preferWords: Bool,
         forceAMLL: Bool,
         forceRefresh: Bool,
-        isCurrent: (@Sendable () -> Bool)?
+        isCurrent: (@Sendable () -> Bool)?,
+        onLineLyrics: LinePreview?
     ) async -> LyricFetchResult? {
         await withTaskGroup(of: (Bool, LyricFetchResult?).self) { group in
             for source in [primary, .amll] {
@@ -263,6 +308,10 @@ struct LyricsClient: Sendable {
             var nativeArrived = false
             var amllArrived = false
             for await (isAMLL, result) in group {
+                if native == nil, amll == nil, let result, result.hasLyrics,
+                   !result.lines.contains(where: \.hasWordTiming), !Task.isCancelled, isCurrent?() ?? true {
+                    await onLineLyrics?(result)
+                }
                 if isAMLL {
                     amll = result
                     amllArrived = true

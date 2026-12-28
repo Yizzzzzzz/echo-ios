@@ -259,8 +259,9 @@ final class DownloadStore: ObservableObject {
         cancel(songId: songId)
     }
 
-    func clearAllDownloaded() {
-        let completedIds = downloadedItems.map(\.id)
+    /// 仅删除确认时冻结的已完成下载 ID 集合，确认等待期间新完成的下载不受影响。
+    func clearDownloaded(ids: Set<String>) {
+        let completedIds = downloadedItems.map(\.id).filter { ids.contains($0) }
         for id in completedIds {
             if let idx = items.firstIndex(where: { $0.id == id }) {
                 if let filename = items[idx].filename {

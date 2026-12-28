@@ -21,6 +21,7 @@ struct DlnaCastView: View {
     @State private var volumeValue: Double = 50
     @State private var isAdjustingVolume = false
     @State private var showDiagnostics = false
+    @State private var removeDeviceConfirmation = DestructiveConfirmationState<DlnaSavedDevice>()
 
     var body: some View {
         NavigationStack {
@@ -79,6 +80,16 @@ struct DlnaCastView: View {
             }
             .onChange(of: manager.volume) { _, newValue in
                 if let newValue, !isAdjustingVolume { volumeValue = Double(newValue) }
+            }
+            .echoDestructiveConfirmation($removeDeviceConfirmation) { saved in
+                DestructiveConfirmationSpec(
+                    title: "移除已保存设备「\(saved.name)」？",
+                    message: "将从已保存的手动 DLNA 设备列表中删除该设备，下次连接需重新输入地址。",
+                    confirmTitle: "移除设备"
+                )
+            } onConfirm: { saved in
+                if editingDevice == saved { editAddress(nil) }
+                manager.removeManualDevice(saved)
             }
         }
         .playerSheet(expand: manualInputFocused)
@@ -248,8 +259,7 @@ struct DlnaCastView: View {
             Button("重新连接") { Task { await manager.reconnect(saved) } }
             Button("修改地址") { editAddress(saved) }
             Button("移除", role: .destructive) {
-                if editingDevice == saved { editAddress(nil) }
-                manager.removeManualDevice(saved)
+                removeDeviceConfirmation.request(saved)
             }
         } label: {
             Label("已保存设备", systemImage: "ellipsis.circle").labelStyle(.iconOnly)

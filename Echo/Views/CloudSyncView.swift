@@ -16,16 +16,23 @@ struct CloudSyncView: View {
     @AppStorage(CloudSyncAutoSync.autoSyncKey) private var autoSyncEnabled = true
     @State private var davPassword = ""
 
+    private enum DestructiveAction: Equatable {
+        case clearCoverMappings(count: Int)
+        case overwriteGitHubRemote(config: GitHubSyncConfig)
+    }
+
     @State private var syncing = false
     @State private var statusMessage = ""
     @State private var errorMessage = ""
     @State private var showWebDAVConflict = false
     @State private var webdavConflictDetail = ""
+    @State private var destructiveConfirmation = DestructiveConfirmationState<DestructiveAction>()
 
     private static let davLastMetaKey = "echo.sync.dav.lastRemoteMeta"
     private let service = CloudSyncService()
 
     var body: some View {
+        Group {
         Form {
             Section("本地文件备份") {
                 NavigationLink("导入 / 导出 JSON 备份") { BackupView() }
@@ -41,8 +48,7 @@ struct CloudSyncView: View {
             Section {
                 LabeledContent("已缓存封面映射数", value: "\(coverMappings.count)")
                 Button("清空封面 URL 映射", role: .destructive) {
-                    coverMappings.clear()
-                    statusMessage = "已清空本地封面 URL 映射。"
+                    destructiveConfirmation.request(.clearCoverMappings(count: coverMappings.count))
                 }
                 .disabled(coverMappings.count == 0)
             } header: {
@@ -74,8 +80,9 @@ struct CloudSyncView: View {
                     .buttonStyle(.borderless)
                     .disabled(syncing || !githubConfig.isValid)
                     Spacer()
-                    Button("仅上传覆盖") {
-                        Task { await pushGitHubOnly() }
+                    Button("仅上传覆盖", role: .destructive) {
+                        // 确认时冻结完整配置快照，拉取与上传都用同一目标。
+                        destructiveConfirmation.request(.overwriteGitHubRemote(config: githubConfig))
                     }
                     .buttonStyle(.borderless)
                     .disabled(syncing || !githubConfig.isValid)
@@ -156,6 +163,31 @@ struct CloudSyncView: View {
         } message: {
             Text(webdavConflictDetail)
         }
+        }
+        .echoDestructiveConfirmation($destructiveConfirmation) { action in
+            switch action {
+            case .clearCoverMappings(let count):
+                return DestructiveConfirmationSpec(
+                    title: "清空全部封面 URL 映射？",
+                    message: "将移除本地缓存的 \(count) 条封面 URL 映射记录，清空后需重新同步或拉取封面。",
+                    confirmTitle: "清空映射"
+                )
+            case .overwriteGitHubRemote(let config):
+                return DestructiveConfirmationSpec(
+                    title: "覆盖 GitHub 远端备份？",
+                    message: "将使用当前本地音乐库直接覆盖 \(config.owner)/\(config.repo):\(config.path)，未合并的远端修改将会丢失。",
+                    confirmTitle: "上传并覆盖远端"
+                )
+            }
+        } onConfirm: { action in
+            switch action {
+            case .clearCoverMappings:
+                coverMappings.clear()
+                statusMessage = "已清空本地封面 URL 映射。"
+            case .overwriteGitHubRemote(let config):
+                Task { await pushGitHubOnly(config: config) }
+            }
+        }
     }
 
     private var githubConfig: GitHubSyncConfig {
@@ -203,15 +235,15 @@ struct CloudSyncView: View {
         }
     }
 
-    private func pushGitHubOnly() async {
+    private func pushGitHubOnly(config: GitHubSyncConfig) async {
         syncing = true
         statusMessage = ""
         errorMessage = ""
         defer { syncing = false }
         do {
-            let remote = try await service.pullGitHub(githubConfig)
+            let remote = try await service.pullGitHub(config)
             let localData = try library.exportData()
-            try await service.pushGitHub(githubConfig, data: localData, sha: remote.sha)
+            try await service.pushGitHub(config, data: localData, sha: remote.sha)
             statusMessage = "已上传本地备份到 GitHub。"
         } catch {
             errorMessage = error.localizedDescription

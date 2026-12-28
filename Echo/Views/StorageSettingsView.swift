@@ -5,7 +5,7 @@ enum StorageClearTarget: Equatable, Identifiable, Sendable {
     case coverCache(bytes: Int64)
     case lyricsCache(bytes: Int64)
     case allCaches(playbackBytes: Int64, coverBytes: Int64, lyricsBytes: Int64)
-    case downloadedMusic(bytes: Int64, count: Int)
+    case downloadedMusic(bytes: Int64, count: Int, ids: Set<String>)
     case orphanFiles
 
     var id: String {
@@ -54,7 +54,7 @@ enum StorageClearTarget: Equatable, Identifiable, Sendable {
         case .coverCache(let bytes): return max(0, bytes)
         case .lyricsCache(let bytes): return max(0, bytes)
         case .allCaches(let p, let c, let l): return max(0, p) + max(0, c) + max(0, l)
-        case .downloadedMusic(let bytes, _): return max(0, bytes)
+        case .downloadedMusic(let bytes, _, _): return max(0, bytes)
         case .orphanFiles: return nil
         }
     }
@@ -70,7 +70,7 @@ enum StorageClearTarget: Equatable, Identifiable, Sendable {
         case .allCaches(let p, let c, let l):
             let total = max(0, p) + max(0, c) + max(0, l)
             return "将清理播放缓存（\(Self.formatBytes(p))）、封面缓存（\(Self.formatBytes(c))）与歌词缓存（\(Self.formatBytes(l))），共约 \(Self.formatBytes(total))；不影响已下载和本地导入音乐。"
-        case .downloadedMusic(let bytes, let count):
+        case .downloadedMusic(let bytes, let count, _):
             return "将删除全部 \(max(0, count)) 首已下载音乐（约 \(Self.formatBytes(bytes))），删除后无法离线播放。"
         case .orphanFiles:
             return "将扫描并清理播放缓存、下载目录与本地音乐目录中的孤立残留文件。"
@@ -116,12 +116,6 @@ struct StorageSettingsView: View {
     @AppStorage(CacheBehaviorSettings.streamCacheEnabledKey) private var streamCacheEnabled = true
     @AppStorage(CacheBehaviorSettings.prefetchNextEnabledKey) private var prefetchNextEnabled = true
     @AppStorage(CacheBehaviorSettings.prefetchWifiOnlyKey) private var prefetchWifiOnly = false
-
-    private var lyricsCacheDir: URL {
-        let fm = FileManager.default
-        return (fm.urls(for: .cachesDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory)
-            .appendingPathComponent("EchoLyricsCache", isDirectory: true)
-    }
 
     var body: some View {
         Form {
@@ -186,7 +180,8 @@ struct StorageSettingsView: View {
                     clearConfirmation.request(
                         .downloadedMusic(
                             bytes: downloads.totalDownloadedSize,
-                            count: downloads.downloadedItems.count
+                            count: downloads.downloadedItems.count,
+                            ids: Set(downloads.downloadedItems.map(\.id))
                         )
                     )
                 }
@@ -243,8 +238,8 @@ struct StorageSettingsView: View {
             await Task.detached(priority: .utility) { CoverImageCache.shared.clearAll() }.value
             clearLyricsCache()
             message = "已清理全部缓存"
-        case .downloadedMusic:
-            downloads.clearAllDownloaded()
+        case .downloadedMusic(_, _, let ids):
+            downloads.clearDownloaded(ids: ids)
             message = "已清理全部已下载音乐"
         case .orphanFiles:
             let c = await CacheStore.shared.sweepOrphans()
@@ -259,15 +254,18 @@ struct StorageSettingsView: View {
     private func refresh() async {
         cacheSize = await CacheStore.shared.totalSize()
         coverCacheSize = await Task.detached(priority: .utility) { CoverImageCache.shared.totalSize() }.value
-        lyricsCacheSize = directorySize(lyricsCacheDir)
+        lyricsCacheSize = await Task.detached(priority: .utility) {
+            Self.directorySize(LyricsCache.defaultDirectory) + Self.directorySize(FinalLyricsCache.defaultDirectory)
+        }.value
     }
 
     private func clearLyricsCache() {
         LyricsCache.shared.clearAll()
+        FinalLyricsCache.shared.clearAll()
         BiliSubtitleLoader.shared.clear()
     }
 
-    private func directorySize(_ dir: URL) -> Int64 {
+    private nonisolated static func directorySize(_ dir: URL) -> Int64 {
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey]) else { return 0 }
         return files.reduce(0) { sum, url in

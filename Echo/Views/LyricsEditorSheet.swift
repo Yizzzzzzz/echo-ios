@@ -15,6 +15,7 @@ struct LyricsEditorSheet: View {
     @State private var candidates: [LyricCandidate] = []
     @State private var isSearching = false
     @State private var statusMessage: String?
+    @State private var restoreConfirmation = DestructiveConfirmationState<String>()
 
     private let client = LyricsClient()
 
@@ -94,9 +95,7 @@ struct LyricsEditorSheet: View {
                     if LyricsOverrideStore.hasOverride(for: song.id) {
                         Section {
                             Button("恢复原版歌词", role: .destructive) {
-                                LyricsOverrideStore.removeOverride(for: song.id)
-                                if player.currentSong?.id == song.id { player.reloadLyrics() }
-                                dismiss()
+                                restoreConfirmation.request(song.id)
                             }
                         }
                     }
@@ -141,6 +140,17 @@ struct LyricsEditorSheet: View {
                     originalText = lrcText
                 }
             }
+            .echoDestructiveConfirmation($restoreConfirmation) { _ in
+                DestructiveConfirmationSpec(
+                    title: "恢复原版歌词？",
+                    message: "将删除这首歌曲的自定义歌词覆盖并恢复为在线/原版歌词，已编辑的内容无法恢复。",
+                    confirmTitle: "恢复原版歌词"
+                )
+            } onConfirm: { songId in
+                LyricsOverrideStore.removeOverride(for: songId)
+                if player.currentSong?.id == songId { player.reloadLyrics() }
+                dismiss()
+            }
         }
         .echoPresentedSemanticReset()
     }
@@ -153,6 +163,11 @@ struct LyricsEditorSheet: View {
         }
         let trimmed = lrcText.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty && !song.isBiliSubtitleEligible {
+            // 清空保存等同恢复原版：已有自定义歌词时走二次确认，不可绕过。
+            if LyricsOverrideStore.hasOverride(for: song.id) {
+                restoreConfirmation.request(song.id)
+                return
+            }
             LyricsOverrideStore.removeOverride(for: song.id)
         } else {
             LyricsOverrideStore.saveOverride(trimmed.isEmpty ? "" : lrcText, for: song.id)

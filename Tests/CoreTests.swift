@@ -142,7 +142,7 @@ extension CoreTests {
     }
 
     func testPlatformOrder() {
-        XCTAssertEqual(Platform.searchOrder, [.kugou, .kuwo, .netease, .bilibili, .migu, .qq])
+        XCTAssertEqual(Platform.searchOrder, [.kugou, .kuwo, .netease, .bilibili, .migu, .qq, .ximalaya])
     }
 }
 
@@ -245,39 +245,36 @@ extension CoreTests {
     }
 
     func testDefaultSourcesCatalogAndPendingPlanning() {
-        XCTAssertEqual(LxDefaultSources.all.count, 17)
-        XCTAssertEqual(LxDefaultSources.all.first?.slug, "changqing")
-        XCTAssertEqual(LxDefaultSources.all.last?.slug, "yuningxi")
-        XCTAssertEqual(
-            LxDefaultSources.all.first?.url,
-            "https://gh-proxy.org/raw.githubusercontent.com/pdone/lx-music-source/main/changqing/latest.js"
+        let catalog = LxDefaultSources.all
+        XCTAssertEqual(catalog.map(\.slug), [
+            "changqing", "feichangdao", "fish", "flower", "grass", "helloworld", "huanyin",
+            "huibq", "hyw", "jiexiang", "juhe", "qdy", "qingliang", "suyin", "xinghai", "xinglan", "yuningxi"
+        ])
+        for source in catalog {
+            let path = "\(source.slug)/latest.js"
+            XCTAssertEqual(source.candidateURLs.map(\.absoluteString), [
+                "https://gitee.com/a269180/echo-public/raw/master/sources/\(path)",
+                "https://gh-proxy.org/raw.githubusercontent.com/pdone/lx-music-source/main/\(path)",
+                "https://fastly.jsdelivr.net/gh/pdone/lx-music-source@main/\(path)",
+                "https://raw.githubusercontent.com/pdone/lx-music-source/main/\(path)"
+            ])
+            for url in source.candidateURLs {
+                XCTAssertEqual(LxDefaultSources.slug(forURL: " \(url.absoluteString)\n"), source.slug)
+                XCTAssertTrue(LxDefaultSources.isDefaultURL(url.absoluteString))
+            }
+        }
+        XCTAssertNil(LxDefaultSources.slug(forURL: "https://example.com/fish/latest.js"))
+        let fish = LxScript(id: UUID(), name: "ManualFish", text: "// body", enabled: false,
+                            sourceURL: catalog[2].candidateURLs[1].absoluteString)
+        let deleted = LxDefaultSources.migrateLegacyHandledURLs(
+            Set(catalog.prefix(3).map(\.canonicalURL)), existingScripts: [fish], storeDecodeFailed: false
         )
-        XCTAssertTrue(LxDefaultSources.isDefaultURL(LxDefaultSources.all[0].url))
-        XCTAssertFalse(LxDefaultSources.isDefaultURL("https://example.com/custom.js"))
-
-        let existing = LxScript(
-            id: UUID(),
-            name: "ManualFish",
-            text: "// body",
-            enabled: false,
-            sourceURL: LxDefaultSources.all[2].url
-        )
-        let handled: Set<String> = [LxDefaultSources.all[0].url]
-
-        let alreadyPresent = LxDefaultSources.alreadyPresentDefaultURLs(
-            handledURLs: handled,
-            existingScripts: [existing]
-        )
-        XCTAssertEqual(alreadyPresent, [LxDefaultSources.all[2].url])
-
+        XCTAssertEqual(deleted, ["changqing", "feichangdao"])
         let pending = LxDefaultSources.pendingDefaultSources(
-            handledURLs: handled,
-            existingScripts: [existing]
+            deletedSlugs: deleted, skippedSlugs: ["flower"], existingScripts: [fish]
         )
-        XCTAssertEqual(pending.count, 15)
-        XCTAssertFalse(pending.contains { $0.url == LxDefaultSources.all[0].url })
-        XCTAssertFalse(pending.contains { $0.url == LxDefaultSources.all[2].url })
-        XCTAssertEqual(pending.first?.slug, "feichangdao")
+        XCTAssertEqual(pending, Array(catalog.dropFirst(4)))
+        XCTAssertEqual(LxDefaultSources.missingDefaultSourcesForRestore(existingScripts: [fish]).count, 16)
     }
 }
 
@@ -325,3 +322,412 @@ extension CoreTests {
     }
 }
 #endif
+
+private actor DefaultSourceRequests {
+    private(set) var urls: [URL] = []
+
+    @discardableResult
+    func record(_ url: URL) -> Int {
+        urls.append(url)
+        return urls.count
+    }
+}
+
+final class LxDefaultSourcesTests: XCTestCase {
+    private static let valid = Data("lx.send('inited', {});".utf8)
+    private let scriptsKey = "echo.lx.scripts.v1"
+    private let deletedKey = "echo.lx.defaults.deleted.v1"
+    private let handledKey = "echo.lx.defaults.handled.v1"
+
+    private func makeDefaults() throws -> UserDefaults {
+        let suite = "echo.test.defaultSources.\(UUID().uuidString)"
+        addTeardownBlock { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        return try XCTUnwrap(UserDefaults(suiteName: suite))
+    }
+
+    @MainActor
+    func testFallbackOrderAndSessionDemotion() async throws {
+        let calls = DefaultSourceRequests()
+        let health = LxDefaultDomainHealth()
+        for source in LxDefaultSources.all {
+            let result = await LxScriptBatchImporter.fetchDefaultScriptWithFallback(
+                source: source, domainHealth: health
+            ) { url in
+                await calls.record(url)
+                switch url.host {
+                case "gitee.com": return (Data(), 503, nil)
+                case "gh-proxy.org" where source.slug == "changqing": throw URLError(.timedOut)
+                case "fastly.jsdelivr.net" where source.slug == "changqing":
+                    return (Data("<html>lx inited".utf8), 200, nil)
+                default: return (Self.valid, 200, "text/javascript")
+                }
+            }
+            let host = try result.get().usedHost
+            XCTAssertEqual(host, source.slug == "changqing" ? "raw.githubusercontent.com" : "gh-proxy.org")
+        }
+        let urls = await calls.urls
+        XCTAssertEqual(Array(urls.prefix(4)), LxDefaultSources.all[0].candidateURLs)
+        XCTAssertEqual(urls.filter { $0.host == "gitee.com" }.count, 3)
+        let ordered = await health.candidates(for: LxDefaultSources.all[0])
+        XCTAssertEqual(ordered.last?.host, "gitee.com")
+
+        let fresh = LxDefaultDomainHealth()
+        let result = await LxScriptBatchImporter.fetchDefaultScriptWithFallback(
+            source: LxDefaultSources.all[2], domainHealth: fresh
+        ) { url in
+            if url.host == "gitee.com" { throw URLError(.timedOut) }
+            if url.host == "gh-proxy.org" { return (Data(), 503, nil) }
+            return (Self.valid, 200, nil)
+        }
+        XCTAssertEqual(try result.get().usedHost, "fastly.jsdelivr.net")
+    }
+
+    @MainActor
+    func testInvalidDownloadsNeverPersistOrSuppressRetry() async throws {
+        let invalid = [
+            "", " \n\u{feff}", " \u{feff}<HTML>lx inited", "<!DOCTYPE html>lx inited",
+            #"{"error":"lx inited"}"#, #"["lx EVENT_NAMES"]"#, "inited", "lx", "alert(1)",
+            "lx inited" + String(repeating: "x", count: 2 * 1024 * 1024)
+        ]
+        for body in invalid {
+            XCTAssertThrowsError(try LxScriptBatchImporter.validateScriptText(body, contentType: nil))
+        }
+        XCTAssertThrowsError(try LxScriptBatchImporter.validateScriptText("lx inited", contentType: "Text/HTML; charset=UTF-8"))
+        XCTAssertNoThrow(try LxScriptBatchImporter.validateScriptText("lx.EVENT_NAMES", contentType: "text/plain"))
+        let defaults = try makeDefaults()
+        let calls = DefaultSourceRequests()
+        let store = LxScriptStore(userDefaults: defaults, fetcher: { url in
+            await calls.record(url)
+            return (Data("<html>lx inited</html>".utf8), 200, "text/plain")
+        })
+        await store.ensureDefaultSources()
+        let requests = await calls.urls
+        XCTAssertEqual(requests.count, 17 * 4)
+        XCTAssertEqual(store.persistCount, 0)
+        XCTAssertNil(defaults.data(forKey: scriptsKey))
+        XCTAssertNil(defaults.object(forKey: handledKey))
+        XCTAssertEqual(defaults.stringArray(forKey: deletedKey), [])
+        XCTAssertTrue(store.hasPendingDefaultSources)
+        guard case .failed(17, _) = store.defaultSeedState else { return XCTFail("Missing failure state") }
+    }
+
+    @MainActor
+    func testPartialBatchSurvivesRestartAndResumes() async throws {
+        let defaults = try makeDefaults()
+        let calls = DefaultSourceRequests()
+        // Snapshot the persisted store while the second batch is in flight, after six responses.
+        var snapshot: Data?
+        let snapshotAfterSix: @MainActor @Sendable () -> Void = {
+            snapshot = defaults.data(forKey: "echo.lx.scripts.v1")
+        }
+        let store = LxScriptStore(userDefaults: defaults, fetcher: { url in
+            let index = await calls.record(url)
+            if index == 7 { await snapshotAfterSix() }
+            if index > 6 { throw URLError(.timedOut) }
+            return (Self.valid, 200, nil)
+        })
+        await store.ensureDefaultSources()
+        guard case .partialFailure(6, 11, _) = store.defaultSeedState else { return XCTFail("Expected 6 successes") }
+        let restored = try makeDefaults()
+        restored.set(try XCTUnwrap(snapshot), forKey: scriptsKey)
+        let nextCalls = DefaultSourceRequests()
+        let resumed = LxScriptStore(userDefaults: restored, fetcher: { url in
+            await nextCalls.record(url)
+            return (Self.valid, 200, nil)
+        })
+        XCTAssertEqual(resumed.scripts.count, 4)
+        await resumed.ensureDefaultSources()
+        let urls = await nextCalls.urls
+        XCTAssertEqual(urls.count, 13)
+        XCTAssertEqual(resumed.scripts.compactMap(\.sourceURL), LxDefaultSources.all.map(\.canonicalURL))
+        XCTAssertEqual(resumed.persistCount, 4)
+    }
+
+    @MainActor
+    func testMigrationDistinguishesEmptyDeletedAndCorruptStores() async throws {
+        let catalog = LxDefaultSources.all
+        let legacy = catalog.map { $0.candidateURLs[1].absoluteString }
+        for bytes in [Data(), Data("[]".utf8), Data("broken".utf8)] {
+            let defaults = try makeDefaults()
+            defaults.set(bytes, forKey: scriptsKey)
+            defaults.set(legacy, forKey: handledKey)
+            let store = LxScriptStore(userDefaults: defaults, fetcher: { _ in (Self.valid, 200, nil) })
+            await store.ensureDefaultSources()
+            let corrupt = bytes.count > 2
+            XCTAssertEqual(store.scripts.count, corrupt ? 17 : 0)
+            XCTAssertEqual(defaults.stringArray(forKey: deletedKey)?.count, corrupt ? 0 : 17)
+            XCTAssertTrue(defaults.bool(forKey: "echo.lx.defaults.migrated.v2"))
+        }
+
+        let defaults = try makeDefaults()
+        let existing = LxScript(id: UUID(), name: "A", text: "original", enabled: false,
+                                sourceURL: catalog[0].candidateURLs[2].absoluteString)
+        defaults.set(try JSONEncoder().encode([existing]), forKey: scriptsKey)
+        defaults.set(Array(legacy.prefix(3)), forKey: handledKey)
+        let store = LxScriptStore(userDefaults: defaults, fetcher: { _ in (Self.valid, 200, nil) })
+        XCTAssertEqual(defaults.stringArray(forKey: deletedKey), ["feichangdao", "fish"])
+        await store.ensureDefaultSources()
+        XCTAssertEqual(store.scripts.count, 15)
+        store.delete(id: existing.id)
+        let restarted = LxScriptStore(userDefaults: defaults, fetcher: { _ in
+            XCTFail("Deleted defaults must stay deleted")
+            return (Self.valid, 200, nil)
+        })
+        await restarted.ensureDefaultSources()
+        XCTAssertEqual(restarted.scripts.count, 14)
+        XCTAssertEqual(defaults.stringArray(forKey: deletedKey), ["changqing", "feichangdao", "fish"])
+    }
+
+    @MainActor
+    func testRestoreOnlyFillsMissingSourcesAndSkipsNames() async throws {
+        let defaults = try makeDefaults()
+        let catalog = LxDefaultSources.all
+        var kept = catalog.prefix(10).enumerated().map { index, source in
+            LxScript(id: UUID(), name: source.slug, text: "original", enabled: index >= 2,
+                     sourceURL: source.candidateURLs[index % 4].absoluteString, pinned: index == 0)
+        }
+        kept.append(LxScript(id: UUID(), name: "Custom", text: "local", enabled: true))
+        defaults.set(try JSONEncoder().encode(kept), forKey: scriptsKey)
+        defaults.set(catalog.map(\.canonicalURL), forKey: handledKey)
+        let calls = DefaultSourceRequests()
+        let store = LxScriptStore(userDefaults: defaults, fetcher: { url in
+            await calls.record(url)
+            return (Self.valid, 200, nil)
+        })
+        await store.ensureDefaultSources()
+        XCTAssertEqual(store.persistCount, 0)
+        await store.restoreDefaultSources()
+        await store.restoreDefaultSources()
+        await store.ensureDefaultSources(trigger: .foreground)
+        XCTAssertEqual(store.scripts.count, 18)
+        XCTAssertEqual(store.scripts.prefix(11).map(\.id), kept.map(\.id))
+        XCTAssertEqual(store.scripts.prefix(11).map(\.enabled), kept.map(\.enabled))
+        XCTAssertEqual(store.scripts.prefix(11).map(\.pinned), kept.map(\.pinned))
+        XCTAssertEqual(store.scripts.prefix(11).map(\.text), kept.map(\.text))
+        XCTAssertEqual(defaults.stringArray(forKey: deletedKey), [])
+        let requests = await calls.urls
+        XCTAssertEqual(requests.count, 7)
+
+        let last = try XCTUnwrap(store.scripts.last)
+        store.delete(id: last.id)
+        let custom = try store.importScript(text: "user", name: last.name.uppercased())
+        await store.restoreDefaultSources()
+        XCTAssertEqual(store.scripts.last?.id, custom.id)
+        XCTAssertFalse(store.hasPendingDefaultSources)
+        XCTAssertEqual(defaults.stringArray(forKey: deletedKey), [])
+        store.delete(id: custom.id)
+        await store.restoreDefaultSources()
+        XCTAssertEqual(store.scripts.last?.name, last.name)
+        XCTAssertEqual(store.scripts.count, 18)
+    }
+
+    @MainActor
+    func testEditsDuringRestoreTakePrecedenceOverDownloadedBatch() async throws {
+        let defaults = try makeDefaults()
+        let catalog = LxDefaultSources.all
+        defaults.set(catalog.map(\.slug), forKey: deletedKey)
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        let (resume, release) = AsyncStream<Void>.makeStream()
+        let store = LxScriptStore(userDefaults: defaults, fetcher: { url in
+            if url.absoluteString == catalog[0].canonicalURL {
+                signal.finish()
+                for await _ in resume {}
+            }
+            return (Self.valid, 200, nil)
+        })
+        let loading = Task { await store.restoreDefaultSources() }
+        for await _ in started {}
+        defer { release.finish() }
+        let removed = try store.importScript(text: "lx inited", sourceURL: catalog[0].candidateURLs[1].absoluteString)
+        store.delete(id: removed.id)
+        let kept = try store.importScript(text: "lx inited", name: "Local",
+                                          sourceURL: catalog[1].candidateURLs[2].absoluteString)
+        store.setEnabled(id: kept.id, enabled: false)
+        release.finish()
+        await loading.value
+        XCTAssertEqual(store.scripts.count, 16)
+        XCTAssertEqual(store.scripts.first?.id, kept.id)
+        XCTAssertEqual(store.scripts.first?.enabled, false)
+        XCTAssertEqual(defaults.stringArray(forKey: deletedKey), [catalog[0].slug])
+        XCTAssertFalse(store.hasPendingDefaultSources)
+    }
+
+    @MainActor
+    func testConcurrentRequestsJoinOneRoundAndEmptyPendingDoesNothing() async throws {
+        let calls = DefaultSourceRequests()
+        let store = LxScriptStore(userDefaults: try makeDefaults(), fetcher: { url in
+            await calls.record(url)
+            try await Task.sleep(for: .milliseconds(2))
+            return (Self.valid, 200, nil)
+        })
+        let tasks = (0..<3).map { _ in
+            Task { @MainActor in
+                await store.ensureDefaultSources(trigger: .manualRetry)
+                XCTAssertEqual(store.scripts.count, 17)
+            }
+        }
+        for task in tasks { await task.value }
+        await store.ensureDefaultSources(trigger: .networkRecovered)
+        await store.ensureDefaultSources(trigger: .foreground)
+        await store.restoreDefaultSources()
+        let urls = await calls.urls
+        XCTAssertEqual(urls.count, 17)
+        XCTAssertEqual(store.persistCount, 5)
+        XCTAssertEqual(store.defaultSeedState, .idle)
+    }
+
+    @MainActor
+    func testRecoveryDuringSlowRoundRetriesOnlyEarlyFailures() async throws {
+        let defaults = try makeDefaults()
+        let calls = DefaultSourceRequests()
+        var uptime: TimeInterval = 0
+        let store = LxScriptStore(userDefaults: defaults, fetcher: { url in
+            let index = await calls.record(url)
+            if url.path.contains("/changqing/"), index <= 20 { throw URLError(.timedOut) }
+            try await Task.sleep(for: .milliseconds(3))
+            return (Self.valid, 200, nil)
+        }, now: { uptime })
+        let startup = Task { await store.ensureDefaultSources() }
+        while !store.defaultSeedState.isSeeding && store.scripts.isEmpty { await Task.yield() }
+        uptime = 20
+        let ready = await store.waitForAutomaticRetry()
+        XCTAssertTrue(ready)
+        XCTAssertEqual(store.scripts.count, 16)
+        await startup.value
+        await store.ensureDefaultSources(trigger: .networkRecovered)
+        let urls = await calls.urls
+        XCTAssertEqual(urls.count, 21)
+        XCTAssertEqual(store.scripts.count, 17)
+        XCTAssertEqual(store.defaultSeedState, .idle)
+    }
+
+    @MainActor
+    func testCooldownCapAndManualBypass() async throws {
+        let calls = DefaultSourceRequests()
+        var uptime: TimeInterval = 0
+        let store = LxScriptStore(userDefaults: try makeDefaults(), fetcher: { url in
+            await calls.record(url)
+            throw URLError(.notConnectedToInternet)
+        }, now: { uptime })
+        for (time, rounds) in [(0, 1), (14, 1), (15, 2), (59, 2), (60, 3), (120, 3)] {
+            uptime = TimeInterval(time)
+            await store.ensureDefaultSources(trigger: .foreground)
+            let count = await calls.urls.count
+            XCTAssertEqual(count, rounds * 17 * 4)
+        }
+        XCTAssertNil(store.automaticRetryDelay)
+        await store.ensureDefaultSources(trigger: .manualRetry)
+        await store.restoreDefaultSources()
+        let count = await calls.urls.count
+        XCTAssertEqual(count, 5 * 17 * 4)
+    }
+
+    @MainActor
+    func testEmptyStartupProbeCanRunOnceAfterSeeding() async throws {
+        let store = LxScriptStore(userDefaults: try makeDefaults(), fetcher: { _ in (Self.valid, 200, nil) })
+        let calls = DefaultSourceRequests()
+        let probe = LxProbeCoordinator(store: store, isOnline: { true }, yieldToPlayback: {}) {
+            scripts, _, _, onResult in
+            for script in scripts {
+                if let url = script.sourceURL.flatMap(URL.init(string:)) { await calls.record(url) }
+                await onResult(script.id, .timeout(1))
+            }
+        }
+        await probe.probeOnStartupIfNeeded()
+        XCTAssertTrue(probe.results.isEmpty)
+        await store.ensureDefaultSources(trigger: .networkRecovered)
+        await probe.probeOnStartupIfNeeded()
+        await probe.probeOnStartupIfNeeded()
+        let count = await calls.urls.count
+        XCTAssertEqual(count, 17)
+        XCTAssertEqual(probe.results.count, 17)
+    }
+}
+
+final class LxProbeDecisionTests: XCTestCase {
+    private func script(_ enabled: Bool) -> LxScript {
+        LxScript(id: UUID(), name: "Test", text: "//", enabled: enabled)
+    }
+
+    func testOnlyManualProbeChangesEnabledStateAndRespectsManualOff() {
+        let slow = script(true), broken = script(true), recovered = script(false), off = script(false)
+        let checking = script(true), unprobed = script(true)
+        let scripts = [slow, broken, recovered, off, checking, unprobed]
+        let results: [UUID: LxProbeResult] = [
+            slow.id: .timeout(5000), broken.id: .unavailable(10, "err"),
+            recovered.id: .available(20, ["KW"]), off.id: .available(5, ["KG"]),
+            checking.id: .checking
+        ]
+        let manual = LxProbeDecision.evaluate(results: results, scripts: scripts, manualOff: [off.id], trigger: .manual)
+        XCTAssertEqual(manual.changes, [slow.id: false, broken.id: false, recovered.id: true])
+        XCTAssertFalse(manual.allFailed)
+        let startup = LxProbeDecision.evaluate(results: results, scripts: scripts, manualOff: [off.id], trigger: .startup)
+        XCTAssertTrue(startup.changes.isEmpty)
+    }
+
+    func testAllTimeoutOrUnavailablePreservesEverySwitch() {
+        let a = script(true), b = script(true), c = script(false)
+        let decision = LxProbeDecision.evaluate(
+            results: [a.id: .timeout(5000), b.id: .unavailable(5, "err"), c.id: .timeout(5000)],
+            scripts: [a, b, c], manualOff: [], trigger: .manual
+        )
+        XCTAssertTrue(decision.allFailed)
+        XCTAssertTrue(decision.changes.isEmpty)
+    }
+
+    @MainActor
+    func testManualProbeRecoversAutoDisabledOnlyAcrossRestarts() async throws {
+        let suite = "echo.test.probe.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let legacy = script(false), off = script(true), healthy = script(true)
+        defaults.set(true, forKey: "echo.lx.defaults.migrated.v2")
+        defaults.set(try JSONEncoder().encode([legacy, off, healthy]), forKey: "echo.lx.scripts.v1")
+        let store = LxScriptStore(userDefaults: defaults)
+        store.setEnabled(id: off.id, enabled: false)
+        let allAvailable: LxProbeCoordinator.ProbeRunner = { scripts, _, _, report in
+            for script in scripts { await report(script.id, .available(10, ["KG"])) }
+        }
+        let first = LxProbeCoordinator(store: store, runner: allAvailable)
+        await first.probeManually()
+        XCTAssertEqual(Set(first.results.keys), [legacy.id, off.id, healthy.id])
+        XCTAssertEqual(store.scripts.map(\.enabled), [false, false, true])
+
+        store.setEnabled(id: legacy.id, enabled: true)
+        let mixed = LxProbeCoordinator(store: store, runner: { scripts, _, _, report in
+            for script in scripts {
+                await report(script.id, script.id == legacy.id ? .timeout(5000) : .available(10, ["KG"]))
+            }
+        })
+        let writes = store.persistCount
+        await mixed.probeManually()
+        XCTAssertEqual(store.persistCount, writes + 1)
+        XCTAssertEqual(store.scripts.map(\.id), [off.id, healthy.id, legacy.id])
+        XCTAssertEqual(store.scripts.map(\.enabled), [false, true, false])
+
+        let restarted = LxScriptStore(userDefaults: defaults)
+        XCTAssertEqual(restarted.scripts.map(\.enabled), [false, true, false])
+        await LxProbeCoordinator(store: restarted, runner: allAvailable).probeManually()
+        XCTAssertEqual(restarted.scripts.map(\.enabled), [false, true, true])
+        XCTAssertEqual(restarted.persistCount, 1)
+    }
+
+    @MainActor
+    func testManualAllFailedWarnsAndDoesNotPersist() async throws {
+        let suite = "echo.test.probe.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = LxScriptStore(userDefaults: defaults)
+        let a = try store.importScript(text: "// A")
+        let b = try store.importScript(text: "// B")
+        let writes = store.persistCount
+        let probe = LxProbeCoordinator(store: store, runner: { scripts, _, _, report in
+            for script in scripts { await report(script.id, .timeout(5000)) }
+        })
+        await probe.probeManually()
+        XCTAssertTrue(probe.summary.contains("检查网络"))
+        XCTAssertEqual(store.scripts.map(\.id), [a.id, b.id])
+        XCTAssertTrue(store.scripts.allSatisfy(\.enabled))
+        XCTAssertEqual(store.persistCount, writes)
+    }
+}

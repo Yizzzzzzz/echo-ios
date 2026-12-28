@@ -699,7 +699,10 @@ enum SourceSwitchOutcome: Equatable, Sendable {
         if let resolverError = error as? ResolverError, resolverError == .previewOnly {
             return .failed(requested: requested, reason: "仅获取到试听片段")
         }
-        if requested == .direct && songPlatform != .netease && songPlatform != .kugou && songPlatform != .bilibili {
+        if let xmError = error as? XimalayaError {
+            return .failed(requested: requested, reason: xmError.localizedDescription)
+        }
+        if requested == .direct && !Resolver.supportsDirectPlayback(for: songPlatform) {
             return .failed(requested: requested, reason: "\(songPlatform.displayName)暂不支持原平台直链")
         }
         return .failed(requested: requested, reason: "暂无可用音源")
@@ -747,7 +750,7 @@ struct Resolver: Sendable {
 
     static func supportsDirectPlayback(for platform: Platform) -> Bool {
         switch platform {
-        case .netease, .kugou, .bilibili:
+        case .netease, .kugou, .bilibili, .ximalaya:
             return true
         case .kuwo, .migu, .qq:
             return false
@@ -866,6 +869,19 @@ struct Resolver: Sendable {
                 throw URLError(.resourceUnavailable)
             }
             return audio
+        }
+
+        if song.platform == .ximalaya {
+            let id = "direct:" + song.id
+            try Task.checkCancellation()
+            guard isEpochCurrent() else { throw ResolverError.staleRequest }
+            guard !ledger.containsCandidate(id) else { throw URLError(.resourceUnavailable) }
+            let rawAudio = try await direct(song, quality: quality, expectedDuration: song.duration)
+            guard let accepted = ledger.accept(rawAudio, id: id) else {
+                try Task.checkCancellation()
+                throw URLError(.resourceUnavailable)
+            }
+            return accepted
         }
 
         // Pin / fixed source lookup (skipped during listen-together or retry attempts).
@@ -1509,6 +1525,19 @@ struct Resolver: Sendable {
                 }
             }
             return nil
+        case .ximalaya:
+            let cookie = await MainActor.run {
+                PlatformCredentialStore.shared.loadCredentialIfEnabled(for: .ximalaya)
+            }
+            let client = XimalayaClient(session: search.session)
+            let audio = try await client.directURL(trackId: song.platformId, cookie: cookie)
+            return ResolvedAudio(
+                url: audio.url,
+                sourceName: song.platform.displayName,
+                headers: XimalayaClient.playbackHeaders(for: [audio.url] + audio.backupURLs, cookie: cookie),
+                backupURLs: audio.backupURLs,
+                playbackSource: directSource
+            )
         default: return nil
         }
     }

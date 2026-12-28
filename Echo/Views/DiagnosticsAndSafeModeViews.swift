@@ -5,6 +5,7 @@ struct LogsListView: View {
     @ObservedObject private var store = LogStore.shared
     @State private var selectedLevel: AppLogLevel? = nil
     @State private var query = ""
+    @State private var clearConfirmation = DestructiveConfirmationState<Int>()
 
     private var filtered: [AppLogEntry] {
         store.entries.reversed().filter { entry in
@@ -70,12 +71,21 @@ struct LogsListView: View {
                 .disabled(store.entries.isEmpty)
 
                 Button(role: .destructive) {
-                    store.clear()
+                    clearConfirmation.request(store.entries.count)
                 } label: {
                     Image(systemName: "trash")
                 }
                 .disabled(store.entries.isEmpty)
             }
+        }
+        .echoDestructiveConfirmation($clearConfirmation) { count in
+            DestructiveConfirmationSpec(
+                title: "清空全部应用日志？",
+                message: "将永久删除当前记录的 \(count) 条应用日志，清空后无法恢复。",
+                confirmTitle: "清空日志"
+            )
+        } onConfirm: { _ in
+            store.clear()
         }
     }
 
@@ -92,6 +102,7 @@ struct LogsListView: View {
 @MainActor
 struct CrashListView: View {
     @ObservedObject private var manager = CrashAndSafeModeManager.shared
+    @State private var clearConfirmation = DestructiveConfirmationState<Int>()
 
     var body: some View {
         List {
@@ -142,12 +153,21 @@ struct CrashListView: View {
                     Image(systemName: "square.and.arrow.up")
                 }
                 Button(role: .destructive) {
-                    manager.clearCrashes()
+                    clearConfirmation.request(manager.crashes.count)
                 } label: {
                     Image(systemName: "trash")
                 }
                 .disabled(manager.crashes.isEmpty)
             }
+        }
+        .echoDestructiveConfirmation($clearConfirmation) { count in
+            DestructiveConfirmationSpec(
+                title: "清空全部崩溃记录？",
+                message: "将永久删除本地保存的 \(count) 条崩溃记录，清空后无法恢复。",
+                confirmTitle: "清空崩溃记录"
+            )
+        } onConfirm: { _ in
+            manager.clearCrashes()
         }
     }
 }
@@ -158,9 +178,16 @@ struct SafeModeView: View {
     @ObservedObject private var manager = CrashAndSafeModeManager.shared
     var onContinueNormal: (() -> Void)? = nil
 
+    private enum SafeModeResetTarget: Equatable {
+        case generalSettings
+        case lyricsOverrides
+        case themeAndBackground
+    }
+
     @State private var statusMessage = ""
     @State private var playbackCacheSize: Int64 = 0
     @State private var confirmClearCache = StorageClearConfirmationState()
+    @State private var resetConfirmation = DestructiveConfirmationState<SafeModeResetTarget>()
 
     var body: some View {
         NavigationStack {
@@ -185,8 +212,7 @@ struct SafeModeView: View {
 
                 Section("分项重置") {
                     Button("重置通用设置", role: .destructive) {
-                        manager.resetGeneralSettings()
-                        statusMessage = "已重置通用设置。"
+                        resetConfirmation.request(.generalSettings)
                     }
                     Button("清空音频播放缓存", role: .destructive) {
                         Task {
@@ -195,13 +221,10 @@ struct SafeModeView: View {
                         }
                     }
                     Button("清空歌词偏好与覆盖", role: .destructive) {
-                        manager.clearLyricsOverrides()
-                        statusMessage = "已清空歌词偏好与覆盖设置。"
+                        resetConfirmation.request(.lyricsOverrides)
                     }
                     Button("恢复默认主题与背景", role: .destructive) {
-                        theme.resetToDefault()
-                        BackgroundSettingsStore.shared.restoreDefaults()
-                        statusMessage = "已恢复默认主题与背景设置。"
+                        resetConfirmation.request(.themeAndBackground)
                     }
                 }
 
@@ -255,6 +278,41 @@ struct SafeModeView: View {
             }
             .task {
                 playbackCacheSize = await CacheStore.shared.totalSize()
+            }
+        }
+        .echoDestructiveConfirmation($resetConfirmation) { target in
+            switch target {
+            case .generalSettings:
+                return DestructiveConfirmationSpec(
+                    title: "重置通用设置？",
+                    message: "将把启动页、首页分组、播放与通用偏好恢复为默认值，无法自动撤销。",
+                    confirmTitle: "重置通用设置"
+                )
+            case .lyricsOverrides:
+                return DestructiveConfirmationSpec(
+                    title: "清空歌词偏好与覆盖？",
+                    message: "将删除所有歌曲的自定义编辑歌词、逐歌偏移设置及歌词偏好，无法恢复。",
+                    confirmTitle: "清空歌词覆盖"
+                )
+            case .themeAndBackground:
+                return DestructiveConfirmationSpec(
+                    title: "恢复默认主题与背景？",
+                    message: "将重置主题色、种子色设置并清除已保存的自定义应用背景图片。",
+                    confirmTitle: "恢复默认外观"
+                )
+            }
+        } onConfirm: { target in
+            switch target {
+            case .generalSettings:
+                manager.resetGeneralSettings()
+                statusMessage = "已重置通用设置。"
+            case .lyricsOverrides:
+                manager.clearLyricsOverrides()
+                statusMessage = "已清空歌词偏好与覆盖设置。"
+            case .themeAndBackground:
+                theme.resetToDefault()
+                BackgroundSettingsStore.shared.restoreDefaults()
+                statusMessage = "已恢复默认主题与背景设置。"
             }
         }
     }

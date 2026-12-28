@@ -237,7 +237,7 @@ final class BiliSubtitleLyricsTests: XCTestCase {
     func testCCBeforeCachedWordsThenRestoreManualOnMiss() async throws {
         let api = SubtitleFixture()
         let loader = BiliSubtitleLoader(api: api, credential: { "SESSDATA=x" })
-        var client = LyricsClient(cache: LyricsCache())
+        var client = LyricsClient(cache: LyricsCache(), finalCache: nil)
         client.subtitleLoader = { loader }
         let song = video()
         let name = UUID().uuidString
@@ -264,7 +264,7 @@ final class BiliSubtitleLyricsTests: XCTestCase {
     func testDownloadedLyricsFollowPreferredSourceAndOrdinaryWordsStillWin() async throws {
         let api = SubtitleFixture()
         let loader = BiliSubtitleLoader(api: api, credential: { nil })
-        var client = LyricsClient(cache: LyricsCache())
+        var client = LyricsClient(cache: LyricsCache(), finalCache: nil)
         client.subtitleLoader = { loader }
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".m4a")
         let sidecar = file.deletingPathExtension().appendingPathExtension("lrc")
@@ -368,7 +368,7 @@ final class BiliSubtitleLyricsTests: XCTestCase {
     func testClearingCCDuringFetchRetriesOnceThenFallsBackToSavedLyrics() async throws {
         let api = SubtitleFixture()
         let loader = BiliSubtitleLoader(api: api, credential: { "SESSDATA=x" })
-        let client = LyricsClient(cache: LyricsCache(), subtitleLoader: { loader })
+        let client = LyricsClient(cache: LyricsCache(), finalCache: nil, subtitleLoader: { loader })
         let name = UUID().uuidString
         let defaults = UserDefaults(suiteName: name)!
         defer { defaults.removePersistentDomain(forName: name); api.onList = nil }
@@ -401,7 +401,7 @@ final class BiliSubtitleLyricsTests: XCTestCase {
     func testStaleOrCancelledPlayerRequestDoesNotRetryCC() async throws {
         let api = SubtitleFixture()
         let loader = BiliSubtitleLoader(api: api, credential: { "SESSDATA=x" })
-        let client = LyricsClient(cache: LyricsCache(), subtitleLoader: { loader })
+        let client = LyricsClient(cache: LyricsCache(), finalCache: nil, subtitleLoader: { loader })
         let selection = LyricSelection(song: video(), source: nil, choice: .init(biliSubtitleEnabled: true))
         let tracker = PlaybackRequestEpoch()
         let epoch = tracker.current

@@ -7,6 +7,7 @@ struct PlatformAccountsView: View {
 
     @State private var editingPlatform: CredentialPlatform?
     @State private var draftCookie = ""
+    @State private var overwriteCookieConfirmation = DestructiveConfirmationState<CredentialPlatform>()
     @State private var logoutTarget: CredentialPlatform?
     @State private var noticeMessage: String?
     @State private var pendingNoticeMessage: String?
@@ -69,7 +70,7 @@ struct PlatformAccountsView: View {
                         } label: {
                             Label(meta.length > 0 ? "重新登录" : "登录", systemImage: "qrcode.viewfinder")
                         }
-                    } else {
+                    } else if platform != .ximalaya {
                         Button {
                             qrLoginPlatform = platform
                         } label: {
@@ -120,22 +121,33 @@ struct PlatformAccountsView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button("取消") { editingPlatform = nil }
+                        Button("取消") {
+                            overwriteCookieConfirmation.cancel()
+                            editingPlatform = nil
+                        }
                     }
                     ToolbarItem(placement: .confirmationAction) {
                         Button("保存") {
-                            if store.saveCredential(draftCookie, for: platform) {
-                                PlatformProfileStorage.clear(for: platform)
-                                profileRefreshToken += 1
-                                noticeMessage = "已将 \(platform.displayName) 凭据保存至 Keychain（状态：未验证）。"
+                            let existingLength = store.meta(for: platform).length
+                            if DestructiveActionPolicy.requiresCookieOverwriteConfirmation(
+                                existingCredentialLength: existingLength
+                            ) {
+                                overwriteCookieConfirmation.request(platform)
                             } else {
-                                noticeMessage = "保存失败，请确认内容非空。"
+                                commitCookieSave(for: platform)
                             }
-                            draftCookie = ""
-                            editingPlatform = nil
                         }
                         .disabled(draftCookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
+                }
+                .echoDestructiveConfirmation($overwriteCookieConfirmation) { target in
+                    DestructiveConfirmationSpec(
+                        title: "覆盖已有 \(target.displayName) Cookie？",
+                        message: "将替换 Keychain 中已保存的凭据，并清除当前缓存的账号资料，原 Cookie 无法恢复。",
+                        confirmTitle: "覆盖保存"
+                    )
+                } onConfirm: { target in
+                    commitCookieSave(for: target)
                 }
             }
         }
@@ -193,9 +205,21 @@ struct PlatformAccountsView: View {
         }
     }
 
+    private func commitCookieSave(for platform: CredentialPlatform) {
+        if store.saveCredential(draftCookie, for: platform) {
+            PlatformProfileStorage.clear(for: platform)
+            profileRefreshToken += 1
+            noticeMessage = "已将 \(platform.displayName) 凭据保存至 Keychain（状态：未验证）。"
+        } else {
+            noticeMessage = "保存失败，请确认内容非空。"
+        }
+        draftCookie = ""
+        editingPlatform = nil
+    }
+
     private func accountSubtitle(for platform: CredentialPlatform, meta: PlatformCredentialMeta) -> String {
         guard meta.length > 0 else {
-            return "扫码或粘贴 Cookie 登录"
+            return platform == .ximalaya ? "暂不支持扫码，请粘贴 Cookie 登录" : "扫码或粘贴 Cookie 登录"
         }
         if let savedNick = PlatformProfileStorage.nickname(for: platform) {
             return savedNick
@@ -244,7 +268,7 @@ struct PlatformAccountsView: View {
 // MARK: - Bilibili QR Login Sheet
 
 @MainActor
-private struct BiliQrLoginSheet: View {
+struct BiliQrLoginSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let onComplete: (String) -> Void
@@ -257,8 +281,12 @@ private struct BiliQrLoginSheet: View {
     @State private var isExpired = false
     @State private var isNetworkPaused = false
     @State private var isLoading = false
+    @State private var isSavingQr = false
+    @State private var saveQrResult: QrPhotoSaveResult?
     @State private var pollTask: Task<Void, Never>?
     @State private var resumePollAction: (() -> Void)?
+    @State private var overwriteConfirmation = DestructiveConfirmationState<CredentialPlatform>()
+    @State private var overwriteConfirmed = false
 
     private static let maxConsecutiveErrors = 10
     private static let maxErrorStreakSeconds: TimeInterval = 30
@@ -330,6 +358,17 @@ private struct BiliQrLoginSheet: View {
                             .foregroundStyle(.red)
                             .multilineTextAlignment(.center)
                     }
+                    if let saveQrResult {
+                        Text(saveQrResult.message)
+                            .font(.caption)
+                            .foregroundStyle(saveQrResult.isError ? Color.red : Color.green)
+                            .multilineTextAlignment(.center)
+                    } else if qrImage != nil && !isExpired {
+                        Text(QrAlbumScanHelper.sameDeviceHint(for: .bilibili))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
                 }
                 .padding(.horizontal, 24)
 
@@ -341,6 +380,15 @@ private struct BiliQrLoginSheet: View {
                             Label("继续等待", systemImage: "play.circle")
                         }
                         .buttonStyle(.borderedProminent)
+                    }
+                    if let qrImage, !isExpired {
+                        Button {
+                            saveCurrentQr(qrImage)
+                        } label: {
+                            Label(isSavingQr ? "保存中…" : "保存二维码", systemImage: "square.and.arrow.down")
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isLoading || isSavingQr)
                     }
                     Button {
                         startQrFlow()
@@ -364,6 +412,16 @@ private struct BiliQrLoginSheet: View {
             .onAppear {
                 startQrFlow()
             }
+            .echoDestructiveConfirmation($overwriteConfirmation) { _ in
+                DestructiveConfirmationSpec(
+                    title: "覆盖已有哔哩哔哩凭据？",
+                    message: "扫码登录成功后将覆盖当前保存的哔哩哔哩凭据与账号资料，旧凭据无法恢复。",
+                    confirmTitle: "继续扫码登录"
+                )
+            } onConfirm: { _ in
+                overwriteConfirmed = true
+                startQrFlow()
+            }
             .onDisappear {
                 pollTask?.cancel()
                 pollTask = nil
@@ -372,6 +430,15 @@ private struct BiliQrLoginSheet: View {
     }
 
     private func startQrFlow() {
+        // 已有凭据时扫码成功将覆盖 Keychain，未确认前任何入口都不启动流程。
+        if !overwriteConfirmed,
+           DestructiveActionPolicy.requiresCookieOverwriteConfirmation(
+               existingCredentialLength: PlatformCredentialStore.shared.meta(for: .bilibili).length
+           ) {
+            statusText = "已有登录凭据，确认后开始扫码"
+            overwriteConfirmation.request(.bilibili)
+            return
+        }
         pollTask?.cancel()
         isLoading = true
         isExpired = false
@@ -379,6 +446,7 @@ private struct BiliQrLoginSheet: View {
         resumePollAction = nil
         subtleHint = nil
         errorMessage = nil
+        saveQrResult = nil
         qrImage = nil
         statusText = "正在获取二维码…"
 
@@ -407,6 +475,17 @@ private struct BiliQrLoginSheet: View {
 
             let deadline = Date().addingTimeInterval(180)
             await pollBiliLoop(session: session, deadline: deadline)
+        }
+    }
+
+    private func saveCurrentQr(_ image: UIImage) {
+        guard !isSavingQr else { return }
+        isSavingQr = true
+        saveQrResult = nil
+        Task {
+            let result = await QrPhotoSaver.saveToAlbum(image, platform: .bilibili)
+            isSavingQr = false
+            saveQrResult = result
         }
     }
 

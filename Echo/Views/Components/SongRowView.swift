@@ -7,6 +7,7 @@ struct SongRowActions {
     var onPlay: () -> Void
     var onPlayNext: () -> Void
     var onAddToQueue: () -> Void
+    var onViewAlbum: (() -> Void)? = nil
 
     @MainActor
     static func playback(_ song: Song, player: AudioPlayerManager, selection: PlaySelection) -> Self {
@@ -95,6 +96,9 @@ struct SongRowView: View {
                 if !display.artist.isEmpty {
                     Button("查看歌手") { viewingArtist = true }
                 }
+                if let onViewAlbum = actions.onViewAlbum {
+                    Button("查看专辑曲目") { onViewAlbum() }
+                }
                 SongActions(
                     onEdit: { editing = song },
                     onAddToPlaylist: { addingToPlaylist = song },
@@ -113,6 +117,9 @@ struct SongRowView: View {
             Button("下一首播放") { actions.onPlayNext() }
             if !display.artist.isEmpty {
                 Button("查看歌手") { viewingArtist = true }
+            }
+            if let onViewAlbum = actions.onViewAlbum {
+                Button("查看专辑曲目") { onViewAlbum() }
             }
             SongActions(
                 onEdit: { editing = song },
@@ -340,6 +347,8 @@ struct TrackEditor: View {
     @State private var isSearchingRematch = false
     @State private var isApplyingRematch = false
     @State private var rematchStatus: String?
+    @State private var restoreConfirmation = DestructiveConfirmationState<String>()
+    @State private var rematchGeneration = 0
 
     private let searchClient = SearchClient()
     private let lyricsClient = LyricsClient()
@@ -411,12 +420,9 @@ struct TrackEditor: View {
                 if hasAnyOverride {
                     Section {
                         Button("恢复原值", role: .destructive) {
-                            library.restore(song)
-                            if player.currentSong?.id == song.id {
-                                player.reloadLyrics()
-                            }
-                            dismiss()
+                            restoreConfirmation.request(song.id)
                         }
+                        .disabled(isApplyingRematch)
                     }
                 }
             }
@@ -436,6 +442,21 @@ struct TrackEditor: View {
                 title = item.title
                 artist = item.artist
                 album = item.album ?? ""
+            }
+            .echoDestructiveConfirmation($restoreConfirmation) { _ in
+                DestructiveConfirmationSpec(
+                    title: "恢复歌曲原始信息？",
+                    message: "将清除该歌曲自定义的标题、歌手、专辑、封面、在线重配覆盖及手工编辑的歌词，恢复为原始数据。",
+                    confirmTitle: "恢复原值"
+                )
+            } onConfirm: { _ in
+                // 作废在途重配，防止其异步歌词在恢复后重新写入覆盖。
+                rematchGeneration += 1
+                library.restore(song)
+                if player.currentSong?.id == song.id {
+                    player.reloadLyrics()
+                }
+                dismiss()
             }
         }
         .echoPresentedSemanticReset()
@@ -471,6 +492,8 @@ struct TrackEditor: View {
     }
 
     private func applyRematchCandidate(_ candidate: Song) async {
+        rematchGeneration += 1
+        let generation = rematchGeneration
         isApplyingRematch = true
         title = candidate.title
         artist = candidate.artist
@@ -483,7 +506,8 @@ struct TrackEditor: View {
         if candidate.coverURL != nil {
             appliedParts.append("封面")
         }
-        if let lines = try? await lyricsClient.lyrics(candidate, preferWords: player.preferWordLyrics), !lines.isEmpty {
+        if let lines = try? await lyricsClient.lyrics(candidate, preferWords: player.preferWordLyrics, forceRefresh: true), !lines.isEmpty,
+           generation == rematchGeneration {
             let lrc = LyricsClient.formatLRC(lines, preserveWords: true)
             if !lrc.isEmpty {
                 LyricsOverrideStore.saveOverride(lrc, for: song.id)

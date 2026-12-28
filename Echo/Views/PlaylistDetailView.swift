@@ -94,9 +94,14 @@ struct PlaylistDetailView: View {
     @State private var sort = PlaylistSort.manual
     @State private var mode = EditMode.inactive
     @State private var selected = Set<String>()
+    private enum DestructiveTarget: Equatable {
+        case deletePlaylist(name: String, songCount: Int)
+        case removeSongs(ids: Set<String>, sampleTitle: String?, isFavorites: Bool)
+    }
+
     @State private var name = ""
     @State private var renaming = false
-    @State private var deleting = false
+    @State private var destructiveConfirmation = DestructiveConfirmationState<DestructiveTarget>()
     @State private var history = false
     @State private var cover = false
 
@@ -232,12 +237,46 @@ struct PlaylistDetailView: View {
             }
             .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
-        .confirmationDialog("删除歌单？", isPresented: $deleting) {
-            Button("删除歌单", role: .destructive) {
+        .echoDestructiveConfirmation($destructiveConfirmation) { target in
+            switch target {
+            case .deletePlaylist(let playlistName, let songCount):
+                return DestructiveConfirmationSpec(
+                    title: "删除歌单「\(playlistName)」？",
+                    message: "将删除该歌单及其内的 \(songCount) 首歌曲编排，删除后可在「我的 → 已删除歌单」中尝试恢复。",
+                    confirmTitle: "删除歌单"
+                )
+            case .removeSongs(let ids, let sampleTitle, let favorites):
+                let containerName = favorites ? "「我喜欢的音乐」" : "歌单「\(titleText)」"
+                if ids.count == 1, let sampleTitle {
+                    return DestructiveConfirmationSpec(
+                        title: favorites ? "从我喜欢移除「\(sampleTitle)」？" : "从歌单移除「\(sampleTitle)」？",
+                        message: "将从\(containerName)中移除这首歌曲，不会删除本地音频文件。",
+                        confirmTitle: "移除歌曲"
+                    )
+                }
+                return DestructiveConfirmationSpec(
+                    title: favorites ? "从我喜欢移除 \(ids.count) 首歌曲？" : "从歌单移除 \(ids.count) 首歌曲？",
+                    message: "将从\(containerName)中批量移除选中的 \(ids.count) 首歌曲，不会删除本地音频文件。",
+                    confirmTitle: "移除 \(ids.count) 首歌曲"
+                )
+            }
+        } onConfirm: { target in
+            switch target {
+            case .deletePlaylist:
                 if let playlistId {
                     library.deletePlaylist(id: playlistId)
                 }
                 dismiss()
+            case .removeSongs(let ids, _, let favorites):
+                if favorites {
+                    library.removeFavorites(ids)
+                } else if let playlistId {
+                    library.removeSongs(ids, from: playlistId)
+                }
+                selected.subtract(ids)
+                if mode.isEditing {
+                    finish()
+                }
             }
         }
         .sheet(isPresented: $history) {
@@ -267,6 +306,16 @@ struct PlaylistDetailView: View {
                     row(song, songs: songs)
                         .tag(song.id)
                         .moveDisabled(!canMove)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            if !mode.isEditing {
+                                Button("移除", role: .destructive) {
+                                    let displayTitle = library.displaySong(song).title
+                                    destructiveConfirmation.request(
+                                        .removeSongs(ids: [song.id], sampleTitle: displayTitle, isFavorites: isFavorites)
+                                    )
+                                }
+                            }
+                        }
                 }
                 .onMove { offsets, target in
                     // 编辑期间同步可能插入新歌，旧行号不能直接作用于新列表。
@@ -277,17 +326,6 @@ struct PlaylistDetailView: View {
                     case .favorites:
                         library.reorderFavorites(from: offsets, to: target)
                     }
-                }
-                .onDelete { offsets in
-                    guard offsets.allSatisfy(songs.indices.contains) else { return }
-                    let ids = Set(offsets.map { songs[$0].id })
-                    switch source {
-                    case .playlist(let id):
-                        library.removeSongs(ids, from: id)
-                    case .favorites:
-                        library.removeFavorites(ids)
-                    }
-                    selected.subtract(ids)
                 }
             }
         }
@@ -346,7 +384,11 @@ struct PlaylistDetailView: View {
                 Button("重命名") { name = playlist?.name ?? ""; renaming = true }
                 Button("更换封面") { cover = true }
                 Button("历史记录") { history = true }
-                Button("删除歌单", role: .destructive) { deleting = true }
+                Button("删除歌单", role: .destructive) {
+                    destructiveConfirmation.request(
+                        .deletePlaylist(name: playlist?.name ?? "歌单", songCount: allSongs.count)
+                    )
+                }
             }
         } label: {
             Label("歌单操作", systemImage: "ellipsis.circle")
@@ -384,13 +426,10 @@ struct PlaylistDetailView: View {
             }.disabled(selected.isEmpty)
             Spacer()
             Button("移除", role: .destructive) {
-                switch source {
-                case .playlist(let id):
-                    library.removeSongs(selected, from: id)
-                case .favorites:
-                    library.removeFavorites(selected)
-                }
-                finish()
+                let sampleTitle = songs.first(where: { selected.contains($0.id) }).map { library.displaySong($0).title }
+                destructiveConfirmation.request(
+                    .removeSongs(ids: selected, sampleTitle: sampleTitle, isFavorites: isFavorites)
+                )
             }.disabled(selected.isEmpty)
         }.padding().background(.bar)
     }

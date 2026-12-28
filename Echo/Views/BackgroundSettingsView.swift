@@ -4,9 +4,15 @@ import SwiftUI
 
 @MainActor
 struct BackgroundSettingsView: View {
+    private enum ResetTarget: Equatable {
+        case clearImage
+        case restoreDefaults
+    }
+
     @ObservedObject private var store = BackgroundSettingsStore.shared
     @State private var selectedItem: PhotosPickerItem?
     @State private var statusMessage = ""
+    @State private var resetConfirmation = DestructiveConfirmationState<ResetTarget>()
 
     static func previewScale(width: CGFloat, screen: CGSize) -> CGFloat {
         min(width / max(1, screen.width), 240 / max(1, screen.height))
@@ -46,8 +52,7 @@ struct BackgroundSettingsView: View {
 
                 if store.customImage != nil {
                     Button("清除背景图片", role: .destructive) {
-                        store.removeCustomImage()
-                        statusMessage = "已清除自定义背景图片"
+                        resetConfirmation.request(.clearImage)
                     }
                 }
             } header: {
@@ -93,8 +98,7 @@ struct BackgroundSettingsView: View {
 
             Section {
                 Button("恢复默认背景设置", role: .destructive) {
-                    store.restoreDefaults()
-                    statusMessage = "已恢复默认背景设置"
+                    resetConfirmation.request(.restoreDefaults)
                 }
             }
 
@@ -109,6 +113,31 @@ struct BackgroundSettingsView: View {
         .listStyle(.insetGrouped)
         .navigationTitle("背景")
         .navigationBarTitleDisplayMode(.inline)
+        .echoDestructiveConfirmation($resetConfirmation) { target in
+            switch target {
+            case .clearImage:
+                return DestructiveConfirmationSpec(
+                    title: "清除自定义背景图片？",
+                    message: "将删除本地缓存的自定义背景图片文件，恢复为纯色背景。",
+                    confirmTitle: "清除背景图片"
+                )
+            case .restoreDefaults:
+                return DestructiveConfirmationSpec(
+                    title: "恢复默认背景设置？",
+                    message: "将清除自定义背景图片并将透明度、模糊半径与明暗遮罩恢复为默认值。",
+                    confirmTitle: "恢复默认设置"
+                )
+            }
+        } onConfirm: { target in
+            switch target {
+            case .clearImage:
+                store.removeCustomImage()
+                statusMessage = "已清除自定义背景图片"
+            case .restoreDefaults:
+                store.restoreDefaults()
+                statusMessage = "已恢复默认背景设置"
+            }
+        }
         .onChange(of: selectedItem) { _, newItem in
             guard let newItem else { return }
             Task {

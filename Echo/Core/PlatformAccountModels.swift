@@ -120,6 +120,10 @@ enum PlatformProfileStorage {
     static let kugouNicknameKey = "echo.profile.kugou.nickname"
     static let kugouAvatarKey = "echo.profile.kugou.avatar"
 
+    static let ximalayaUidKey = "echo.profile.ximalaya.uid"
+    static let ximalayaNicknameKey = "echo.profile.ximalaya.nickname"
+    static let ximalayaAvatarKey = "echo.profile.ximalaya.avatar"
+
     static func keys(for platform: CredentialPlatform) -> (uid: String, nickname: String, avatar: String) {
         switch platform {
         case .netease:
@@ -130,6 +134,8 @@ enum PlatformProfileStorage {
             return (qqUidKey, qqNicknameKey, qqAvatarKey)
         case .kugou:
             return (kugouUidKey, kugouNicknameKey, kugouAvatarKey)
+        case .ximalaya:
+            return (ximalayaUidKey, ximalayaNicknameKey, ximalayaAvatarKey)
         }
     }
 

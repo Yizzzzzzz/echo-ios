@@ -3,8 +3,15 @@ import SwiftUI
 /// 030 远程歌单本地镜像列表与只读详情页
 @MainActor
 struct RemotePlaylistMirrorsView: View {
+    private struct MirrorDeleteTarget: Equatable {
+        let id: UUID
+        let name: String
+        let songCount: Int
+    }
+
     @ObservedObject private var store = RemotePlaylistMirrorStore.shared
     @State private var selectedPlatform: Platform?
+    @State private var deleteConfirmation = DestructiveConfirmationState<MirrorDeleteTarget>()
 
     private var availablePlatforms: [Platform] {
         let present = Set(store.mirrors.map(\.platform))
@@ -62,9 +69,11 @@ struct RemotePlaylistMirrorsView: View {
                                 }
                             }
                         }
-                        .swipeActions {
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button("删除", role: .destructive) {
-                                store.deleteMirror(id: mirror.id)
+                                deleteConfirmation.request(
+                                    MirrorDeleteTarget(id: mirror.id, name: mirror.name, songCount: mirror.songs.count)
+                                )
                             }
                         }
                     }
@@ -74,6 +83,15 @@ struct RemotePlaylistMirrorsView: View {
         .listStyle(.insetGrouped)
         .navigationTitle("远程歌单镜像")
         .navigationBarTitleDisplayMode(.inline)
+        .echoDestructiveConfirmation($deleteConfirmation) { target in
+            DestructiveConfirmationSpec(
+                title: "删除远程歌单镜像「\(target.name)」？",
+                message: "将永久删除该本地离线快照（共 \(target.songCount) 首歌曲），原平台歌单不受影响，但此快照无法恢复。",
+                confirmTitle: "删除镜像"
+            )
+        } onConfirm: { target in
+            store.deleteMirror(id: target.id)
+        }
     }
 
     private func filterChip(title: String, active: Bool, action: @escaping () -> Void) -> some View {
