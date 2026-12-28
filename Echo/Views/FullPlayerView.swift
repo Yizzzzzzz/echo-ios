@@ -869,16 +869,30 @@ struct FullPlayerView: View {
         .sheet(item: $artistDetailSong) { song in
             let display = library.displaySong(song)
             NavigationStack {
-                ArtistDetailView(
-                    platform: song.platform,
-                    artistId: song.artistId,
-                    name: display.artist,
-                    initialSongs: [song]
-                )
-                .dismissOnSelection { artistDetailSong = nil }
-                .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button("完成") { artistDetailSong = nil }
+                if song.platform == .ximalaya,
+                   let uid = (song.artistId ?? song.raw["anchorId"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !uid.isEmpty {
+                    XimalayaAnchorView(
+                        uid: uid,
+                        initialAnchor: XimalayaAnchorSummary(uid: uid, nickname: display.artist)
+                    )
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("完成") { artistDetailSong = nil }
+                        }
+                    }
+                } else {
+                    ArtistDetailView(
+                        platform: song.platform,
+                        artistId: song.artistId,
+                        name: display.artist,
+                        initialSongs: [song]
+                    )
+                    .dismissOnSelection { artistDetailSong = nil }
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("完成") { artistDetailSong = nil }
+                        }
                     }
                 }
             }
@@ -1372,7 +1386,8 @@ struct FullPlayerView: View {
                 lines: player.lyrics,
                 displayMode: LyricDisplayMode(rawValue: lyricDisplayModeRaw) ?? .bilingual,
                 fontSize: coverLyricFontSize + 2,
-                isActive: isImmersive && effectsSettled
+                isActive: isImmersive && effectsSettled,
+                emptyPlaceholder: player.currentSong?.platform == .ximalaya ? "暂无文稿" : "暂无歌词"
             )
             .padding(.horizontal, 28)
             .modifier(chromeTransition)
@@ -1434,13 +1449,14 @@ struct FullPlayerView: View {
                     // 展开/收起过渡期间用视觉一致的轻量占位，过渡完成后再构建 UIKit 菜单按钮，避免首帧卡顿。
                     if effectsSettled {
                         let boundSong = song
+                        let isXimalaya = boundSong.platform == .ximalaya
                         let display = library.displaySong(boundSong)
                         let menuState = PlayerMoreOptionsState(
                             songID: boundSong.id,
                             isFavorite: isFavorite,
                             isDisliked: library.isDisliked(boundSong),
                             hasPlaylists: !library.playlists.isEmpty,
-                            downloadedURL: player.downloadedFileURL(for: boundSong.id),
+                            downloadedURL: isXimalaya ? nil : player.downloadedFileURL(for: boundSong.id),
                             displayTitle: display.title,
                             displayArtist: display.artist,
                             publicURL: SongShareHelper.publicURL(for: boundSong),
@@ -1448,6 +1464,7 @@ struct FullPlayerView: View {
                                 landscape: landscape, portraitShowingLyrics: isShowingLyrics
                             ),
                             landscapePlayer: landscape,
+                            isXimalayaAudio: isXimalaya,
                             lyricDisplayMode: LyricDisplayMode(rawValue: lyricDisplayModeRaw) ?? .bilingual,
                             lyricSourceStatus: player.lyricSourceStatus,
                             buttonSize: button,
@@ -1459,9 +1476,9 @@ struct FullPlayerView: View {
                             onShowArtist: { artistDetailSong = boundSong },
                             onEditSong: { editing = boundSong },
                             onAddToPlaylist: { addingToPlaylist = boundSong },
-                            onExportDownloaded: { exportingAudioFile = ExportedAudioFileItem(url: $0) },
-                            onSelectDisplayMode: { lyricDisplayModeRaw = $0.rawValue },
-                            onSelectLyricSource: {
+                            onExportDownloaded: isXimalaya ? nil : { exportingAudioFile = ExportedAudioFileItem(url: $0) },
+                            onSelectDisplayMode: isXimalaya ? nil : { lyricDisplayModeRaw = $0.rawValue },
+                            onSelectLyricSource: isXimalaya ? nil : {
                                 player.reloadLyrics(
                                     sourceOverride: $0,
                                     forSongID: boundSong.id,
@@ -1469,19 +1486,27 @@ struct FullPlayerView: View {
                                 )
                             },
                             onShowBiliSubtitles: boundSong.isBiliSubtitleEligible ? { subtitleSong = boundSong } : nil,
-                            onShowLyricPreferences: openPreferences,
+                            onShowLyricPreferences: isXimalaya ? nil : openPreferences,
                             onStartSelectingLines: {
+                                if isXimalaya {
+                                    let fullText = player.lyrics.map(\.text).joined(separator: "\n\n")
+                                    if !fullText.isEmpty {
+                                        UIPasteboard.general.string = fullText
+                                        player.showPlayerToast("已复制声音文稿")
+                                    }
+                                    return
+                                }
                                 if player.lyrics.isEmpty { showLyricsEditor = true }
                                 else { selectLinesRequest += 1 }
                             },
-                            onEditLyrics: { showLyricsEditor = true },
-                            onSwitchSource: { showSourceSwitchSheet = true },
+                            onEditLyrics: isXimalaya ? nil : { showLyricsEditor = true },
+                            onSwitchSource: isXimalaya ? nil : { showSourceSwitchSheet = true },
                             onShowQuality: { showQualitySheet = true },
                             onShowArtwork: { showArtworkPreview = true },
                             onImmersive: {
                                 enterImmersion(landscape: landscape)
                             },
-                            onShowSongWiki: { songWikiTarget = boundSong }
+                            onShowSongWiki: isXimalaya ? nil : { songWikiTarget = boundSong }
                         )
                         PlayerMoreOptionsMenuLeaf(state: menuState, actions: menuActions)
                             .equatable()
@@ -1620,7 +1645,8 @@ struct FullPlayerView: View {
             fontSize: max(13, isCompact ? coverLyricFontSize - 1 : coverLyricFontSize),
             isCompact: isCompact,
             displayMode: LyricDisplayMode(rawValue: lyricDisplayModeRaw) ?? .bilingual,
-            isActive: lyricsPhase == .cover && !isImmersive && effectsSettled
+            isActive: lyricsPhase == .cover && !isImmersive && effectsSettled,
+            emptyPlaceholder: player.currentSong?.platform == .ximalaya ? "暂无文稿" : "暂无歌词"
         ) { setShowingLyrics(true) }
     }
 
@@ -1973,11 +1999,12 @@ private struct CurrentLyricTextLeaf: View {
     let displayMode: LyricDisplayMode
     let fontSize: CGFloat
     let isActive: Bool
+    var emptyPlaceholder: String = "暂无歌词"
     @EnvironmentObject private var progress: PlaybackProgress
 
-    static func fallbackText(lines: [LyricLine]) -> String {
+    static func fallbackText(lines: [LyricLine], emptyPlaceholder: String = "暂无歌词") -> String {
         if lines.first?.isSubtitle == true { return "" }
-        return lines.first?.text ?? "暂无歌词"
+        return lines.first?.text ?? emptyPlaceholder
     }
 
     var body: some View {
@@ -1999,7 +2026,7 @@ private struct CurrentLyricTextLeaf: View {
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(display.text)
         } else {
-            Text(Self.fallbackText(lines: lines))
+            Text(Self.fallbackText(lines: lines, emptyPlaceholder: emptyPlaceholder))
                 .font(.system(size: fontSize, weight: .semibold))
                 .multilineTextAlignment(.center)
                 .lineLimit(3)
@@ -2015,13 +2042,14 @@ private struct CoverLyricPreviewLeaf: View {
     let isCompact: Bool
     let displayMode: LyricDisplayMode
     let isActive: Bool
+    var emptyPlaceholder: String = "暂无歌词"
     let onTap: () -> Void
     @EnvironmentObject private var progress: PlaybackProgress
 
     var body: some View {
         let index = progress.currentLyricIndex.flatMap { lines.indices.contains($0) ? $0 : nil }
         let display = index.map { lines[$0].sweepDisplay(mode: displayMode) }
-        let currentLine = display?.text ?? CurrentLyricTextLeaf.fallbackText(lines: lines)
+        let currentLine = display?.text ?? CurrentLyricTextLeaf.fallbackText(lines: lines, emptyPlaceholder: emptyPlaceholder)
         Button(action: onTap) {
             Group {
                 if let index, let display {

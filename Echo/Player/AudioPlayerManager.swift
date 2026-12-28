@@ -153,7 +153,9 @@ final class AudioPlayerManager: ObservableObject {
     /// Rate for display interpolation: the renderer always plays at 1x.
     var displayPlaybackRate: Double { (isCastDisplayActive || lanManaged) ? 1.0 : Double(playbackRate) }
     private var attempts = PlaybackAttempts()
-    private var ximalayaDirectRefreshUsed = false
+    private var ximalayaRefreshPolicy = XimalayaDirectRefreshPolicy()
+    private var lastLoadedSong: Song?
+    private var suppressResumeSaveForCurrentTrack = false
     private var localOnly = false
     private var initiatedByUser = true
     private var activeResourceLoader: CachingResourceLoaderDelegate?
@@ -577,16 +579,32 @@ final class AudioPlayerManager: ObservableObject {
 
     /// 非订阅式查询已下载音频路径，供播放器菜单在不观察 DownloadStore 的情况下导出文件。
     func downloadedFileURL(for songId: String) -> URL? {
-        downloadStore?.localFileURL(for: songId)
+        guard DownloadQueuePlanner.isDownloadAllowed(forSongId: songId) else { return nil }
+        return downloadStore?.localFileURL(for: songId)
     }
 
     func attachLocalMusicStore(_ store: LocalMusicStore) {
         self.localMusicStore = store
     }
 
-    private func checkpoint() {
+    private func recordXimalayaResumePositionIfNeeded(for song: Song?, time: TimeInterval, duration: TimeInterval) {
+        guard let song, song.platform == .ximalaya, !lanManaged, !ListenTogetherCoordinator.shared.isInAnyRoom else {
+            return
+        }
+        let effectiveDuration = (duration.isFinite && duration > 0) ? duration : song.duration
+        XimalayaResumePositionStore.shared.record(
+            trackId: song.platformId,
+            position: time,
+            duration: effectiveDuration
+        )
+    }
+
+    private func checkpoint(recordResume: Bool = true) {
         flushPlaySessionDuration()
         checkpointTime = currentTime
+        if recordResume && !suppressResumeSaveForCurrentTrack {
+            recordXimalayaResumePositionIfNeeded(for: currentSong, time: currentTime, duration: duration)
+        }
         if lanManaged && !LanListenTogetherManager.shared.hosting { return }
         store.saveCursor(currentSong.map { PlaybackCursor(songID: $0.id, seconds: currentTime) })
     }
@@ -1380,6 +1398,10 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     private func resetItem() {
+        if !suppressResumeSaveForCurrentTrack, let prev = lastLoadedSong {
+            recordXimalayaResumePositionIfNeeded(for: prev, time: currentTime, duration: duration)
+        }
+        suppressResumeSaveForCurrentTrack = false
         player.pause()
         removeAudioTap()
         moodTask?.cancel()
@@ -1409,7 +1431,8 @@ final class AudioPlayerManager: ObservableObject {
         itemObservations.removeAll()
         playingAudio = nil
         attempts = PlaybackAttempts()
-        ximalayaDirectRefreshUsed = false
+        ximalayaRefreshPolicy.reset()
+        lastLoadedSong = nil
         localOnly = false
         activeResourceLoader?.cancel()
         activeResourceLoader = nil
@@ -1525,8 +1548,22 @@ final class AudioPlayerManager: ObservableObject {
             skipNotice = nil
         }
         resetItem()
+        lastLoadedSong = song
         if let previousArtwork {
             cachedArtwork = previousArtwork
+        }
+        let isXimalaya = song.platform == .ximalaya
+        let effectivePosition: Double
+        if position > 0 {
+            effectivePosition = position
+        } else if isXimalaya,
+                  !afterFailure,
+                  roomLinks.isEmpty,
+                  !ListenTogetherCoordinator.shared.isInAnyRoom,
+                  let savedPos = XimalayaResumePositionStore.shared.resumePosition(for: song.platformId, duration: song.duration) {
+            effectivePosition = savedPos
+        } else {
+            effectivePosition = 0
         }
         wantsPlayback = autoplay
         isLoading = autoplay && !interrupted
@@ -1539,9 +1576,10 @@ final class AudioPlayerManager: ObservableObject {
                 }
             }
         }
-        currentTime = position
-        if isCastDisplayActive { lyricClock.anchorRenderer(position, playing: false) }
-        checkpoint()
+        currentTime = effectivePosition
+        if isCastDisplayActive { lyricClock.anchorRenderer(effectivePosition, playing: false) }
+        // 此刻 duration 仍是上一首的，不在此记录续播，避免用旧时长误判接近结尾。
+        checkpoint(recordResume: false)
         loadOffset()
         if preserveLyrics { rebuildLyricObservers() }
         if !preserveLyrics {
@@ -1568,8 +1606,8 @@ final class AudioPlayerManager: ObservableObject {
 
         initiatedByUser = userInitiated
         attempts = PlaybackAttempts(scriptCount: LxScriptStore.shared.scripts.count)
-        ximalayaDirectRefreshUsed = false
-        if position > 0 { pendingPosition = position }
+        ximalayaRefreshPolicy.reset()
+        if effectivePosition > 0 { pendingPosition = effectivePosition }
         if !preserveLyrics { ListenTogetherCoordinator.shared.publish("SET_TRACK") }
         if let first = roomLinks.first {
             let headers = (song.platform == .bilibili || BiliStreamPolicy.isBiliStreamURL(first)) ? ["Referer": "https://www.bilibili.com/"] : [:]
@@ -1581,14 +1619,13 @@ final class AudioPlayerManager: ObservableObject {
         let localURL = localMusicStore?.localFileURL(for: song)
         localOnly = localURL != nil
         let hasManualPin = FixedAudioSourceStore.source(for: song) != .auto
-        let download = (bypassCache || hasManualPin) ? nil : downloadStore?.localFileURL(for: song.id)
+        let download = (isXimalaya || bypassCache || hasManualPin) ? nil : downloadStore?.localFileURL(for: song.id)
         loadAudio(
             song,
             download: download,
             local: localURL,
-            // 缓存键不区分音源：固定音源时必须绕过播放缓存，否则固定源失败后回退竞速
-            // 落盘的旧音频会在后续播放中一直命中，手动切换看似无效。
-            useCache: Self.shouldUsePlaybackCache(bypassCache: bypassCache, hasManualPin: hasManualPin),
+            // 缓存键不区分音源：固定音源时必须绕过播放缓存；喜马拉雅全关本地缓存与下载。
+            useCache: !isXimalaya && Self.shouldUsePlaybackCache(bypassCache: bypassCache, hasManualPin: hasManualPin),
             bypassNegativeCache: bypassCache,
             invalidateAudioCache: invalidateAudioCache
         )
@@ -1616,11 +1653,11 @@ final class AudioPlayerManager: ObservableObject {
                 let audio: ResolvedAudio
                 if let backup {
                     audio = backup
-                } else if let download {
+                } else if song.platform != .ximalaya, let download {
                     audio = ResolvedAudio(url: download, sourceName: "已下载")
                 } else if let local {
                     audio = ResolvedAudio(url: local, sourceName: "本地音乐")
-                } else if useCache, let cached = await CacheStore.shared.cachedFileURL(for: song) {
+                } else if song.platform != .ximalaya, useCache, let cached = await CacheStore.shared.cachedFileURL(for: song) {
                     audio = ResolvedAudio(url: cached, sourceName: "本地缓存")
                 } else {
                     audio = try await resolver.resolve(
@@ -1635,7 +1672,7 @@ final class AudioPlayerManager: ObservableObject {
                 }
                 guard !Task.isCancelled, let self, self.generation == token,
                       self.requestEpoch.isCurrent(epoch) else { return }
-                let key = !bypassLoader && CacheBehaviorSettings.streamCacheEnabled && !audio.url.isFileURL && !audio.url.isAudioPlaylist
+                let key = !bypassLoader && song.platform != .ximalaya && CacheBehaviorSettings.streamCacheEnabled && !audio.url.isFileURL && !audio.url.isAudioPlaylist
                     ? AudioCacheKey.identityKey(for: song) : nil
                 let requireConfirmation = !audio.url.isFileURL && song.platform != .bilibili
                 guard let item = await self.makePlayerItem(
@@ -1690,6 +1727,7 @@ final class AudioPlayerManager: ObservableObject {
               queue.indices.contains(nextIdx) else { return }
         let nextSong = queue[nextIdx]
         guard nextSong.id != currentSong?.id else { return }
+        guard nextSong.platform != .ximalaya else { return }
         if downloadStore?.localFileURL(for: nextSong.id) != nil { return }
         if localMusicStore?.localFileURL(for: nextSong) != nil { return }
         let quality = QualitySettings.effectivePlayQuality(isCellularOnly: NetworkPathObserver.shared.isCellularOnly).rawValue
@@ -1793,20 +1831,24 @@ final class AudioPlayerManager: ObservableObject {
         }
         if failed.sourceName == "房间共享音频" {
             attempts = PlaybackAttempts(scriptCount: LxScriptStore.shared.scripts.count)
-            ximalayaDirectRefreshUsed = false
-            loadAudio(song, download: downloadStore?.localFileURL(for: song.id),
-                      local: localMusicStore?.localFileURL(for: song), useCache: true, bypassNegativeCache: true)
+            ximalayaRefreshPolicy.reset()
+            let isXimalaya = song.platform == .ximalaya
+            loadAudio(song, download: isXimalaya ? nil : downloadStore?.localFileURL(for: song.id),
+                      local: localMusicStore?.localFileURL(for: song), useCache: !isXimalaya, bypassNegativeCache: true)
             return
         }
         if !itemPlaybackConfirmed, let pin = failed.attemptedPin,
            requestEpoch.isCurrent(itemPlaybackEpoch), !ListenTogetherCoordinator.shared.isInAnyRoom {
             PlaybackSourceStore.shared.recordPinFailure(for: song, failedSource: pin)
         }
-        // 喜马拉雅直链过期（长暂停后主备链均失效）允许一次受限刷新：
-        // 清空尝试记录重新解析直链，pendingPosition 已保留播放位置，不无限重试。
-        if song.platform == .ximalaya, !failed.url.isFileURL, !localOnly,
-           !ximalayaDirectRefreshUsed, !ListenTogetherCoordinator.shared.isInAnyRoom {
-            ximalayaDirectRefreshUsed = true
+        // 喜马拉雅长音频直链过期允许受限多次重解析（上限 5 次），并从 pendingPosition 续播；
+        // 成功播放确认后重置计数；一起听房间与本地文件不触发。
+        if ximalayaRefreshPolicy.consumeRetryIfAllowed(
+            platform: song.platform,
+            isFileURL: failed.url.isFileURL,
+            localOnly: localOnly,
+            isInListenTogetherRoom: ListenTogetherCoordinator.shared.isInAnyRoom
+        ) {
             attempts = PlaybackAttempts(scriptCount: LxScriptStore.shared.scripts.count)
             loadAudio(song, bypassNegativeCache: true)
             return
@@ -1825,7 +1867,12 @@ final class AudioPlayerManager: ObservableObject {
     private func fail(_ error: Error?, stage: FailureStage) {
         let isResolutionFailure = stage == .resolution
         let songDesc = currentSong.map { "\($0.title) (\($0.platform.displayName))" } ?? "unknown"
-        let techDetail = (error as NSError?).map { "\($0.domain)(\($0.code)): \($0.localizedDescription)" } ?? "unknown"
+        let techDetail: String
+        if let xmError = error as? XimalayaError {
+            techDetail = "\(xmError.technicalSummary): \(xmError.localizedDescription)"
+        } else {
+            techDetail = (error as NSError?).map { "\($0.domain)(\($0.code)): \($0.localizedDescription)" } ?? "unknown"
+        }
         LogStore.shared.log(
             "播放失败: \(songDesc) [resolution=\(isResolutionFailure)] - \(techDetail)",
             level: .error,
@@ -1862,7 +1909,7 @@ final class AudioPlayerManager: ObservableObject {
         loadTask = nil
         playingAudio = nil
         attempts = PlaybackAttempts()
-        ximalayaDirectRefreshUsed = false
+        ximalayaRefreshPolicy.reset()
         localOnly = false
         activeResourceLoader?.cancel()
         activeResourceLoader = nil
@@ -1908,10 +1955,11 @@ final class AudioPlayerManager: ObservableObject {
 
     private func refreshMoodChorus() {
         moodTask?.cancel()
-        guard let id = currentSong?.id, duration.isFinite, duration > 0 else {
+        guard let song = currentSong, song.platform != .ximalaya, duration.isFinite, duration > 0 else {
             moodChorusData = nil
             return
         }
+        let id = song.id
         let seconds = duration
         let cached = PlaybackMood.cached(songID: id, seconds: seconds)
         moodChorusData = cached
@@ -1987,7 +2035,7 @@ final class AudioPlayerManager: ObservableObject {
         let isManualOverride = sourceOverride != nil
 
         let selection = LyricSelection(song: song, source: sourceOverride)
-        if selection.subtitles == nil, let manual = selection.manualResult {
+        if song.platform != .ximalaya, selection.subtitles == nil, let manual = selection.manualResult {
             let parsed = LyricsClient.filterCreditLines(manual.lines)
             originalLyrics = parsed
             lyricSourceKey = nil
@@ -2006,8 +2054,8 @@ final class AudioPlayerManager: ObservableObject {
             }
             return
         }
-        let isLocal = localMusicStore?.localFileURL(for: song) != nil
-        let embedded = localMusicStore?.embeddedLyrics(for: song)
+        let isLocal = song.platform != .ximalaya && localMusicStore?.localFileURL(for: song) != nil
+        let embedded = song.platform != .ximalaya ? localMusicStore?.embeddedLyrics(for: song) : nil
         if isLocal && sourceOverride == nil {
             if let embedded, !embedded.isEmpty {
                 let parsed = LyricsClient.filterCreditLines(LocalMusicStore.parseEmbeddedLyrics(embedded))
@@ -2052,7 +2100,9 @@ final class AudioPlayerManager: ObservableObject {
         let display: LyricsClient.LinePreview = { [weak self] result in
             guard !Task.isCancelled, let self, self.requestEpoch.isCurrent(epoch),
                   self.currentSong?.id == song.id else { return }
-            let lines = result.sourceKey == .bilibili ? result.lines : LyricsClient.filterCreditLines(result.lines)
+            let lines = (result.sourceKey == .bilibili || song.platform == .ximalaya)
+                ? result.lines
+                : LyricsClient.filterCreditLines(result.lines)
             let status = LyricSourceStatus.resolved(
                 preferred: effectivePreferred, isManualOverride: isManualOverride,
                 actualSourceKey: result.sourceKey, actualSourceLabel: result.sourceLabel, lines: lines
@@ -2240,6 +2290,7 @@ final class AudioPlayerManager: ObservableObject {
                 let actualDuration = item.duration.seconds
                 if !isPreviewDuration(expected: song.duration, actual: actualDuration.isFinite ? actualDuration : nil) {
                     itemPlaybackConfirmed = true
+                    ximalayaRefreshPolicy.reset()
                     PlaybackSourceStore.shared.recordAuto(
                         source,
                         for: song,
@@ -2353,6 +2404,10 @@ final class AudioPlayerManager: ObservableObject {
             .sink { [weak self, weak item] _ in
                 guard let self, let item, self.player.currentItem === item,
                       self.wantsPlayback, !self.interrupted else { return }
+                if let finishedSong = self.currentSong, finishedSong.platform == .ximalaya {
+                    XimalayaResumePositionStore.shared.clear(trackId: finishedSong.platformId)
+                    self.suppressResumeSaveForCurrentTrack = true
+                }
                 if ListenTogetherCoordinator.shared.isListener {
                     self.pauseLocal()
                     return
@@ -2393,6 +2448,8 @@ final class AudioPlayerManager: ObservableObject {
                 if self.playMode == .repeatOne, let song = self.currentSong,
                    (!EchoPlayerStorageKeys.isSkipDislikedEnabled || self.libraryStore?.isDisliked(song) != true) {
                     self.seekReadyItem(item, to: 0, repeatTrack: true)
+                    // 单曲循环重新起播后恢复续播记录（播完清除只针对刚结束的这一遍）。
+                    self.suppressResumeSaveForCurrentTrack = false
                     ListenTogetherCoordinator.shared.publish("SEEK", position: 0)
                 } else {
                     self.advance(natural: true)
@@ -2404,6 +2461,10 @@ final class AudioPlayerManager: ObservableObject {
     private func rebuildLyricObservers() {
         lyricClock.reset()
         observedLyricOffset = lyricOffset
+        if currentSong?.platform == .ximalaya {
+            currentLyricIndex = nil
+            return
+        }
         sampleLyrics()
         guard !lyrics.isEmpty else { return }
         let token = lyricClock.generation
@@ -2449,6 +2510,10 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     private func updateCurrentLyricIndex(for time: TimeInterval) {
+        if currentSong?.platform == .ximalaya {
+            if currentLyricIndex != nil { currentLyricIndex = nil }
+            return
+        }
         let active = LyricLine.activeIndex(in: lyrics, at: time, offset: observedLyricOffset)
         if currentLyricIndex != active { currentLyricIndex = active }
     }
@@ -2562,7 +2627,7 @@ extension AudioPlayerManager {
         if allowLocal, let file = localMusicStore?.localFileURL(for: song) {
             return (ResolvedAudio(url: file, sourceName: "本地音乐"), false)
         }
-        if allowLocal, FixedAudioSourceStore.source(for: song) == .auto {
+        if allowLocal, song.platform != .ximalaya, FixedAudioSourceStore.source(for: song) == .auto {
             if let file = downloadStore?.localFileURL(for: song.id) {
                 return (ResolvedAudio(url: file, sourceName: "已下载"), true)
             }

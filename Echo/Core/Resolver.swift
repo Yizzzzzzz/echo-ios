@@ -757,6 +757,15 @@ struct Resolver: Sendable {
         }
     }
 
+    static func isDownloadAllowed(for platform: Platform) -> Bool {
+        switch platform {
+        case .ximalaya:
+            return false
+        case .kugou, .kuwo, .netease, .bilibili, .migu, .qq:
+            return true
+        }
+    }
+
     func resolve(
         _ song: Song,
         quality: String = "320k",
@@ -872,6 +881,9 @@ struct Resolver: Sendable {
         }
 
         if song.platform == .ximalaya {
+            if mode == .download {
+                throw XimalayaError.downloadDisabled
+            }
             let id = "direct:" + song.id
             try Task.checkCancellation()
             guard isEpochCurrent() else { throw ResolverError.staleRequest }
@@ -1538,7 +1550,8 @@ struct Resolver: Sendable {
                 backupURLs: audio.backupURLs,
                 playbackSource: directSource
             )
-        default: return nil
+        case .kuwo, .migu, .qq:
+            return nil
         }
     }
 

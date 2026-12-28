@@ -72,6 +72,10 @@ struct LyricsView: View {
     @State private var localAddingToPlaylist: Song?
     @State private var exportingAudioFile: ExportedAudioFileItem?
 
+    private var isXimalayaAudio: Bool {
+        player.currentSong?.platform == .ximalaya
+    }
+
     private var displayMode: LyricDisplayMode {
         LyricDisplayMode(rawValue: displayModeRaw) ?? .bilingual
     }
@@ -159,6 +163,8 @@ struct LyricsView: View {
                         if player.lyrics.isEmpty {
                             emptyLyricsView
                                 .background { immersiveBlank }
+                        } else if isXimalayaAudio {
+                            staticTranscriptView
                         } else {
                             linesList
                         }
@@ -469,24 +475,32 @@ struct LyricsView: View {
 
                         Spacer(minLength: 8)
 
-                        Button {
-                            if !player.lyrics.isEmpty {
-                                isSelectingLines = true
-                                if let idx = player.currentLyricIndex {
-                                    selectedLineIds = [idx]
+                        if !isXimalayaAudio || !player.lyrics.isEmpty {
+                            Button {
+                                if isXimalayaAudio {
+                                    let fullText = player.lyrics.map(\.text).joined(separator: "\n\n")
+                                    if !fullText.isEmpty {
+                                        UIPasteboard.general.string = fullText
+                                        player.showPlayerToast("已复制声音文稿")
+                                    }
+                                } else if !player.lyrics.isEmpty {
+                                    isSelectingLines = true
+                                    if let idx = player.currentLyricIndex {
+                                        selectedLineIds = [idx]
+                                    }
+                                } else {
+                                    showEditorSheet = true
                                 }
-                            } else {
-                                showEditorSheet = true
+                            } label: {
+                                Image(systemName: isXimalayaAudio ? "doc.on.doc" : "square.and.arrow.up")
+                                    .font(.system(size: isCompact ? 16 : 18, weight: .medium))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 36, height: 36)
+                                    .contentShape(Rectangle())
                             }
-                        } label: {
-                            Image(systemName: "square.and.arrow.up")
-                                .font(.system(size: isCompact ? 16 : 18, weight: .medium))
-                                .foregroundStyle(.white)
-                                .frame(width: 36, height: 36)
-                                .contentShape(Rectangle())
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(isXimalayaAudio ? "复制声音文稿" : (player.lyrics.isEmpty ? "编辑与匹配歌词" : "选行分享歌词"))
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(player.lyrics.isEmpty ? "编辑与匹配歌词" : "选行分享歌词")
 
                         lyricsMoreOptionsMenu
 
@@ -587,12 +601,13 @@ struct LyricsView: View {
         let display = song.map { library.displaySong($0) }
         let displayTitle = display?.title ?? ""
         let displayArtist = display?.artist ?? ""
+        let isXimalaya = song?.platform == .ximalaya
         let state = PlayerMoreOptionsState(
             songID: song?.id,
             isFavorite: song.map { library.isFavorite($0) } ?? false,
             isDisliked: song.map { library.isDisliked($0) } ?? false,
             hasPlaylists: !library.playlists.isEmpty,
-            downloadedURL: song.flatMap { player.downloadedFileURL(for: $0.id) },
+            downloadedURL: isXimalaya ? nil : song.flatMap { player.downloadedFileURL(for: $0.id) },
             displayTitle: displayTitle,
             displayArtist: displayArtist,
             publicURL: song.flatMap { SongShareHelper.publicURL(for: $0) },
@@ -600,6 +615,7 @@ struct LyricsView: View {
             isShowingLyrics: PlayerMoreOptionsState.showsLyricsInMenu(
                 landscape: false, portraitShowingLyrics: true
             ),
+            isXimalayaAudio: isXimalaya,
             lyricDisplayMode: displayMode,
             lyricSourceStatus: player.lyricSourceStatus,
             buttonSize: 36,
@@ -611,9 +627,9 @@ struct LyricsView: View {
             onShowArtist: song.flatMap { s in onShowArtist.map { handler in { handler(s) } } },
             onEditSong: song.flatMap { s in onEditSong.map { handler in { handler(s) } } },
             onAddToPlaylist: song.map { s in { openAddToPlaylist(for: s) } },
-            onExportDownloaded: { exportingAudioFile = ExportedAudioFileItem(url: $0) },
-            onSelectDisplayMode: { displayModeRaw = $0.rawValue },
-            onSelectLyricSource: { source in
+            onExportDownloaded: isXimalaya ? nil : { exportingAudioFile = ExportedAudioFileItem(url: $0) },
+            onSelectDisplayMode: isXimalaya ? nil : { displayModeRaw = $0.rawValue },
+            onSelectLyricSource: isXimalaya ? nil : { source in
                 player.reloadLyrics(
                     sourceOverride: source,
                     forSongID: song?.id,
@@ -621,8 +637,16 @@ struct LyricsView: View {
                 )
             },
             onShowBiliSubtitles: song?.isBiliSubtitleEligible == true ? { subtitleSong = song } : nil,
-            onShowLyricPreferences: openLyricPreferences,
+            onShowLyricPreferences: isXimalaya ? nil : openLyricPreferences,
             onStartSelectingLines: {
+                if isXimalaya {
+                    let fullText = player.lyrics.map(\.text).joined(separator: "\n\n")
+                    if !fullText.isEmpty {
+                        UIPasteboard.general.string = fullText
+                        player.showPlayerToast("已复制声音文稿")
+                    }
+                    return
+                }
                 guard !player.lyrics.isEmpty else {
                     showEditorSheet = true
                     return
@@ -632,15 +656,42 @@ struct LyricsView: View {
                     selectedLineIds = [idx]
                 }
             },
-            onEditLyrics: { showEditorSheet = true },
-            onSwitchSource: onShowSourceSwitch,
+            onEditLyrics: isXimalaya ? nil : { showEditorSheet = true },
+            onSwitchSource: isXimalaya ? nil : onShowSourceSwitch,
             onShowQuality: onShowQuality,
             onShowArtwork: onShowArtwork,
             onImmersive: onImmersive,
-            onShowSongWiki: song.flatMap { s in onShowSongWiki.map { handler in { handler(s) } } }
+            onShowSongWiki: isXimalaya ? nil : song.flatMap { s in onShowSongWiki.map { handler in { handler(s) } } }
         )
         return PlayerMoreOptionsMenuLeaf(state: state, actions: actions)
             .equatable()
+    }
+
+    // MARK: - Static Transcript View (喜马拉雅静态文稿，不假装同步滚动)
+
+    private var staticTranscriptView: some View {
+        ScrollView(showsIndicators: true) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 6) {
+                    Image(systemName: "doc.text")
+                        .font(.caption)
+                    Text("声音文稿（静态阅读）")
+                        .font(.caption.weight(.semibold))
+                }
+                .foregroundStyle(Color.white.opacity(0.68))
+
+                ForEach(player.lyrics) { paragraph in
+                    Text(paragraph.text)
+                        .font(.system(size: max(16, min(22, typography.primary * 0.78)), weight: .regular))
+                        .foregroundStyle(Color.white.opacity(0.92))
+                        .lineSpacing(6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+            }
+            .padding(.vertical, 16)
+            .padding(.horizontal, 4)
+        }
     }
 
     // MARK: - Empty State
@@ -648,30 +699,42 @@ struct LyricsView: View {
     private var emptyLyricsView: some View {
         ViewThatFits(in: .vertical) {
             emptyLyricsDetails
-            Button("暂无歌词 · 编辑与匹配歌词") { showEditorSheet = true }
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.white)
+            if isXimalayaAudio {
+                Text("暂无文稿")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.white.opacity(0.8))
+            } else {
+                Button("暂无歌词 · 编辑与匹配歌词") { showEditorSheet = true }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+            }
         }
     }
 
     private var emptyLyricsDetails: some View {
         VStack(spacing: 14) {
             Spacer()
-            Image(systemName: "text.bubble")
+            Image(systemName: isXimalayaAudio ? "doc.text" : "text.bubble")
                 .font(.system(size: 36))
                 .foregroundStyle(Color.white.opacity(0.65))
-            Text("暂无歌词")
+            Text(isXimalayaAudio ? "暂无文稿" : "暂无歌词")
                 .font(.title3.weight(.semibold))
                 .foregroundStyle(Color.white.opacity(0.90))
-            Text(showsHeader ? "可点击右上角编辑或重新匹配歌词" : "可编辑或重新匹配歌词")
-                .font(.subheadline)
-                .foregroundStyle(Color.white.opacity(0.72))
-            Button("编辑与匹配歌词") { showEditorSheet = true }
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 18)
-                .padding(.vertical, 10)
-                .playerDarkLiquidGlassCapsule()
+            if isXimalayaAudio {
+                Text("当前喜马拉雅声音暂无可用文稿或简介")
+                    .font(.subheadline)
+                    .foregroundStyle(Color.white.opacity(0.72))
+            } else {
+                Text(showsHeader ? "可点击右上角编辑或重新匹配歌词" : "可编辑或重新匹配歌词")
+                    .font(.subheadline)
+                    .foregroundStyle(Color.white.opacity(0.72))
+                Button("编辑与匹配歌词") { showEditorSheet = true }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
+                    .playerDarkLiquidGlassCapsule()
+            }
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -771,28 +834,30 @@ struct LyricsView: View {
                 }
                 .accessibilityLabel("定时关闭")
 
-                Button(action: openLyricPreferences) {
-                    Image(systemName: LyricPreferencesAppearance.iconSystemName)
-                        .font(.system(size: spec.iconFontSize, weight: .regular))
-                        .frame(width: spec.iconFrame, height: spec.iconFrame)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel("调整歌词行为")
+                if !isXimalayaAudio {
+                    Button(action: openLyricPreferences) {
+                        Image(systemName: LyricPreferencesAppearance.iconSystemName)
+                            .font(.system(size: spec.iconFontSize, weight: .regular))
+                            .frame(width: spec.iconFrame, height: spec.iconFrame)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("调整歌词行为")
 
-                Button {
-                    displayModeRaw = displayMode.next().rawValue
-                } label: {
-                    Text(displayMode.shortName)
-                        .font(.system(size: isCompact ? 11 : 12, weight: .semibold))
-                        .frame(width: spec.modeBadgeSize, height: spec.modeBadgeSize)
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(Color.white.opacity(0.84), lineWidth: 1.4)
-                        }
-                        .frame(width: spec.iconFrame, height: spec.iconFrame)
-                        .contentShape(Rectangle())
+                    Button {
+                        displayModeRaw = displayMode.next().rawValue
+                    } label: {
+                        Text(displayMode.shortName)
+                            .font(.system(size: isCompact ? 11 : 12, weight: .semibold))
+                            .frame(width: spec.modeBadgeSize, height: spec.modeBadgeSize)
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.84), lineWidth: 1.4)
+                            }
+                            .frame(width: spec.iconFrame, height: spec.iconFrame)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("切换歌词显示模式，当前\(displayMode.displayName)")
                 }
-                .accessibilityLabel("切换歌词显示模式，当前\(displayMode.displayName)")
 
                 Button {
                     openQueue()

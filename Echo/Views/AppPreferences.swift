@@ -106,7 +106,7 @@ enum EchoHaptics {
 }
 
 enum MineCategoryOrder {
-    static let defaultOrder = ["本地", "收藏", "QQ音乐", "网易云", "哔哩哔哩", "酷狗"]
+    static let defaultOrder = ["本地", "收藏", "QQ音乐", "网易云", "哔哩哔哩", "酷狗", "喜马拉雅"]
 
     static func decode(from raw: String) -> [String] {
         guard !raw.isEmpty else { return defaultOrder }

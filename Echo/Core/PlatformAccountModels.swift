@@ -51,6 +51,9 @@ enum PlatformQrDiagnostics {
                 return "BiliQrLoginError.notLoggedIn"
             }
         }
+        if let xmError = error as? XimalayaError {
+            return xmError.technicalSummary
+        }
         let nsError = error as NSError
         return "\(nsError.domain)(\(nsError.code))"
     }
@@ -162,7 +165,7 @@ enum PlatformProfileStorage {
         return (defaults.string(forKey: k.uid) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    static let placeholderNicknames: Set<String> = ["QQ音乐用户", "酷狗用户", "网易云用户"]
+    static let placeholderNicknames: Set<String> = ["QQ音乐用户", "酷狗用户", "网易云用户", "喜马拉雅用户"]
 
     static func isPlaceholderNickname(_ nickname: String?) -> Bool {
         guard let trimmed = nickname?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {

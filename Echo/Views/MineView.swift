@@ -16,6 +16,8 @@ private enum MineRoute: Hashable {
     case biliFavFolder(BiliFavFolder)
     case biliToView
     case remotePlaylist(RemotePlaylistSummary)
+    case ximalayaAlbum(XimalayaAlbumSummary)
+    case ximalayaAnchor(XimalayaAnchorSummary)
 }
 
 @MainActor
@@ -29,6 +31,7 @@ struct MineView: View {
     @ObservedObject private var credentials = PlatformCredentialStore.shared
     @ObservedObject private var remoteCountCache = RemotePlaylistCountCache.shared
     @ObservedObject private var eventStore = PlayEventStore.shared
+    @ObservedObject private var ximalayaResumeStore = XimalayaResumePositionStore.shared
 
     @AppStorage(EchoAppStorageKeys.profileNickname) private var nickname = "我的音乐库"
     @AppStorage(EchoAppStorageKeys.profilePlatform) private var profilePlatform = "自动"
@@ -40,6 +43,8 @@ struct MineView: View {
     @AppStorage(PlatformProfileStorage.qqAvatarKey) private var qqAvatar = ""
     @AppStorage(PlatformProfileStorage.kugouNicknameKey) private var kugouNickname = ""
     @AppStorage(PlatformProfileStorage.kugouAvatarKey) private var kugouAvatar = ""
+    @AppStorage(PlatformProfileStorage.ximalayaNicknameKey) private var ximalayaNickname = ""
+    @AppStorage(PlatformProfileStorage.ximalayaAvatarKey) private var ximalayaAvatar = ""
     @AppStorage(EchoAppStorageKeys.mineCategoryOrder) private var categoryOrderRaw = ""
     @AppStorage(EchoAppStorageKeys.pinnedShortcuts) private var pinnedShortcutsRaw = ""
 
@@ -85,8 +90,35 @@ struct MineView: View {
     @State private var kugouLoadedOnce = false
     @State private var kugouLoadGeneration = 0
 
+    @State private var ximalayaSubTab = "订阅"
+    @State private var ximalayaSubscriptions: [XimalayaAlbumSummary] = []
+    @State private var ximalayaSubsPage = 0
+    @State private var ximalayaSubsHasMore = false
+    @State private var ximalayaSubsLoading = false
+    @State private var ximalayaSubsLoadedOnce = false
+    @State private var ximalayaSubsError: String?
+
+    @State private var ximalayaLikedTracks: [Song] = []
+    @State private var ximalayaLikedPage = 0
+    @State private var ximalayaLikedHasMore = false
+    @State private var ximalayaLikedLoading = false
+    @State private var ximalayaLikedLoadedOnce = false
+    @State private var ximalayaLikedError: String?
+
+    @State private var ximalayaFollowingAnchors: [XimalayaAnchorSummary] = []
+    @State private var ximalayaFollowingPage = 0
+    @State private var ximalayaFollowingHasMore = false
+    @State private var ximalayaFollowingLoading = false
+    @State private var ximalayaFollowingLoadedOnce = false
+    @State private var ximalayaFollowingError: String?
+
+    @State private var ximalayaLoadGeneration = 0
+    @State private var showXimalayaQrLogin = false
+    @State private var ximalayaAlbumSeed: Song?
+    @State private var ximalayaLoginNotice: String?
+
     private var categories: [String] { MineCategoryOrder.decode(from: categoryOrderRaw) }
-    private let autoPlatformOrder: [CredentialPlatform] = [.qq, .netease, .bilibili, .kugou]
+    private let autoPlatformOrder: [CredentialPlatform] = [.qq, .netease, .bilibili, .kugou, .ximalaya]
 
     private struct ResolvedProfile {
         let platform: CredentialPlatform?
@@ -137,8 +169,8 @@ struct MineView: View {
                 platformNick = kugouNickname.trimmingCharacters(in: .whitespacesAndNewlines)
                 platformAvatarURL = PlatformCookieUtils.normalizeImageURL(kugouAvatar)
             case .ximalaya:
-                platformNick = PlatformProfileStorage.nickname(for: .ximalaya) ?? ""
-                platformAvatarURL = PlatformProfileStorage.avatarURL(for: .ximalaya)
+                platformNick = ximalayaNickname.trimmingCharacters(in: .whitespacesAndNewlines)
+                platformAvatarURL = PlatformCookieUtils.normalizeImageURL(ximalayaAvatar)
             }
             let cleanPlatformNick = PlatformProfileStorage.isPlaceholderNickname(platformNick) ? "" : platformNick
             let fallbackTrimmed = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -337,7 +369,7 @@ struct MineView: View {
                         } header: {
                             Text("选择头像与资料来源")
                         } footer: {
-                            Text("自动模式按 QQ音乐 > 网易云 > 哔哩哔哩 > 酷狗 顺序使用已登录平台；所选平台退出登录后将自动回退为自动。")
+                            Text("自动模式按 QQ音乐 > 网易云 > 哔哩哔哩 > 酷狗 > 喜马拉雅 顺序使用已登录平台；所选平台退出登录后将自动回退为自动。")
                         }
                     }
                     .listStyle(.insetGrouped)
@@ -401,9 +433,36 @@ struct MineView: View {
                         Task { await loadKugouPlaylists(force: true) }
                     }
                 }
+                if oldMeta[.ximalaya] != newMeta[.ximalaya] {
+                    resetXimalayaRemoteState()
+                    if isPlatformLoggedIn(.ximalaya) && category == "喜马拉雅" {
+                        Task { await loadXimalayaSubTabIfNeeded(force: true) }
+                    }
+                }
             }
             .onChange(of: category) { _, _ in
                 triggerLoadForCurrentCategory(force: false)
+            }
+            .onChange(of: ximalayaSubTab) { _, _ in
+                if category == "喜马拉雅" {
+                    Task { await loadXimalayaSubTabIfNeeded(force: false) }
+                }
+            }
+            .sheet(isPresented: $showXimalayaQrLogin) {
+                PlatformQrLoginSheet(platform: .ximalaya) { message in
+                    ximalayaLoginNotice = message
+                }
+            }
+            .sheet(item: $ximalayaAlbumSeed) { seed in
+                XimalayaAlbumView(seed: seed, isPresentedAsSheet: true)
+            }
+            .alert("提示", isPresented: Binding(
+                get: { ximalayaLoginNotice != nil },
+                set: { if !$0 { ximalayaLoginNotice = nil } }
+            )) {
+                Button("好", role: .cancel) { ximalayaLoginNotice = nil }
+            } message: {
+                Text(ximalayaLoginNotice ?? "")
             }
         }
     }
@@ -494,6 +553,10 @@ struct MineView: View {
             BiliFavSongsView(title: "稍后再看", mediaId: nil, totalCount: nil)
         case .remotePlaylist(let summary):
             RemotePlatformPlaylistView(playlist: summary)
+        case .ximalayaAlbum(let summary):
+            XimalayaAlbumView(albumId: summary.id, initialAlbum: summary)
+        case .ximalayaAnchor(let anchor):
+            XimalayaAnchorView(anchor: anchor)
         }
     }
 
@@ -710,6 +773,8 @@ struct MineView: View {
             bilibiliCategoryContent
         case "酷狗":
             kugouCategoryContent
+        case "喜马拉雅":
+            ximalayaCategoryContent
         default:
             EmptyView()
         }
@@ -1270,6 +1335,366 @@ struct MineView: View {
         )
     }
 
+    // MARK: - Ximalaya Category Content (订阅 / 收藏 / 关注 只读同步 + 本机历史)
+
+    private var localXimalayaHistory: [Song] {
+        library.recentlyPlayed.filter { $0.platform == .ximalaya }
+    }
+
+    private var ximalayaCategoryContent: some View {
+        let loggedIn = isPlatformLoggedIn(.ximalaya)
+        return VStack(alignment: .leading, spacing: 14) {
+            subTabBar(items: ["订阅", "收藏", "关注", "历史"], selection: $ximalayaSubTab, label: "喜马拉雅分类")
+
+            if ximalayaSubTab == "历史" {
+                ximalayaLocalHistoryContent
+            } else if !loggedIn {
+                ximalayaLoginPromptCard
+            } else {
+                switch ximalayaSubTab {
+                case "订阅":
+                    ximalayaSubscriptionsContent
+                case "收藏":
+                    ximalayaLikedTracksContent
+                case "关注":
+                    ximalayaFollowingContent
+                default:
+                    EmptyView()
+                }
+            }
+        }
+    }
+
+    private var ximalayaLoginPromptCard: some View {
+        plainCard {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("登录喜马拉雅账号以只读同步订阅、收藏声音与关注主播")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 10) {
+                    Button {
+                        showXimalayaQrLogin = true
+                    } label: {
+                        Label("扫码登录", systemImage: "qrcode.viewfinder")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    Button {
+                        route = .platformAccounts
+                    } label: {
+                        Text("账号管理")
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+        }
+    }
+
+    @ViewBuilder
+    private var ximalayaSubscriptionsContent: some View {
+        if ximalayaSubsLoading && ximalayaSubscriptions.isEmpty {
+            ximalayaLoadingCard("正在加载喜马拉雅订阅…")
+        } else if let error = ximalayaSubsError, ximalayaSubscriptions.isEmpty {
+            ximalayaErrorCard(error) {
+                Task { await loadXimalayaSubscriptions(reset: true) }
+            }
+        } else if ximalayaSubscriptions.isEmpty {
+            ximalayaEmptyCard("暂无订阅专辑（只读同步）") {
+                Task { await loadXimalayaSubscriptions(reset: true) }
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                plainCard {
+                    ForEach(Array(ximalayaSubscriptions.enumerated()), id: \.element.id) { index, album in
+                        if index > 0 { Divider().padding(.leading, 80) }
+                        Button {
+                            route = .ximalayaAlbum(album)
+                        } label: {
+                            HStack(spacing: 8) {
+                                XimalayaAlbumListRow(album: album)
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if ximalayaSubsHasMore {
+                        Divider().padding(.leading, 16)
+                        HStack {
+                            Spacer()
+                            if ximalayaSubsLoading {
+                                ProgressView()
+                            } else {
+                                Button("加载更多") {
+                                    Task { await loadXimalayaSubscriptions(reset: false) }
+                                }
+                                .font(.subheadline.weight(.medium))
+                            }
+                            Spacer()
+                        }
+                        .padding(.vertical, 12)
+                    }
+                }
+                ximalayaFooterRefresh(note: "仅只读展示订阅专辑", isLoading: ximalayaSubsLoading) {
+                    Task { await loadXimalayaSubscriptions(reset: true) }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var ximalayaLikedTracksContent: some View {
+        if ximalayaLikedLoading && ximalayaLikedTracks.isEmpty {
+            ximalayaLoadingCard("正在加载收藏的声音…")
+        } else if let error = ximalayaLikedError, ximalayaLikedTracks.isEmpty {
+            ximalayaErrorCard(error) {
+                Task { await loadXimalayaLikedTracks(reset: true) }
+            }
+        } else if ximalayaLikedTracks.isEmpty {
+            ximalayaEmptyCard("暂无收藏声音（只读同步）") {
+                Task { await loadXimalayaLikedTracks(reset: true) }
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                plainCard {
+                    ForEach(Array(ximalayaLikedTracks.enumerated()), id: \.element.id) { index, song in
+                        if index > 0 { Divider().padding(.leading, 74) }
+                        SongRowView(
+                            song: song,
+                            isCurrent: player.currentSong?.id == song.id,
+                            actions: ximalayaSongRowActions(for: song)
+                        ) {
+                            playSelection(player, song: song, in: ximalayaLikedTracks)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                    }
+                    if ximalayaLikedHasMore {
+                        Divider().padding(.leading, 16)
+                        HStack {
+                            Spacer()
+                            if ximalayaLikedLoading {
+                                ProgressView()
+                            } else {
+                                Button("加载更多") {
+                                    Task { await loadXimalayaLikedTracks(reset: false) }
+                                }
+                                .font(.subheadline.weight(.medium))
+                            }
+                            Spacer()
+                        }
+                        .padding(.vertical, 12)
+                    }
+                }
+                ximalayaFooterRefresh(note: "仅只读展示收藏声音", isLoading: ximalayaLikedLoading) {
+                    Task { await loadXimalayaLikedTracks(reset: true) }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var ximalayaFollowingContent: some View {
+        if ximalayaFollowingLoading && ximalayaFollowingAnchors.isEmpty {
+            ximalayaLoadingCard("正在加载关注的主播…")
+        } else if let error = ximalayaFollowingError, ximalayaFollowingAnchors.isEmpty {
+            ximalayaErrorCard(error) {
+                Task { await loadXimalayaFollowing(reset: true) }
+            }
+        } else if ximalayaFollowingAnchors.isEmpty {
+            ximalayaEmptyCard("暂无关注的主播（只读同步）") {
+                Task { await loadXimalayaFollowing(reset: true) }
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                plainCard {
+                    ForEach(Array(ximalayaFollowingAnchors.enumerated()), id: \.element.id) { index, anchor in
+                        if index > 0 { Divider().padding(.leading, 72) }
+                        Button {
+                            route = .ximalayaAnchor(anchor)
+                        } label: {
+                            HStack(spacing: 12) {
+                                ArtistAvatarView(name: anchor.nickname, size: 44, avatarURL: anchor.avatarURL)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(anchor.nickname)
+                                        .font(.body.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    let parts: [String] = [
+                                        anchor.albumCount.flatMap { $0 > 0 ? "\($0) 张专辑" : nil },
+                                        anchor.followerCount.flatMap { $0 > 0 ? "\($0) 粉丝" : nil }
+                                    ].compactMap { $0 }
+                                    Text(parts.isEmpty ? (anchor.description.isEmpty ? "喜马拉雅主播" : anchor.description) : parts.joined(separator: " · "))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 0)
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if ximalayaFollowingHasMore {
+                        Divider().padding(.leading, 16)
+                        HStack {
+                            Spacer()
+                            if ximalayaFollowingLoading {
+                                ProgressView()
+                            } else {
+                                Button("加载更多") {
+                                    Task { await loadXimalayaFollowing(reset: false) }
+                                }
+                                .font(.subheadline.weight(.medium))
+                            }
+                            Spacer()
+                        }
+                        .padding(.vertical, 12)
+                    }
+                }
+                ximalayaFooterRefresh(note: "仅只读展示关注主播", isLoading: ximalayaFollowingLoading) {
+                    Task { await loadXimalayaFollowing(reset: true) }
+                }
+            }
+        }
+    }
+
+    private var ximalayaLocalHistoryContent: some View {
+        let items = localXimalayaHistory
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "iphone")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text("本机记录 · 喜马拉雅网页端暂不提供云端收听历史同步")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 20)
+
+            plainCard {
+                if items.isEmpty {
+                    emptyInfoRow("暂无本机喜马拉雅收听记录，播放声音后将自动记录续播位置")
+                } else {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { index, song in
+                        if index > 0 { Divider().padding(.leading, 74) }
+                        let resumeEntry = ximalayaResumeStore.entry(for: song.platformId)
+                        let resumePos = resumeEntry.flatMap {
+                            XimalayaResumePolicy.usableResumePosition(saved: $0.position, duration: song.duration ?? $0.duration)
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            SongRowView(
+                                song: song,
+                                isCurrent: player.currentSong?.id == song.id,
+                                actions: ximalayaSongRowActions(for: song)
+                            ) {
+                                playSelection(player, song: song, in: items)
+                            }
+                            if let resumePos {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "clock.arrow.circlepath")
+                                        .font(.caption2)
+                                    Text(XimalayaResumePolicy.formattedProgress(position: resumePos, duration: song.duration ?? resumeEntry?.duration))
+                                        .font(.caption2.weight(.medium))
+                                }
+                                .foregroundStyle(theme.accentColor)
+                                .padding(.leading, 60)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                    }
+                }
+            }
+        }
+    }
+
+    private func ximalayaSongRowActions(for song: Song) -> SongRowActions {
+        var actions = SongRowActions.playback(song, player: player, selection: playSelection)
+        actions.onViewAlbum = { ximalayaAlbumSeed = song }
+        return actions
+    }
+
+    private func ximalayaLoadingCard(_ text: String) -> some View {
+        plainCard {
+            HStack(spacing: 10) {
+                ProgressView()
+                Text(text)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+        }
+    }
+
+    private func ximalayaErrorCard(_ message: String, retry: @escaping () -> Void) -> some View {
+        plainCard {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(message)
+                    .font(.subheadline)
+                    .foregroundStyle(.red)
+                HStack(spacing: 12) {
+                    Button("重试", action: retry)
+                        .font(.subheadline.weight(.medium))
+                    Button("账号管理") {
+                        route = .platformAccounts
+                    }
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+        }
+    }
+
+    private func ximalayaEmptyCard(_ text: String, refresh: @escaping () -> Void) -> some View {
+        plainCard {
+            HStack {
+                Text(text)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("刷新", action: refresh)
+                    .font(.caption.weight(.medium))
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+        }
+    }
+
+    private func ximalayaFooterRefresh(note: String, isLoading: Bool, action: @escaping () -> Void) -> some View {
+        HStack {
+            Text(note)
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+            Spacer()
+            Button(action: action) {
+                Label(isLoading ? "正在刷新…" : "刷新", systemImage: "arrow.clockwise")
+                    .font(.caption.weight(.medium))
+            }
+            .disabled(isLoading)
+        }
+        .padding(.horizontal, 20)
+    }
+
     @ViewBuilder
     private func remotePlatformCategoryContent(
         platform: CredentialPlatform,
@@ -1450,8 +1875,172 @@ struct MineView: View {
             if isPlatformLoggedIn(.kugou) && (force || !kugouLoadedOnce) {
                 Task { await loadKugouPlaylists(force: force) }
             }
+        case "喜马拉雅":
+            if isPlatformLoggedIn(.ximalaya) {
+                Task { await loadXimalayaSubTabIfNeeded(force: force) }
+            }
         default:
             break
+        }
+    }
+
+    private func resetXimalayaRemoteState() {
+        ximalayaLoadGeneration += 1
+        ximalayaSubscriptions = []
+        ximalayaSubsPage = 0
+        ximalayaSubsHasMore = false
+        ximalayaSubsLoading = false
+        ximalayaSubsLoadedOnce = false
+        ximalayaSubsError = nil
+
+        ximalayaLikedTracks = []
+        ximalayaLikedPage = 0
+        ximalayaLikedHasMore = false
+        ximalayaLikedLoading = false
+        ximalayaLikedLoadedOnce = false
+        ximalayaLikedError = nil
+
+        ximalayaFollowingAnchors = []
+        ximalayaFollowingPage = 0
+        ximalayaFollowingHasMore = false
+        ximalayaFollowingLoading = false
+        ximalayaFollowingLoadedOnce = false
+        ximalayaFollowingError = nil
+    }
+
+    private func loadXimalayaSubTabIfNeeded(force: Bool) async {
+        guard isPlatformLoggedIn(.ximalaya) else { return }
+        switch ximalayaSubTab {
+        case "订阅":
+            if force || !ximalayaSubsLoadedOnce {
+                await loadXimalayaSubscriptions(reset: true)
+            }
+        case "收藏":
+            if force || !ximalayaLikedLoadedOnce {
+                await loadXimalayaLikedTracks(reset: true)
+            }
+        case "关注":
+            if force || !ximalayaFollowingLoadedOnce {
+                await loadXimalayaFollowing(reset: true)
+            }
+        default:
+            break
+        }
+    }
+
+    private func loadXimalayaSubscriptions(reset: Bool) async {
+        if reset && ximalayaSubsLoading { return }
+        if !reset && (!ximalayaSubsHasMore || ximalayaSubsLoading) { return }
+        guard let cookie = credentials.loadCredentialIfEnabled(for: .ximalaya) else {
+            resetXimalayaRemoteState()
+            return
+        }
+        let gen = ximalayaLoadGeneration
+        ximalayaSubsLoading = true
+        if reset { ximalayaSubsError = nil }
+        defer { if gen == ximalayaLoadGeneration { ximalayaSubsLoading = false } }
+
+        let targetPage = reset ? 1 : ximalayaSubsPage + 1
+        do {
+            let page = try await XimalayaClient().subscriptions(page: targetPage, pageSize: 20, cookie: cookie)
+            guard gen == ximalayaLoadGeneration else { return }
+            if reset {
+                ximalayaSubscriptions = page.albums
+            } else {
+                ximalayaSubscriptions = XimalayaDeduplicator.appendUniqueAlbums(
+                    existing: ximalayaSubscriptions,
+                    incoming: page.albums
+                )
+            }
+            ximalayaSubsPage = page.page
+            ximalayaSubsHasMore = page.hasMore
+            ximalayaSubsLoadedOnce = true
+            ximalayaSubsError = nil
+        } catch {
+            guard gen == ximalayaLoadGeneration else { return }
+            ximalayaSubsError = error.localizedDescription
+        }
+    }
+
+    private func loadXimalayaLikedTracks(reset: Bool) async {
+        if reset && ximalayaLikedLoading { return }
+        if !reset && (!ximalayaLikedHasMore || ximalayaLikedLoading) { return }
+        guard let cookie = credentials.loadCredentialIfEnabled(for: .ximalaya) else {
+            resetXimalayaRemoteState()
+            return
+        }
+        let gen = ximalayaLoadGeneration
+        ximalayaLikedLoading = true
+        if reset { ximalayaLikedError = nil }
+        defer { if gen == ximalayaLoadGeneration { ximalayaLikedLoading = false } }
+
+        let targetPage = reset ? 1 : ximalayaLikedPage + 1
+        do {
+            let page = try await XimalayaClient().likedTracks(page: targetPage, pageSize: 20, cookie: cookie)
+            guard gen == ximalayaLoadGeneration else { return }
+            if reset {
+                ximalayaLikedTracks = page.tracks
+            } else {
+                ximalayaLikedTracks = XimalayaDeduplicator.appendUniqueSongs(
+                    existing: ximalayaLikedTracks,
+                    incoming: page.tracks
+                )
+            }
+            ximalayaLikedPage = page.page
+            ximalayaLikedHasMore = page.hasMore
+            ximalayaLikedLoadedOnce = true
+            ximalayaLikedError = nil
+        } catch {
+            guard gen == ximalayaLoadGeneration else { return }
+            ximalayaLikedError = error.localizedDescription
+        }
+    }
+
+    private func loadXimalayaFollowing(reset: Bool) async {
+        if reset && ximalayaFollowingLoading { return }
+        if !reset && (!ximalayaFollowingHasMore || ximalayaFollowingLoading) { return }
+        guard let cookie = credentials.loadCredentialIfEnabled(for: .ximalaya) else {
+            resetXimalayaRemoteState()
+            return
+        }
+        let gen = ximalayaLoadGeneration
+        ximalayaFollowingLoading = true
+        if reset { ximalayaFollowingError = nil }
+        defer { if gen == ximalayaLoadGeneration { ximalayaFollowingLoading = false } }
+
+        let targetPage = reset ? 1 : ximalayaFollowingPage + 1
+        do {
+            let storedUid = PlatformProfileStorage.userId(for: .ximalaya)
+            var uid = storedUid
+            if uid.isEmpty || PlatformProfileStorage.nickname(for: .ximalaya) == nil {
+                if let profile = try? await XimalayaClient().getCurrentUser(cookie: cookie) {
+                    guard gen == ximalayaLoadGeneration else { return }
+                    PlatformProfileStorage.save(profile.asPlatformProfile, for: .ximalaya)
+                    uid = profile.uid
+                }
+            }
+            let page = try await XimalayaClient().followingAnchors(
+                uid: uid.isEmpty ? nil : uid,
+                page: targetPage,
+                pageSize: 20,
+                cookie: cookie
+            )
+            guard gen == ximalayaLoadGeneration else { return }
+            if reset {
+                ximalayaFollowingAnchors = page.anchors
+            } else {
+                ximalayaFollowingAnchors = XimalayaDeduplicator.appendUniqueAnchors(
+                    existing: ximalayaFollowingAnchors,
+                    incoming: page.anchors
+                )
+            }
+            ximalayaFollowingPage = page.page
+            ximalayaFollowingHasMore = page.hasMore
+            ximalayaFollowingLoadedOnce = true
+            ximalayaFollowingError = nil
+        } catch {
+            guard gen == ximalayaLoadGeneration else { return }
+            ximalayaFollowingError = error.localizedDescription
         }
     }
 

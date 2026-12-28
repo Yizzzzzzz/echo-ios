@@ -7,6 +7,8 @@ struct PlatformAccountsView: View {
 
     @State private var editingPlatform: CredentialPlatform?
     @State private var draftCookie = ""
+    @State private var cookieEditorError: String?
+    @State private var isValidatingCookie = false
     @State private var overwriteCookieConfirmation = DestructiveConfirmationState<CredentialPlatform>()
     @State private var logoutTarget: CredentialPlatform?
     @State private var noticeMessage: String?
@@ -14,12 +16,13 @@ struct PlatformAccountsView: View {
     @State private var showingBiliQrLogin = false
     @State private var qrLoginPlatform: CredentialPlatform?
     @State private var profileRefreshToken = 0
+    @State private var ximalayaHealth: XimalayaCredentialHealth = .unchecked
 
     var body: some View {
         let _ = profileRefreshToken
         List {
             Section {
-                Text("手动粘贴各平台 Cookie 或凭据后，将加密保存至系统 Keychain（按平台分账号存储）。本页不回显明文，且当前无在线校验接口，保存状态均标注为「未验证」。")
+                Text("手动粘贴各平台 Cookie 或凭据后，将加密保存至系统 Keychain（按平台分账号存储）。本页不回显明文；其中喜马拉雅粘贴前会自动校验登录态，其余平台保存状态标注为「未验证」。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -44,9 +47,17 @@ struct PlatformAccountsView: View {
                                 Circle()
                                     .fill(authorizationDotColor(for: platform, meta: meta))
                                     .frame(width: 6, height: 6)
-                                Text(authorizationStatusText(meta: meta))
+                                Text(authorizationStatusText(for: platform, meta: meta))
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.secondary)
+                                if platform == .ximalaya && meta.length > 0 {
+                                    Text(ximalayaHealth.statusBadgeText)
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1)
+                                        .background(ximalayaHealthBadgeColor.opacity(0.14), in: Capsule())
+                                        .foregroundStyle(ximalayaHealthBadgeColor)
+                                }
                             }
 
                             if meta.length > 0, let savedAt = meta.savedAt {
@@ -70,19 +81,55 @@ struct PlatformAccountsView: View {
                         } label: {
                             Label(meta.length > 0 ? "重新登录" : "登录", systemImage: "qrcode.viewfinder")
                         }
-                    } else if platform != .ximalaya {
+                    } else {
                         Button {
                             qrLoginPlatform = platform
                         } label: {
-                            Label(meta.length > 0 ? "重新登录" : "登录", systemImage: "qrcode.viewfinder")
+                            Label(meta.length > 0 ? "重新扫码登录" : "扫码登录", systemImage: "qrcode.viewfinder")
                         }
                     }
 
                     Button {
                         draftCookie = ""
+                        cookieEditorError = nil
+                        isValidatingCookie = false
                         editingPlatform = platform
                     } label: {
                         Label(meta.length > 0 ? "更新 Cookie" : "粘贴 Cookie", systemImage: "doc.on.clipboard")
+                    }
+
+                    if platform == .ximalaya && meta.length > 0 {
+                        Button {
+                            Task { await checkXimalayaHealth() }
+                        } label: {
+                            HStack {
+                                Label("检查登录状态", systemImage: "checkmark.shield")
+                                Spacer()
+                                if case .checking = ximalayaHealth {
+                                    ProgressView()
+                                }
+                            }
+                        }
+                        .disabled(ximalayaHealth == .checking)
+
+                        if case .expired(let reason) = ximalayaHealth {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(reason)
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                                Button {
+                                    qrLoginPlatform = .ximalaya
+                                } label: {
+                                    Label("登录已失效，立即重新扫码", systemImage: "qrcode.viewfinder")
+                                        .font(.caption.weight(.semibold))
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        } else if case .networkFailed(let reason) = ximalayaHealth {
+                            Text(reason)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
                     }
 
                     if meta.length > 0 {
@@ -111,10 +158,32 @@ struct PlatformAccountsView: View {
                         TextEditor(text: $draftCookie)
                             .font(.footnote.monospaced())
                             .frame(minHeight: 140)
+                            .disabled(isValidatingCookie)
                     } header: {
                         Text("粘贴 \(platform.displayName) Cookie / 凭据")
                     } footer: {
-                        Text("保存后仅在 Keychain 中保留密文，界面不回显明文内容。当前不执行在线有效性验证。")
+                        Text(platform == .ximalaya
+                             ? "保存前会自动请求喜马拉雅接口校验登录状态并同步昵称与头像，无效凭据不会被保存。"
+                             : "保存后仅在 Keychain 中保留密文，界面不回显明文内容。当前不执行在线有效性验证。")
+                    }
+
+                    if isValidatingCookie {
+                        Section {
+                            HStack(spacing: 10) {
+                                ProgressView()
+                                Text("正在验证喜马拉雅 Cookie…")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+
+                    if let cookieEditorError {
+                        Section {
+                            Text(cookieEditorError)
+                                .font(.footnote)
+                                .foregroundStyle(.red)
+                        }
                     }
                 }
                 .navigationTitle(platform.displayName)
@@ -123,21 +192,24 @@ struct PlatformAccountsView: View {
                     ToolbarItem(placement: .cancellationAction) {
                         Button("取消") {
                             overwriteCookieConfirmation.cancel()
+                            cookieEditorError = nil
+                            isValidatingCookie = false
                             editingPlatform = nil
                         }
+                        .disabled(isValidatingCookie)
                     }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("保存") {
+                        Button(isValidatingCookie ? "验证中…" : "保存") {
                             let existingLength = store.meta(for: platform).length
                             if DestructiveActionPolicy.requiresCookieOverwriteConfirmation(
                                 existingCredentialLength: existingLength
                             ) {
                                 overwriteCookieConfirmation.request(platform)
                             } else {
-                                commitCookieSave(for: platform)
+                                handleCookieSave(for: platform)
                             }
                         }
-                        .disabled(draftCookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(isValidatingCookie || draftCookie.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
                 .echoDestructiveConfirmation($overwriteCookieConfirmation) { target in
@@ -147,7 +219,7 @@ struct PlatformAccountsView: View {
                         confirmTitle: "覆盖保存"
                     )
                 } onConfirm: { target in
-                    commitCookieSave(for: target)
+                    handleCookieSave(for: target)
                 }
             }
         }
@@ -164,6 +236,9 @@ struct PlatformAccountsView: View {
                     Task {
                         PlatformProfileStorage.clear(for: target)
                         await store.logout(platform: target)
+                        if target == .ximalaya {
+                            ximalayaHealth = .unchecked
+                        }
                         noticeMessage = "已清理 \(target.displayName) 的 Keychain 凭据与对应域名网页数据。"
                     }
                     logoutTarget = nil
@@ -194,6 +269,12 @@ struct PlatformAccountsView: View {
         }
         .sheet(item: $qrLoginPlatform, onDismiss: {
             profileRefreshToken += 1
+            if store.hasSavedCredential(for: .ximalaya),
+               let nick = PlatformProfileStorage.nickname(for: .ximalaya), !nick.isEmpty {
+                if case .expired = ximalayaHealth {
+                    ximalayaHealth = .unchecked
+                }
+            }
             if let pending = pendingNoticeMessage {
                 pendingNoticeMessage = nil
                 noticeMessage = pending
@@ -202,6 +283,96 @@ struct PlatformAccountsView: View {
             PlatformQrLoginSheet(platform: platform) { message in
                 pendingNoticeMessage = message
             }
+        }
+    }
+
+    private var ximalayaHealthBadgeColor: Color {
+        switch ximalayaHealth {
+        case .unchecked, .checking: return .secondary
+        case .valid: return .green
+        case .expired: return .red
+        case .networkFailed: return .orange
+        }
+    }
+
+    private func handleCookieSave(for platform: CredentialPlatform) {
+        if platform == .ximalaya {
+            Task { await validateAndSaveXimalayaCookie() }
+        } else {
+            commitCookieSave(for: platform)
+        }
+    }
+
+    private func validateAndSaveXimalayaCookie() async {
+        let trimmed = draftCookie.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            cookieEditorError = "请先粘贴喜马拉雅 Cookie 内容。"
+            return
+        }
+        isValidatingCookie = true
+        cookieEditorError = nil
+        let result: Result<XimalayaUserProfile, Error>
+        do {
+            let profile = try await XimalayaClient().getCurrentUser(cookie: trimmed)
+            result = .success(profile)
+        } catch {
+            result = .failure(error)
+        }
+        isValidatingCookie = false
+
+        let health = XimalayaCredentialHealth.evaluate(result: result)
+        switch health {
+        case .valid(let profile):
+            guard store.saveCredential(trimmed, for: .ximalaya) else {
+                cookieEditorError = "保存喜马拉雅凭据至 Keychain 失败，请重试。"
+                return
+            }
+            PlatformProfileStorage.clear(for: .ximalaya)
+            PlatformProfileStorage.save(profile.asPlatformProfile, for: .ximalaya)
+            ximalayaHealth = .valid(profile)
+            profileRefreshToken += 1
+            let displayNick = profile.nickname.isEmpty ? "用户 \(profile.uid)" : profile.nickname
+            let vipText = profile.isVip ? "（VIP 会员）" : ""
+            noticeMessage = "已验证并保存喜马拉雅 Cookie：\(displayNick)\(vipText)。"
+            draftCookie = ""
+            cookieEditorError = nil
+            editingPlatform = nil
+        case .expired(let reason):
+            cookieEditorError = "Cookie 无效或已失效：\(reason)（未保存）"
+        case .networkFailed:
+            cookieEditorError = "网络请求失败，无法校验 Cookie，请稍后重试（未保存）"
+        case .unchecked, .checking:
+            cookieEditorError = "校验未完成，请稍后重试（未保存）"
+        }
+    }
+
+    private func checkXimalayaHealth() async {
+        guard let cookie = store.loadCredentialIfEnabled(for: .ximalaya) else {
+            let raw = KeychainStore.load(account: CredentialPlatform.ximalaya.keychainAccount)
+            guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                ximalayaHealth = .expired("未找到已保存的喜马拉雅凭据，请重新登录")
+                return
+            }
+            await runXimalayaHealthCheck(cookie: raw)
+            return
+        }
+        await runXimalayaHealthCheck(cookie: cookie)
+    }
+
+    private func runXimalayaHealthCheck(cookie: String) async {
+        ximalayaHealth = .checking
+        let result: Result<XimalayaUserProfile, Error>
+        do {
+            let profile = try await XimalayaClient().getCurrentUser(cookie: cookie)
+            result = .success(profile)
+        } catch {
+            result = .failure(error)
+        }
+        let evaluated = XimalayaCredentialHealth.evaluate(result: result)
+        ximalayaHealth = evaluated
+        if case .valid(let profile) = evaluated {
+            PlatformProfileStorage.save(profile.asPlatformProfile, for: .ximalaya)
+            profileRefreshToken += 1
         }
     }
 
@@ -219,7 +390,7 @@ struct PlatformAccountsView: View {
 
     private func accountSubtitle(for platform: CredentialPlatform, meta: PlatformCredentialMeta) -> String {
         guard meta.length > 0 else {
-            return platform == .ximalaya ? "暂不支持扫码，请粘贴 Cookie 登录" : "扫码或粘贴 Cookie 登录"
+            return "扫码或粘贴 Cookie 登录"
         }
         if let savedNick = PlatformProfileStorage.nickname(for: platform) {
             return savedNick
@@ -227,7 +398,7 @@ struct PlatformAccountsView: View {
         return "已保存 \(meta.length) 字符"
     }
 
-    private func authorizationStatusText(meta: PlatformCredentialMeta) -> String {
+    private func authorizationStatusText(for platform: CredentialPlatform, meta: PlatformCredentialMeta) -> String {
         guard meta.length > 0 else {
             return "未保存授权"
         }

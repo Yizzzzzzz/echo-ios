@@ -21,6 +21,27 @@ struct LyricsClient: Sendable {
     var cache = LyricsCache.shared
     var finalCache: FinalLyricsCache? = .shared
     var subtitleLoader: @MainActor @Sendable () -> BiliSubtitleLoader = { .shared }
+    var ximalayaTranscriptFetcher: (@Sendable (String, String?) async throws -> String?)? = nil
+
+    static func supportsCrossPlatformLyrics(for platform: Platform) -> Bool {
+        switch platform {
+        case .ximalaya:
+            return false
+        case .kugou, .kuwo, .netease, .bilibili, .migu, .qq:
+            return true
+        }
+    }
+
+    static func staticTranscriptLines(from text: String?) -> [LyricLine] {
+        guard let text else { return [] }
+        let paragraphs = text
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return paragraphs.enumerated().map { index, paragraph in
+            LyricLine(id: index, time: 0, text: paragraph, words: [])
+        }
+    }
 
     func lyrics(_ song: Song, preferWords: Bool, forceRefresh: Bool = false) async throws -> [LyricLine] {
         let result = try await fetchLyrics(song, preferWords: preferWords, forceRefresh: forceRefresh)
@@ -42,6 +63,30 @@ struct LyricsClient: Sendable {
     ) async throws -> LyricFetchResult {
         func checkCurrent() -> Bool {
             !Task.isCancelled && (isCurrent?() ?? true)
+        }
+
+        // 喜马拉雅有声内容不走跨平台歌词匹配、不查 FinalLyricsCache 跨平台结果，仅展示声音静态文稿。
+        if !Self.supportsCrossPlatformLyrics(for: song.platform) {
+            guard checkCurrent() else { throw CancellationError() }
+            let text: String?
+            if let customFetcher = ximalayaTranscriptFetcher {
+                text = try? await customFetcher(song.platformId, nil)
+            } else {
+                let cookie = await MainActor.run {
+                    PlatformCredentialStore.shared.loadCredentialIfEnabled(for: .ximalaya)
+                }
+                text = try? await XimalayaClient(session: client.session).transcript(
+                    trackId: song.platformId,
+                    cookie: cookie
+                )
+            }
+            guard checkCurrent() else { throw CancellationError() }
+            let lines = Self.staticTranscriptLines(from: text)
+            return LyricFetchResult(
+                lines: lines,
+                sourceKey: nil,
+                sourceLabel: lines.isEmpty ? "暂无文稿" : "喜马拉雅文稿"
+            )
         }
 
         if song.isBiliSubtitleEligible {
@@ -130,12 +175,36 @@ struct LyricsClient: Sendable {
             !Task.isCancelled && (isCurrent?() ?? true)
         }
 
+        // 喜马拉雅有声内容不走跨平台歌词匹配、不查 FinalLyricsCache 跨平台结果，仅展示声音静态文稿。
+        if !Self.supportsCrossPlatformLyrics(for: song.platform) {
+            guard checkCurrent() else { throw CancellationError() }
+            let text: String?
+            if let customFetcher = ximalayaTranscriptFetcher {
+                text = try? await customFetcher(song.platformId, nil)
+            } else {
+                let cookie = await MainActor.run {
+                    PlatformCredentialStore.shared.loadCredentialIfEnabled(for: .ximalaya)
+                }
+                text = try? await XimalayaClient(session: client.session).transcript(
+                    trackId: song.platformId,
+                    cookie: cookie
+                )
+            }
+            guard checkCurrent() else { throw CancellationError() }
+            let lines = Self.staticTranscriptLines(from: text)
+            return LyricFetchResult(
+                lines: lines,
+                sourceKey: nil,
+                sourceLabel: lines.isEmpty ? "暂无文稿" : "喜马拉雅文稿"
+            )
+        }
+
         let nativeSource: LyricSourcePreference? = {
             switch song.platform {
             case .netease: return .netease
             case .qq: return .qq
             case .kugou: return .kugou
-            default: return nil
+            case .kuwo, .bilibili, .migu, .ximalaya: return nil
             }
         }()
 

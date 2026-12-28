@@ -30,6 +30,7 @@ struct PlayerMoreOptionsState: Equatable, Sendable {
     let publicURL: URL?
     let isShowingLyrics: Bool
     let landscapePlayer: Bool
+    let isXimalayaAudio: Bool
     let lyricDisplayMode: LyricDisplayMode
     let lyricSourceStatus: LyricSourceStatus
     let buttonSize: CGFloat
@@ -46,6 +47,7 @@ struct PlayerMoreOptionsState: Equatable, Sendable {
         publicURL: URL?,
         isShowingLyrics: Bool,
         landscapePlayer: Bool = false,
+        isXimalayaAudio: Bool = false,
         lyricDisplayMode: LyricDisplayMode,
         lyricSourceStatus: LyricSourceStatus = .idle(),
         buttonSize: CGFloat,
@@ -55,12 +57,13 @@ struct PlayerMoreOptionsState: Equatable, Sendable {
         self.isFavorite = isFavorite
         self.isDisliked = isDisliked
         self.hasPlaylists = hasPlaylists
-        self.downloadedURL = downloadedURL
+        self.downloadedURL = isXimalayaAudio ? nil : downloadedURL
         self.displayTitle = displayTitle
         self.displayArtist = displayArtist
         self.publicURL = publicURL
         self.isShowingLyrics = isShowingLyrics
         self.landscapePlayer = landscapePlayer
+        self.isXimalayaAudio = isXimalayaAudio
         self.lyricDisplayMode = lyricDisplayMode
         self.lyricSourceStatus = lyricSourceStatus
         self.buttonSize = buttonSize
@@ -147,13 +150,13 @@ enum PlayerMoreMenuBuilder {
         if state.hasSong {
             let songItems = buildSongItems(state: state, actions: actions)
             if !songItems.isEmpty {
-                sections.append(UIMenu(title: "歌曲", options: .displayInline, children: songItems))
+                sections.append(UIMenu(title: state.isXimalayaAudio ? "声音" : "歌曲", options: .displayInline, children: songItems))
             }
         }
 
         let lyricItems = buildLyricItems(state: state, actions: actions)
         if !lyricItems.isEmpty {
-            sections.append(UIMenu(title: "歌词", options: .displayInline, children: lyricItems))
+            sections.append(UIMenu(title: state.isXimalayaAudio ? "文稿" : "歌词", options: .displayInline, children: lyricItems))
         }
 
         let playbackItems = buildPlaybackAndPageItems(state: state, actions: actions)
@@ -190,7 +193,7 @@ enum PlayerMoreMenuBuilder {
 
         if let onShowArtist = actions.onShowArtist {
             items.append(UIAction(
-                title: "查看歌手",
+                title: state.isXimalayaAudio ? "查看主播" : "查看歌手",
                 image: UIImage(systemName: "person")
             ) { _ in
                 onShowArtist()
@@ -216,7 +219,7 @@ enum PlayerMoreMenuBuilder {
             })
         }
 
-        if let downloadedURL = state.downloadedURL, let onExportDownloaded = actions.onExportDownloaded {
+        if !state.isXimalayaAudio, let downloadedURL = state.downloadedURL, let onExportDownloaded = actions.onExportDownloaded {
             items.append(UIAction(
                 title: "导出已下载音频文件",
                 image: UIImage(systemName: "square.and.arrow.up")
@@ -227,7 +230,7 @@ enum PlayerMoreMenuBuilder {
 
         if let publicURL = state.publicURL {
             items.append(UIAction(
-                title: "复制歌曲链接",
+                title: state.isXimalayaAudio ? "复制声音链接" : "复制歌曲链接",
                 image: UIImage(systemName: "link")
             ) { _ in
                 UIPasteboard.general.string = publicURL.absoluteString
@@ -236,7 +239,7 @@ enum PlayerMoreMenuBuilder {
 
         let copyText = "\(state.displayTitle) - \(state.displayArtist)"
         items.append(UIAction(
-            title: "复制歌曲信息",
+            title: state.isXimalayaAudio ? "复制声音信息" : "复制歌曲信息",
             image: UIImage(systemName: "doc.on.doc")
         ) { _ in
             UIPasteboard.general.string = copyText
@@ -250,6 +253,19 @@ enum PlayerMoreMenuBuilder {
         actions: PlayerMoreOptionsActions
     ) -> [UIMenuElement] {
         var items: [UIMenuElement] = []
+
+        if state.isXimalayaAudio {
+            if let onStartSelectingLines = actions.onStartSelectingLines {
+                items.append(UIAction(
+                    title: "复制声音文稿",
+                    image: UIImage(systemName: "doc.on.doc"),
+                    attributes: state.isShowingLyrics ? [] : [.disabled]
+                ) { _ in
+                    onStartSelectingLines()
+                })
+            }
+            return items
+        }
 
         if let onSelectDisplayMode = actions.onSelectDisplayMode {
             let modeChildren = LyricDisplayMode.allCases.map { mode in

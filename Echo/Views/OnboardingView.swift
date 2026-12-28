@@ -385,7 +385,7 @@ struct OnboardingView: View {
                     .padding(.horizontal, 28)
 
                 VStack(spacing: 10) {
-                    ForEach(CredentialPlatform.allCases.filter { $0 != .ximalaya }) { platform in
+                    ForEach(CredentialPlatform.allCases) { platform in
                         onboardingPlatformRow(platform)
                     }
                 }

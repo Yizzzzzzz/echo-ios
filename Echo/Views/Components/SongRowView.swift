@@ -37,6 +37,29 @@ private enum MoodTagCache {
 }
 
 @MainActor
+struct XimalayaPaidBadgeView: View {
+    let badge: XimalayaPaidBadge
+
+    private var tintColor: Color {
+        switch badge {
+        case .paid: return .orange
+        case .vipFree: return Color(red: 0.85, green: 0.58, blue: 0.12)
+        case .freeEpisode: return .green
+        }
+    }
+
+    var body: some View {
+        Text(badge.rawValue)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(tintColor)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(tintColor.opacity(0.14), in: Capsule())
+            .fixedSize()
+    }
+}
+
+@MainActor
 struct SongRowView: View {
     let song: Song
     let isCurrent: Bool
@@ -61,9 +84,14 @@ struct SongRowView: View {
                 HStack(spacing: density.rowSpacing) {
                     SongArtworkView(url: display.coverURL, size: density.artworkSize, cornerRadius: 8)
                     VStack(alignment: .leading, spacing: density == .compact ? 1 : 3) {
-                        Text(display.title)
-                            .font(density == .compact ? .subheadline.weight(.medium) : .body.weight(.medium))
-                            .foregroundStyle(isCurrent ? theme.accentColor : .primary)
+                        HStack(spacing: 6) {
+                            Text(display.title)
+                                .font(density == .compact ? .subheadline.weight(.medium) : .body.weight(.medium))
+                                .foregroundStyle(isCurrent ? theme.accentColor : .primary)
+                            if let paidBadge = XimalayaPaidBadge.badge(for: song) {
+                                XimalayaPaidBadgeView(badge: paidBadge)
+                            }
+                        }
                         HStack(spacing: 6) {
                             Text([display.artist, display.album ?? ""].filter { !$0.isEmpty }.joined(separator: " · "))
                                 .font(.caption)
@@ -94,7 +122,7 @@ struct SongRowView: View {
                 Button("下一首播放") { actions.onPlayNext() }
                 Button("添加到当前播放列表") { actions.onAddToQueue() }
                 if !display.artist.isEmpty {
-                    Button("查看歌手") { viewingArtist = true }
+                    Button(song.platform == .ximalaya ? "查看主播" : "查看歌手") { viewingArtist = true }
                 }
                 if let onViewAlbum = actions.onViewAlbum {
                     Button("查看专辑曲目") { onViewAlbum() }
@@ -131,16 +159,30 @@ struct SongRowView: View {
         .sheet(item: $addingToPlaylist) { PlaylistInsertPreviewSheet(song: $0) }
         .sheet(isPresented: $viewingArtist) {
             NavigationStack {
-                ArtistDetailView(
-                    platform: song.platform,
-                    artistId: song.artistId,
-                    name: display.artist,
-                    initialSongs: [song]
-                )
-                .dismissOnSelection { viewingArtist = false }
-                .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button("完成") { viewingArtist = false }
+                if song.platform == .ximalaya,
+                   let uid = (song.artistId ?? song.raw["anchorId"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !uid.isEmpty {
+                    XimalayaAnchorView(
+                        uid: uid,
+                        initialAnchor: XimalayaAnchorSummary(uid: uid, nickname: display.artist)
+                    )
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("完成") { viewingArtist = false }
+                        }
+                    }
+                } else {
+                    ArtistDetailView(
+                        platform: song.platform,
+                        artistId: song.artistId,
+                        name: display.artist,
+                        initialSongs: [song]
+                    )
+                    .dismissOnSelection { viewingArtist = false }
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("完成") { viewingArtist = false }
+                        }
                     }
                 }
             }
@@ -171,7 +213,7 @@ struct SongActions: View {
                 }
             }.disabled(library.playlists.isEmpty)
         }
-        if let localURL = downloads.localFileURL(for: song.id) {
+        if song.platform != .ximalaya, let localURL = downloads.localFileURL(for: song.id) {
             ShareLink(item: localURL) {
                 Label("导出已下载音频文件", systemImage: "square.and.arrow.up")
             }
@@ -179,14 +221,16 @@ struct SongActions: View {
         let display = library.displaySong(song)
         let sharePayload = SongShareHelper.shareText(for: song, displayTitle: display.title, displayArtist: display.artist)
         ShareLink(item: sharePayload) {
-            Label("分享歌曲", systemImage: "square.and.arrow.up")
+            Label(song.platform == .ximalaya ? "分享声音" : "分享歌曲", systemImage: "square.and.arrow.up")
         }
         if let publicURL = SongShareHelper.publicURL(for: song) {
-            Button("复制歌曲链接") {
+            Button(song.platform == .ximalaya ? "复制声音链接" : "复制歌曲链接") {
                 UIPasteboard.general.string = publicURL.absoluteString
             }
         }
-        Button("复制歌曲信息") { UIPasteboard.general.string = "\(display.title) - \(display.artist)" }
+        Button(song.platform == .ximalaya ? "复制声音信息" : "复制歌曲信息") {
+            UIPasteboard.general.string = "\(display.title) - \(display.artist)"
+        }
     }
 }
 

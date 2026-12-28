@@ -22,7 +22,13 @@ struct LyricsEditorSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                if let song {
+                if let song, song.platform == .ximalaya {
+                    ContentUnavailableView(
+                        "不支持歌词编辑",
+                        systemImage: "doc.text",
+                        description: Text("喜马拉雅有声内容仅展示声音文稿，不支持手动歌词编辑或跨平台歌词匹配。")
+                    )
+                } else if let song {
                     if song.id == player.currentSong?.id {
                         Section {
                             LyricOffsetControlView()
@@ -123,7 +129,7 @@ struct LyricsEditorSheet: View {
                         saveOverride()
                     }
                     .fontWeight(.semibold)
-                    .disabled(song == nil)
+                    .disabled(song == nil || song?.platform == .ximalaya)
                 }
             }
             .onChange(of: player.currentSong?.id, initial: true) { _, _ in

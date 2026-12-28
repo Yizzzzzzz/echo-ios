@@ -19,6 +19,7 @@ struct NlaAudio {
 
     /// 仅判断已落盘的本地文件、本地播放 URL 或完整缓存是否就绪；未命中返回 nil，绝不解析直链或下载。
     func localReadyURL() async -> URL? {
+        guard song.platform != .ximalaya else { return nil }
         let fm = FileManager.default
         if let local, fm.isReadableFile(atPath: local.path) {
             return local
@@ -38,6 +39,9 @@ struct NlaAudio {
     }
 
     func samples(progress: @escaping NlaProgress) async throws -> NlaPCM {
+        guard song.platform != .ximalaya else {
+            throw NlaError("喜马拉雅有声内容不支持音频拉取与逐字对齐")
+        }
         let fm = FileManager.default
         if let local, fm.isReadableFile(atPath: local.path) {
             progress("正在解码本地音频…")

@@ -3,27 +3,24 @@ import XCTest
 
 final class XimalayaTests: XCTestCase {
 
-    // MARK: - xm-sign
+    // MARK: - xm-sign (v2 AES-128-CBC + CRC32 + Base62)
 
     func testXmSignDeterministicFormat() {
         let nowMs: Int64 = 1_735_344_000_000
-        let sign = XimalayaClient.xmSign(nowMs: nowMs, random: 42)
-        let expectedDigest = lxMD5("himalaya-\(nowMs)")
-        XCTAssertEqual(expectedDigest.count, 32)
-        XCTAssertEqual(sign, "\(expectedDigest)(\(nowMs))42")
+        let sign = XimalayaClient.xmSign(nowMs: nowMs, randomHex8: "1a2b3c4d", randomHex4: "5e6f")
+        XCTAssertEqual(sign, "&&qgoQPGkPg3U_eOov7C_qumoXAEzk6i9HpfT0FzLlsdmFr2vY-YdvJnbLAoZsUGYB_2")
+        XCTAssertTrue(sign.hasPrefix("&&"))
+        XCTAssertTrue(sign.hasSuffix("_2"))
     }
 
-    func testXmSignClampsRandomAndMatchesPattern() {
-        let low = XimalayaClient.xmSign(nowMs: 1_700_000_000_000, random: -5)
-        XCTAssertTrue(low.hasSuffix("(1700000000000)0"))
-
-        let high = XimalayaClient.xmSign(nowMs: 1_700_000_000_000, random: 999)
-        XCTAssertTrue(high.hasSuffix("(1700000000000)100"))
+    func testXmSignMatchesV2FormatAndBase62Padding() {
+        XCTAssertEqual(XimalayaClient.base62Encode(1_735_344_000_000, minLength: 8), "0uycKzEQ")
+        XCTAssertEqual(XimalayaClient.base62Encode(0, minLength: 8), "00000000")
 
         let generated = XimalayaClient.xmSign()
         XCTAssertNotNil(
-            generated.range(of: #"^[0-9a-f]{32}\(\d+\)(?:100|[0-9]{1,2})$"#, options: .regularExpression),
-            "Unexpected xm-sign format: \(generated)"
+            generated.range(of: #"^&&[A-Za-z0-9_-]{64}_2$"#, options: .regularExpression),
+            "Unexpected xm-sign v2 format: \(generated)"
         )
     }
 
@@ -114,7 +111,7 @@ final class XimalayaTests: XCTestCase {
 
         XCTAssertThrowsError(try XimalayaClient.parseSearchTracks(riskFixture)) { error in
             XCTAssertEqual(error as? XimalayaError, .riskControl)
-            XCTAssertEqual(error.localizedDescription, "喜马拉雅搜索被风控，请稍后再试或登录后重试")
+            XCTAssertEqual(error.localizedDescription, "喜马拉雅触发安全验证，请稍后再试或登录后重试")
         }
     }
 
@@ -321,10 +318,15 @@ final class XimalayaTests: XCTestCase {
             ]
         ]
 
-        XCTAssertThrowsError(try XimalayaClient.parseDirectURL(paidFixture)) { error in
-            XCTAssertEqual(error as? XimalayaError, .paidTrackRequiresAuth)
+        XCTAssertThrowsError(try XimalayaClient.parseDirectURL(paidFixture, isLoggedIn: false)) { error in
+            XCTAssertEqual(error as? XimalayaError, .paidTrackRequiresLogin)
             XCTAssertTrue(error.localizedDescription.contains("登录"))
+        }
+
+        XCTAssertThrowsError(try XimalayaClient.parseDirectURL(paidFixture, isLoggedIn: true)) { error in
+            XCTAssertEqual(error as? XimalayaError, .paidTrackNoEntitlement)
             XCTAssertTrue(error.localizedDescription.contains("购买"))
+            XCTAssertTrue(error.localizedDescription.contains("VIP"))
         }
     }
 
@@ -332,12 +334,14 @@ final class XimalayaTests: XCTestCase {
         let rateLimited: JSONObject = ["ret": 999, "msg": "too many requests"]
         XCTAssertThrowsError(try XimalayaClient.parseDirectURL(rateLimited)) { error in
             XCTAssertEqual(error as? XimalayaError, .rateLimited(ret: 999))
-            XCTAssertTrue(error.localizedDescription.contains("限流"))
+            XCTAssertTrue(error.localizedDescription.contains("频繁"))
+            XCTAssertFalse(error.localizedDescription.contains("ret="))
         }
 
         let apiFailure: JSONObject = ["ret": 500, "msg": "server error"]
         XCTAssertThrowsError(try XimalayaClient.parseDirectURL(apiFailure)) { error in
             XCTAssertEqual(error as? XimalayaError, .apiError(ret: 500, message: "server error"))
+            XCTAssertFalse(error.localizedDescription.contains("ret="))
         }
     }
 
@@ -365,7 +369,7 @@ final class XimalayaTests: XCTestCase {
 
     func testResolverAndSourceSwitchSupportForXimalaya() throws {
         XCTAssertTrue(Resolver.supportsDirectPlayback(for: .ximalaya))
-        XCTAssertFalse(XimalayaQrLoginEndpoints.isEnabled)
+        XCTAssertTrue(XimalayaQrLoginEndpoints.isEnabled)
 
         let directAudio = ResolvedAudio(
             url: try XCTUnwrap(URL(string: "https://aod.cos.tx.xmcdn.com/224.m4a")),

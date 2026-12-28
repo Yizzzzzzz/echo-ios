@@ -169,6 +169,7 @@ final class NlaController: ObservableObject {
     }
 
     private func autoOffsetEnvironmentEligible(player: AudioPlayerManager, song: Song) -> Bool {
+        guard song.platform != .ximalaya else { return false }
         let songID = song.id
         guard enabled, autoOffsetEnabled, !busy, !applied else { return false }
         guard player.lyricSourceStatus.loadState != .loading else { return false }
@@ -292,6 +293,10 @@ final class NlaController: ObservableObject {
         source = nil
         unavailable = "当前没有正在播放的歌曲"
         guard enabled, let key = currentSongID else { return }
+        if player.currentSong?.platform == .ximalaya {
+            unavailable = "喜马拉雅有声内容不支持逐字对齐"
+            return
+        }
         let original = player.originalLyrics
         let sidecar = player.alignmentSidecar(for: key)
         unavailable = "正在检查歌词…"
@@ -372,7 +377,7 @@ final class NlaController: ObservableObject {
     }
 
     func align(_ player: AudioPlayerManager) {
-        guard enabled, !busy, let song = player.currentSong, let source, source.key == song.id,
+        guard enabled, !busy, let song = player.currentSong, song.platform != .ximalaya, let source, source.key == song.id,
               player.lyricSourceStatus.loadState != .loading else { return }
         // 手动对齐无视自动开关与抑制表；若有在途自动探测则立即取消，让出 NlaWorker。
         cancelAutoOffset()

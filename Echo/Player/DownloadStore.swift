@@ -28,12 +28,36 @@ struct DownloadItem: Identifiable, Codable, Equatable, Sendable {
 
 /// Pure scheduling helper for unit testing max-concurrency queue decisions.
 enum DownloadQueuePlanner {
+    static func isDownloadAllowed(for platform: Platform) -> Bool {
+        switch platform {
+        case .ximalaya: return false
+        case .kugou, .kuwo, .netease, .bilibili, .migu, .qq: return true
+        }
+    }
+
+    static func isDownloadAllowed(forSongId songId: String) -> Bool {
+        !songId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("ximalaya:")
+    }
+
+    static func filteringDisallowedItems(_ items: [DownloadItem]) -> (allowed: [DownloadItem], removed: [DownloadItem]) {
+        var allowed: [DownloadItem] = []
+        var removed: [DownloadItem] = []
+        for item in items {
+            if isDownloadAllowed(for: item.song.platform) && isDownloadAllowed(forSongId: item.id) {
+                allowed.append(item)
+            } else {
+                removed.append(item)
+            }
+        }
+        return (allowed, removed)
+    }
+
     static func nextToStart(items: [DownloadItem], maxConcurrent: Int) -> [String] {
         let activeCount = items.filter { $0.status == .resolving || $0.status == .downloading }.count
         let available = max(0, maxConcurrent - activeCount)
         guard available > 0 else { return [] }
         return items
-            .filter { $0.status == .queued }
+            .filter { $0.status == .queued && isDownloadAllowed(for: $0.song.platform) }
             .sorted { $0.addedAt < $1.addedAt }
             .prefix(available)
             .map(\.id)
@@ -202,14 +226,52 @@ final class DownloadStore: ObservableObject {
 
     // 只取下载记录中的路径，供后台读取旁挂歌词，避免在主线程访问文件系统。
     func completedFileURL(for songId: String) -> URL? {
+        guard DownloadQueuePlanner.isDownloadAllowed(forSongId: songId) else { return nil }
         guard let item = items.first(where: { $0.id == songId && $0.status == .completed }),
               let filename = item.filename else { return nil }
         return directory.appendingPathComponent(filename)
     }
 
     func localFileURL(for songId: String) -> URL? {
+        guard DownloadQueuePlanner.isDownloadAllowed(forSongId: songId) else { return nil }
         guard let url = completedFileURL(for: songId) else { return nil }
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    static func isDownloadAllowed(for song: Song) -> Bool {
+        DownloadQueuePlanner.isDownloadAllowed(for: song.platform)
+    }
+
+    @discardableResult
+    func enqueue(_ song: Song, quality: String = AudioQuality.high.rawValue) -> Bool {
+        guard Self.isDownloadAllowed(for: song) else {
+            return false
+        }
+        if let existing = items.firstIndex(where: { $0.id == song.id }) {
+            if items[existing].status == .failed || items[existing].status == .paused {
+                items[existing].status = .queued
+                items[existing].errorMessage = nil
+                items[existing].quality = quality
+                persist()
+                pumpQueue()
+                return true
+            }
+            return false
+        }
+        items.append(DownloadItem(
+            song: song,
+            status: .queued,
+            progress: 0,
+            fileSize: 0,
+            filename: nil,
+            quality: quality,
+            errorMessage: nil,
+            addedAt: Date(),
+            completedAt: nil
+        ))
+        persist()
+        pumpQueue()
+        return true
     }
 
     func pause(songId: String) {
@@ -314,6 +376,10 @@ final class DownloadStore: ObservableObject {
 
     private func startDownload(songId: String) {
         guard let idx = items.firstIndex(where: { $0.id == songId }) else { return }
+        guard Self.isDownloadAllowed(for: items[idx].song) else {
+            cancel(songId: songId)
+            return
+        }
 
         if UserDefaults.standard.bool(forKey: Self.wifiOnlyKey) && isCellularWithoutWifi {
             items[idx].status = .paused
@@ -551,8 +617,18 @@ final class DownloadStore: ObservableObject {
 
     private func restore() {
         guard let data = try? Data(contentsOf: indexURL),
-              var decoded = try? JSONDecoder().decode([DownloadItem].self, from: data) else { return }
+              let rawDecoded = try? JSONDecoder().decode([DownloadItem].self, from: data) else { return }
         let fm = FileManager.default
+        let filtered = DownloadQueuePlanner.filteringDisallowedItems(rawDecoded)
+        for removed in filtered.removed {
+            try? fm.removeItem(at: resumeURL(for: removed.id))
+            if let name = removed.filename {
+                let fileURL = directory.appendingPathComponent(name)
+                try? fm.removeItem(at: fileURL)
+                try? fm.removeItem(at: fileURL.deletingPathExtension().appendingPathExtension("lrc"))
+            }
+        }
+        var decoded = filtered.allowed
         for i in decoded.indices {
             if decoded[i].status == .downloading || decoded[i].status == .resolving {
                 // 122 App 重启后自动恢复上次未完成的下载任务
@@ -566,6 +642,9 @@ final class DownloadStore: ObservableObject {
             }
         }
         items = decoded
+        if !filtered.removed.isEmpty {
+            persist()
+        }
         pumpQueue()
     }
 

@@ -3,6 +3,7 @@ import SwiftUI
 enum SearchCategory: String, CaseIterable, Identifiable {
     case song
     case playlist
+    case album
     case video
     case creator
 
@@ -12,8 +13,14 @@ enum SearchCategory: String, CaseIterable, Identifiable {
         switch self {
         case .song: return platform == .ximalaya ? "声音" : "歌曲"
         case .playlist: return "歌单"
+        case .album: return "专辑"
         case .video: return "视频"
-        case .creator: return platform == .bilibili ? "UP主" : "歌手"
+        case .creator:
+            switch platform {
+            case .bilibili: return "UP主"
+            case .ximalaya: return "主播"
+            case .kugou, .kuwo, .netease, .migu, .qq: return "歌手"
+            }
         }
     }
 
@@ -21,6 +28,7 @@ enum SearchCategory: String, CaseIterable, Identifiable {
         switch self {
         case .song: return "music.note"
         case .playlist: return "music.note.list"
+        case .album: return "square.stack"
         case .video: return "video"
         case .creator: return "person"
         }
@@ -30,7 +38,8 @@ enum SearchCategory: String, CaseIterable, Identifiable {
         switch platform {
         case .netease: return [.song, .playlist, .creator]
         case .bilibili: return [.video, .creator]
-        case .kugou, .kuwo, .migu, .qq, .ximalaya: return [.song]
+        case .ximalaya: return [.song, .album, .creator]
+        case .kugou, .kuwo, .migu, .qq: return [.song]
         }
     }
 }
@@ -58,7 +67,10 @@ struct SearchView: View {
     @State private var selectedCategory: SearchCategory = .song
     @State private var results: [Song] = []
     @State private var playlistResults: [SearchPlaylistResult] = []
+    @State private var albumResults: [XimalayaAlbumSummary] = []
     @State private var creatorResults: [SearchCreatorResult] = []
+    @State private var ximalayaAnchorResults: [XimalayaAnchorSummary] = []
+    @State private var ximalayaAnchorDerivedFallback = false
     @State private var submittedQuery = ""
     @State private var currentPage = 0
     @State private var isSearching: Bool = false
@@ -82,7 +94,8 @@ struct SearchView: View {
         switch selectedCategory {
         case .song, .video: return results.count
         case .playlist: return playlistResults.count
-        case .creator: return creatorResults.count
+        case .album: return albumResults.count
+        case .creator: return selectedPlatform == .ximalaya ? ximalayaAnchorResults.count : creatorResults.count
         }
     }
 
@@ -253,7 +266,7 @@ struct SearchView: View {
             }
             .scrollDismissesKeyboard(.immediately)
             .sheet(item: $ximalayaAlbumSeed) { seed in
-                XimalayaAlbumView(seed: seed)
+                XimalayaAlbumView(seed: seed, isPresentedAsSheet: true)
             }
         }
     }
@@ -269,7 +282,10 @@ struct SearchView: View {
     private func clearResults() {
         results = []
         playlistResults = []
+        albumResults = []
         creatorResults = []
+        ximalayaAnchorResults = []
+        ximalayaAnchorDerivedFallback = false
     }
 
     private var resultsView: some View {
@@ -357,8 +373,76 @@ struct SearchView: View {
                     .echoCardSurface(cornerRadius: 14, coverActive: theme.coverPalette != nil)
                 }
 
+            case .album:
+                if !albumResults.isEmpty {
+                    VStack(spacing: 0) {
+                        ForEach(Array(albumResults.enumerated()), id: \.element.id) { index, album in
+                            NavigationLink {
+                                XimalayaAlbumView(albumId: album.id, initialAlbum: album)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    XimalayaAlbumListRow(album: album)
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                            }
+                            .buttonStyle(.plain)
+                            if index + 1 < albumResults.count {
+                                Divider().padding(.leading, 80)
+                            }
+                        }
+                    }
+                    .echoCardSurface(cornerRadius: 14, coverActive: theme.coverPalette != nil)
+                }
+
             case .creator:
-                if !creatorResults.isEmpty {
+                if selectedPlatform == .ximalaya {
+                    if !ximalayaAnchorResults.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            if ximalayaAnchorDerivedFallback {
+                                Text("当前主播列表由匹配专辑整理，点击可查看主播公开专辑")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 4)
+                            }
+                            VStack(spacing: 0) {
+                                ForEach(Array(ximalayaAnchorResults.enumerated()), id: \.element.id) { index, anchor in
+                                    NavigationLink {
+                                        XimalayaAnchorView(anchor: anchor)
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            ArtistAvatarView(name: anchor.nickname, size: 46, avatarURL: anchor.avatarURL)
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                Text(anchor.nickname)
+                                                    .font(.body.weight(.medium))
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(1)
+                                                Text(ximalayaAnchorSubtitle(anchor))
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                                    .lineLimit(1)
+                                            }
+                                            Spacer()
+                                            Image(systemName: "chevron.right")
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(.tertiary)
+                                        }
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 10)
+                                    }
+                                    .buttonStyle(.plain)
+                                    if index + 1 < ximalayaAnchorResults.count {
+                                        Divider().padding(.leading, 72)
+                                    }
+                                }
+                            }
+                            .echoCardSurface(cornerRadius: 14, coverActive: theme.coverPalette != nil)
+                        }
+                    }
+                } else if !creatorResults.isEmpty {
                     VStack(spacing: 0) {
                         ForEach(Array(creatorResults.enumerated()), id: \.element.id) { index, creator in
                             NavigationLink {
@@ -401,10 +485,12 @@ struct SearchView: View {
 
             if isSearching {
                 ProgressView().padding()
-            } else if errorMessage != nil {
+            } else if let errorMessage {
                 VStack(spacing: 8) {
-                    Text("处理搜索结果时出错")
+                    Text(errorMessage.isEmpty ? "处理搜索结果时出错" : errorMessage)
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
                     Button("重试") { triggerSearch(reset: currentResultCount == 0) }
                         .buttonStyle(.echoBorderlessCapsule)
                 }
@@ -573,13 +659,28 @@ struct SearchView: View {
             do {
                 switch category {
                 case .song, .video:
-                    let fetched = try await searchClient.search(platform: platform, keyword: trimmed, page: pageToLoad)
-                    if Task.isCancelled { return }
-                    var ids = Set(results.map(\.id))
-                    let additions = fetched.filter { ids.insert($0.id).inserted }
-                    results.append(contentsOf: additions)
-                    currentPage = pageToLoad
-                    hasMore = !additions.isEmpty
+                    if platform == .ximalaya {
+                        let cookie = PlatformCredentialStore.shared.loadCredentialIfEnabled(for: .ximalaya)
+                        let page = try await XimalayaClient().searchTracksPage(
+                            keyword: trimmed,
+                            page: pageToLoad,
+                            pageSize: 20,
+                            cookie: cookie
+                        )
+                        if Task.isCancelled { return }
+                        let beforeCount = results.count
+                        results = XimalayaDeduplicator.appendUniqueSongs(existing: results, incoming: page.tracks)
+                        currentPage = pageToLoad
+                        hasMore = page.hasMore && results.count > beforeCount
+                    } else {
+                        let fetched = try await searchClient.search(platform: platform, keyword: trimmed, page: pageToLoad)
+                        if Task.isCancelled { return }
+                        var ids = Set(results.map(\.id))
+                        let additions = fetched.filter { ids.insert($0.id).inserted }
+                        results.append(contentsOf: additions)
+                        currentPage = pageToLoad
+                        hasMore = !additions.isEmpty
+                    }
 
                 case .playlist:
                     let fetched = try await searchClient.searchNeteasePlaylists(keyword: trimmed, page: pageToLoad)
@@ -590,26 +691,86 @@ struct SearchView: View {
                     currentPage = pageToLoad
                     hasMore = !additions.isEmpty
 
-                case .creator:
-                    let fetched: [SearchCreatorResult]
-                    if platform == .bilibili {
-                        fetched = try await searchClient.searchBiliUsers(keyword: trimmed, page: pageToLoad)
-                    } else {
-                        fetched = try await searchClient.searchNeteaseArtists(keyword: trimmed, page: pageToLoad)
-                    }
+                case .album:
+                    let cookie = PlatformCredentialStore.shared.loadCredentialIfEnabled(for: .ximalaya)
+                    let page = try await XimalayaClient().searchAlbumsPage(
+                        keyword: trimmed,
+                        page: pageToLoad,
+                        pageSize: 20,
+                        cookie: cookie
+                    )
                     if Task.isCancelled { return }
-                    var ids = Set(creatorResults.map(\.id))
-                    let additions = fetched.filter { ids.insert($0.id).inserted }
-                    creatorResults.append(contentsOf: additions)
+                    let beforeCount = albumResults.count
+                    albumResults = XimalayaDeduplicator.appendUniqueAlbums(existing: albumResults, incoming: page.albums)
                     currentPage = pageToLoad
-                    hasMore = !additions.isEmpty
+                    hasMore = page.hasMore && albumResults.count > beforeCount
+
+                case .creator:
+                    if platform == .ximalaya {
+                        let cookie = PlatformCredentialStore.shared.loadCredentialIfEnabled(for: .ximalaya)
+                        let page = try await XimalayaClient().searchAnchorsPage(
+                            keyword: trimmed,
+                            page: pageToLoad,
+                            pageSize: 20,
+                            cookie: cookie
+                        )
+                        if Task.isCancelled { return }
+                        let beforeCount = ximalayaAnchorResults.count
+                        ximalayaAnchorResults = XimalayaDeduplicator.appendUniqueAnchors(
+                            existing: ximalayaAnchorResults,
+                            incoming: page.anchors
+                        )
+                        ximalayaAnchorDerivedFallback = page.isDerivedFallback
+                        currentPage = pageToLoad
+                        hasMore = page.hasMore && ximalayaAnchorResults.count > beforeCount
+                    } else {
+                        let fetched: [SearchCreatorResult]
+                        if platform == .bilibili {
+                            fetched = try await searchClient.searchBiliUsers(keyword: trimmed, page: pageToLoad)
+                        } else {
+                            fetched = try await searchClient.searchNeteaseArtists(keyword: trimmed, page: pageToLoad)
+                        }
+                        if Task.isCancelled { return }
+                        var ids = Set(creatorResults.map(\.id))
+                        let additions = fetched.filter { ids.insert($0.id).inserted }
+                        creatorResults.append(contentsOf: additions)
+                        currentPage = pageToLoad
+                        hasMore = !additions.isEmpty
+                    }
                 }
                 errorMessage = nil
             } catch {
                 if Task.isCancelled { return }
-                errorMessage = error.localizedDescription
+                errorMessage = formattedSearchError(error)
             }
             isSearching = false
         }
+    }
+
+    private func ximalayaAnchorSubtitle(_ anchor: XimalayaAnchorSummary) -> String {
+        var parts: [String] = []
+        if let followers = anchor.followerCount, followers > 0 {
+            parts.append("\(followers) 粉丝")
+        }
+        if let albums = anchor.albumCount, albums > 0 {
+            parts.append("\(albums) 张专辑")
+        }
+        if !parts.isEmpty {
+            return parts.joined(separator: " · ")
+        }
+        if !anchor.description.isEmpty {
+            return anchor.description
+        }
+        return "喜马拉雅主播"
+    }
+
+    private func formattedSearchError(_ error: Error) -> String {
+        if let xmError = error as? XimalayaError {
+            return xmError.localizedDescription
+        }
+        if error is URLError {
+            return "网络连接失败，请检查网络后重试"
+        }
+        return "搜索失败：\(error.localizedDescription)"
     }
 }

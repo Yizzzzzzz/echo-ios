@@ -120,6 +120,17 @@ actor CacheStore {
     /// Per-key invalidation generation so an in-flight prefetch cannot commit stale audio after a manual source switch.
     private var generations: [String: UInt64] = [:]
 
+    static func isAudioCachingAllowed(for songId: String) -> Bool {
+        !songId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("ximalaya:")
+    }
+
+    static func isAudioCachingAllowed(for song: Song) -> Bool {
+        switch song.platform {
+        case .ximalaya: return false
+        case .kugou, .kuwo, .netease, .bilibili, .migu, .qq: return true
+        }
+    }
+
     init(directory: URL? = nil) {
         let fm = FileManager.default
         let base = directory ?? (fm.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -128,12 +139,22 @@ actor CacheStore {
         self.indexURL = base.appendingPathComponent("index.json")
         try? fm.createDirectory(at: base, withIntermediateDirectories: true)
         if let data = try? Data(contentsOf: indexURL),
-           let decoded = try? JSONDecoder().decode([String: CacheEntry].self, from: data) {
+           var decoded = try? JSONDecoder().decode([String: CacheEntry].self, from: data) {
+            var purged = false
+            for (key, entry) in decoded where !Self.isAudioCachingAllowed(for: key) {
+                try? fm.removeItem(at: base.appendingPathComponent(entry.filename))
+                decoded.removeValue(forKey: key)
+                purged = true
+            }
             self.index = decoded
+            if purged, let encoded = try? JSONEncoder().encode(decoded) {
+                try? encoded.write(to: indexURL, options: .atomic)
+            }
         }
     }
 
     func cachedFileURL(for songId: String) -> URL? {
+        guard Self.isAudioCachingAllowed(for: songId) else { return nil }
         guard var entry = index[songId] else { return nil }
         let url = directory.appendingPathComponent(entry.filename)
         guard FileManager.default.fileExists(atPath: url.path) else {
@@ -148,6 +169,7 @@ actor CacheStore {
     }
 
     func cachedFileURL(for song: Song) -> URL? {
+        guard Self.isAudioCachingAllowed(for: song) else { return nil }
         let unifiedKey = AudioCacheKey.identityKey(for: song)
         if let hit = cachedFileURL(for: unifiedKey) {
             return hit
@@ -186,6 +208,7 @@ actor CacheStore {
         capBytes: Int64? = nil,
         expectedDuration: TimeInterval? = nil
     ) async {
+        guard Self.isAudioCachingAllowed(for: songId) else { return }
         guard !remoteURL.isFileURL, !remoteURL.isAudioPlaylist else { return }
         if cachedFileURL(for: songId) != nil { return }
         guard inFlight.insert(songId).inserted else { return }
@@ -283,6 +306,9 @@ actor CacheStore {
     }
 
     func storeFile(from sourceURL: URL, songId: String, filename: String? = nil, capBytes: Int64 = CacheSizeCap.current.rawValue) throws {
+        guard Self.isAudioCachingAllowed(for: songId) else {
+            throw XimalayaError.downloadDisabled
+        }
         let fm = FileManager.default
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
         let name = filename ?? Self.safeFilename(songId: songId, ext: sourceURL.pathExtension.isEmpty ? "mp3" : sourceURL.pathExtension)

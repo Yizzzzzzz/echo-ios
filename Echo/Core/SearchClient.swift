@@ -140,7 +140,7 @@ struct SearchClient: Sendable {
             let groups = root.object("songResultData")["resultList"]
             songs = try Self.parse(platform, (groups as? [[JSONObject]])?.flatMap { $0 } ?? groups)
         case .kugou: songs = try Self.parse(platform, root.object("data")["info"])
-        default: throw URLError(.unsupportedURL)
+        case .bilibili, .qq, .ximalaya: throw URLError(.unsupportedURL)
         }
         guard includeCovers, platform == .kugou else { return songs }
         let ids = Set(songs.compactMap { $0.raw["albumId"] }).subtracting(["","0"])
