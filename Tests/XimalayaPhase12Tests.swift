@@ -503,22 +503,44 @@ final class XimalayaPhase12Tests: XCTestCase {
         XCTAssertEqual(state.nextForegroundPollSeq(), 1)
         XCTAssertEqual(state.nextForegroundPollSeq(), 2)
 
-        // 终态（如服务端返回 32000/32001 过期）切后台再回前台绝不静默重入轮询
+        // 终态（如服务端返回 32001 过期）切后台再回前台绝不静默重入轮询
         state.markTerminal()
         XCTAssertEqual(state.handleSceneChange(.background, at: t0.addingTimeInterval(40)), .none)
         XCTAssertEqual(state.handleSceneChange(.active, at: t0.addingTimeInterval(50)), .none)
     }
 
-    func testQrPollResponse32001RiskCodesAndEncodedToken() {
+    func testQrPollResponseWaitingExpiredRiskCodesAndEncodedToken() {
         let token = UUID()
         XCTAssertEqual(
-            XimalayaClient.parseQrPollResponse(["ret": 32000, "msg": "expired"], setCookies: [:], sessionToken: token),
+            XimalayaQrLoginEndpoints.generateURL,
+            "https://passport.ximalaya.com/web/qrCode/gen?level=L"
+        )
+        // 已验证的等待态：ret=32000 且 msg 为空，不能误判为过期。
+        XCTAssertEqual(
+            XimalayaClient.parseQrPollResponse(["ret": 32000, "msg": ""], setCookies: [:], sessionToken: token),
+            .waiting
+        )
+        XCTAssertEqual(
+            XimalayaClient.parseQrPollResponse(["ret": 32001, "msg": ""], setCookies: [:], sessionToken: token),
             .expired
         )
         XCTAssertEqual(
             XimalayaClient.parseQrPollResponse(["ret": 32001, "msg": "二维码已失效"], setCookies: [:], sessionToken: token),
             .expired
         )
+
+        // token 成功判定保持最高优先级：ret=0 且含 1&_token 时，即使 msg 带过期字样也先判成功。
+        let tokenSuccess = XimalayaClient.parseQrPollResponse(
+            ["ret": 0, "msg": "expired"],
+            setCookies: ["1&_token": "success_tok_val"],
+            sessionToken: token
+        )
+        if case .success(let cookieHeader, let returnedToken) = tokenSuccess {
+            XCTAssertEqual(returnedToken, token)
+            XCTAssertTrue(cookieHeader.contains("1&_token=success_tok_val"))
+        } else {
+            XCTFail("Expected token success to take precedence, got \(tokenSuccess)")
+        }
 
         for riskRet in [3001, 3005, 3008, 403, 429, 999, 1001] {
             let status = XimalayaClient.parseQrPollResponse(["ret": riskRet], setCookies: [:], sessionToken: token)
@@ -1289,5 +1311,38 @@ final class XimalayaPhase12Tests: XCTestCase {
             config.gitBlobURL(sha: "abc123def")?.absoluteString,
             "https://api.github.com/repos/acme/echo-sync/git/blobs/abc123def"
         )
+    }
+
+    /// 1.0.4：专辑头「播放全部/继续收听」「跳集」「添加到我喜欢」按钮必须带文字（非纯图标），
+    /// 且「添加到我喜欢」为专辑头可见入口（不只藏在更多菜单），可用性与菜单项一致。
+    func testAlbumHeaderActionTitlesAndAddToLikedAvailability() {
+        XCTAssertEqual(XimalayaAlbumHeaderActions.playTitle(hasResumeCandidate: false), "播放全部")
+        XCTAssertEqual(XimalayaAlbumHeaderActions.playTitle(hasResumeCandidate: true), "继续收听")
+        XCTAssertEqual(XimalayaAlbumHeaderActions.jumpTitle, "跳集")
+        XCTAssertEqual(XimalayaAlbumHeaderActions.addToLikedTitle, "添加到我喜欢")
+        for title in [
+            XimalayaAlbumHeaderActions.playTitle(hasResumeCandidate: false),
+            XimalayaAlbumHeaderActions.playTitle(hasResumeCandidate: true),
+            XimalayaAlbumHeaderActions.jumpTitle,
+            XimalayaAlbumHeaderActions.addToLikedTitle
+        ] {
+            XCTAssertFalse(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "按钮文字不得为空")
+        }
+
+        // 已加载专辑：可添加（即使当前页未加载出分集，也可按 albumId 分页拉取导入）
+        XCTAssertTrue(XimalayaAlbumHeaderActions.canAddToLiked(
+            isLoading: false, isCollectingImport: false, albumIdEmpty: false, loadedCount: 30))
+        XCTAssertTrue(XimalayaAlbumHeaderActions.canAddToLiked(
+            isLoading: false, isCollectingImport: false, albumIdEmpty: false, loadedCount: 0))
+        // 无 albumId 时仅当已有加载分集可导入
+        XCTAssertTrue(XimalayaAlbumHeaderActions.canAddToLiked(
+            isLoading: false, isCollectingImport: false, albumIdEmpty: true, loadedCount: 5))
+        XCTAssertFalse(XimalayaAlbumHeaderActions.canAddToLiked(
+            isLoading: false, isCollectingImport: false, albumIdEmpty: true, loadedCount: 0))
+        // 加载中 / 正在拉取导入时禁用，防止重复触发
+        XCTAssertFalse(XimalayaAlbumHeaderActions.canAddToLiked(
+            isLoading: true, isCollectingImport: false, albumIdEmpty: false, loadedCount: 30))
+        XCTAssertFalse(XimalayaAlbumHeaderActions.canAddToLiked(
+            isLoading: false, isCollectingImport: true, albumIdEmpty: false, loadedCount: 30))
     }
 }

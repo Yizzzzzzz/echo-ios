@@ -1114,7 +1114,7 @@ struct PlatformQrLoginSheet: View {
                     statusText = "已扫码，请在喜马拉雅 App 上确认登录"
                     errorMessage = nil
                 case .expired:
-                    // 服务端明确返回 32000/32001：停留在明确过期态并提示手动刷新，绝不静默换码。
+                    // 服务端明确返回 32001：停留在明确过期态并提示手动刷新，绝不静默换码。
                     ximalayaLifecycle.markTerminal()
                     isLoading = false
                     isNetworkPaused = false

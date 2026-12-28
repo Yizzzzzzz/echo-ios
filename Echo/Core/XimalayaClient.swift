@@ -1356,7 +1356,11 @@ struct XimalayaClient: Sendable {
             return .success(cookieHeader: cookieHeader, sessionToken: sessionToken)
         }
 
-        if ret == 32000 || ret == 32001 || msg.contains("过期") || msg.contains("失效") || lowerMsg.contains("expired") {
+        // 已验证：32000（msg 为空）表示仍在等待扫码，32001 才表示二维码过期。
+        if ret == 32000 {
+            return .waiting
+        }
+        if ret == 32001 || msg.contains("过期") || msg.contains("失效") || lowerMsg.contains("expired") {
             return .expired
         }
         if (3001...3008).contains(ret) || ret == 403 {

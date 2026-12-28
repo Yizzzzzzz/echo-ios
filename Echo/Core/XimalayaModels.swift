@@ -355,7 +355,7 @@ struct XimalayaAnchorPage: Sendable, Equatable {
 
 enum XimalayaQrLoginEndpoints {
     static let isEnabled = true
-    static let generateURL = "https://passport.ximalaya.com/web/qrCode/gen?level=L&source=ximalaya-web"
+    static let generateURL = "https://passport.ximalaya.com/web/qrCode/gen?level=L"
     static let checkBaseURL = "https://passport.ximalaya.com/web/qrCode/check"
     static let defaultTTLSeconds: TimeInterval = 180
 }

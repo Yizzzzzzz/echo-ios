@@ -1,6 +1,25 @@
 import SwiftUI
 import UIKit
 
+/// 专辑头操作按钮文案与可用性（纯逻辑，供单测覆盖）：按钮必须图文并显，不得只剩图标。
+enum XimalayaAlbumHeaderActions {
+    static func playTitle(hasResumeCandidate: Bool) -> String {
+        hasResumeCandidate ? "继续收听" : "播放全部"
+    }
+
+    static let jumpTitle = "跳集"
+    static let addToLikedTitle = "添加到我喜欢"
+
+    static func canAddToLiked(
+        isLoading: Bool,
+        isCollectingImport: Bool,
+        albumIdEmpty: Bool,
+        loadedCount: Int
+    ) -> Bool {
+        !isLoading && !isCollectingImport && !(albumIdEmpty && loadedCount == 0)
+    }
+}
+
 /// 喜马拉雅专辑详情页：支持按 albumId 或种子声音进入，提供专辑头、正/倒序切换、分页加载、跳集定位与续播标记。
 @MainActor
 struct XimalayaAlbumView: View {
@@ -297,9 +316,14 @@ struct XimalayaAlbumView: View {
                         Button {
                             beginImportFlow(destination: .liked)
                         } label: {
-                            Label("添加到我喜欢", systemImage: "heart")
+                            Label(XimalayaAlbumHeaderActions.addToLikedTitle, systemImage: "heart")
                         }
-                        .disabled(isLoading || (effectiveAlbumId.isEmpty && tracks.isEmpty) || isCollectingImport)
+                        .disabled(!XimalayaAlbumHeaderActions.canAddToLiked(
+                            isLoading: isLoading,
+                            isCollectingImport: isCollectingImport,
+                            albumIdEmpty: effectiveAlbumId.isEmpty,
+                            loadedCount: tracks.count
+                        ))
 
                         Divider()
 
@@ -503,50 +527,101 @@ struct XimalayaAlbumView: View {
                 }
             }
 
-            HStack(spacing: 10) {
-                Button {
-                    if let candidate = lastResumedCandidate {
-                        if let loadedSong = candidate.loadedSong {
-                            playSelection(player, song: loadedSong, in: tracks)
-                        } else {
-                            Task { await resumeCrossPageTrack(candidate) }
-                        }
-                    } else if let first = tracks.first {
-                        playSelection(player, song: first, in: tracks)
+            // 专辑头操作：播放全部/继续收听、跳集、添加到我喜欢均图文并显（显式 Image+Text，
+            // 避免 Label 在宽度受压或继承样式下只剩图标）；窄屏时「添加到我喜欢」换行，不挤掉文字。
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    playAllButton
+                    jumpButton
+                    addToLikedButton
+                }
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 10) {
+                        playAllButton
+                        jumpButton
                     }
-                } label: {
-                    Label(lastResumedCandidate != nil ? "继续收听" : "播放全部", systemImage: "play.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .minimumScaleFactor(0.85)
-                        .foregroundStyle(theme.onAccentColor)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(theme.accentColor, in: Capsule())
+                    addToLikedButton
                 }
-                .buttonStyle(.plain)
-                .disabled((tracks.isEmpty && lastResumedCandidate == nil) || isResumingCrossPage)
-
-                Button {
-                    jumpEpisodeInput = ""
-                    showJumpPrompt = true
-                } label: {
-                    Label("跳集", systemImage: "arrow.right.to.line")
-                        .font(.subheadline.weight(.medium))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .minimumScaleFactor(0.85)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(Color(.tertiarySystemFill), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .disabled(isLoading || isJumping || effectiveAlbumId.isEmpty)
-
-                Spacer(minLength: 0)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    /// 胶囊按钮图文标签：图标与文字并排且文字不压缩，保证按钮始终显示文字而非纯图标。
+    private func headerCapsuleLabel(title: String, systemImage: String, weight: Font.Weight) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: systemImage)
+            Text(title)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .font(.subheadline.weight(weight))
+    }
+
+    private var playAllButton: some View {
+        let title = XimalayaAlbumHeaderActions.playTitle(hasResumeCandidate: lastResumedCandidate != nil)
+        return Button {
+            if let candidate = lastResumedCandidate {
+                if let loadedSong = candidate.loadedSong {
+                    playSelection(player, song: loadedSong, in: tracks)
+                } else {
+                    Task { await resumeCrossPageTrack(candidate) }
+                }
+            } else if let first = tracks.first {
+                playSelection(player, song: first, in: tracks)
+            }
+        } label: {
+            headerCapsuleLabel(title: title, systemImage: "play.fill", weight: .semibold)
+                .foregroundStyle(theme.onAccentColor)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(theme.accentColor, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled((tracks.isEmpty && lastResumedCandidate == nil) || isResumingCrossPage)
+        .accessibilityLabel(title)
+    }
+
+    private var jumpButton: some View {
+        Button {
+            jumpEpisodeInput = ""
+            showJumpPrompt = true
+        } label: {
+            headerCapsuleLabel(
+                title: XimalayaAlbumHeaderActions.jumpTitle,
+                systemImage: "arrow.right.to.line",
+                weight: .medium
+            )
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color(.tertiarySystemFill), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(isLoading || isJumping || effectiveAlbumId.isEmpty)
+        .accessibilityLabel(XimalayaAlbumHeaderActions.jumpTitle)
+    }
+
+    private var addToLikedButton: some View {
+        Button {
+            beginImportFlow(destination: .liked)
+        } label: {
+            headerCapsuleLabel(
+                title: XimalayaAlbumHeaderActions.addToLikedTitle,
+                systemImage: "heart",
+                weight: .medium
+            )
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color(.tertiarySystemFill), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(!XimalayaAlbumHeaderActions.canAddToLiked(
+            isLoading: isLoading,
+            isCollectingImport: isCollectingImport,
+            albumIdEmpty: effectiveAlbumId.isEmpty,
+            loadedCount: tracks.count
+        ))
+        .accessibilityLabel(XimalayaAlbumHeaderActions.addToLikedTitle)
     }
 
     // MARK: - Track Row

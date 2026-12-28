@@ -1,7 +1,7 @@
 import Foundation
 
 enum AppVersionInfo {
-    static let fallbackVersion = "1.0.3"
+    static let fallbackVersion = "1.0.4"
 }
 
 struct SemanticVersion: Comparable, Equatable, Sendable {
