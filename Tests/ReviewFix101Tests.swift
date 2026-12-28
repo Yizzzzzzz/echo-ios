@@ -39,6 +39,7 @@ final class ReviewFix101Tests: XCTestCase {
 
     // MARK: - B: 通用重置白名单保留用户内容与策略
 
+    @MainActor
     func testGeneralSettingsResetWhitelist() {
         XCTAssertTrue(CrashAndSafeModeManager.isGeneralSettingsKey("echo.startTab"))
         XCTAssertTrue(CrashAndSafeModeManager.isGeneralSettingsKey("echo.player.keepScreenOn"))
