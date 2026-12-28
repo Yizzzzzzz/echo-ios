@@ -621,48 +621,62 @@ struct LyricsView: View {
             buttonSize: 36,
             accessibilityLabel: "更多选项"
         )
-        let actions = PlayerMoreOptionsActions(
-            onToggleFavorite: song.map { s in { library.toggleFavorite(s) } },
-            onToggleDislike: song.map { s in { library.toggleDislike(s) } },
-            onShowArtist: song.flatMap { s in onShowArtist.map { handler in { handler(s) } } },
-            onEditSong: song.flatMap { s in onEditSong.map { handler in { handler(s) } } },
-            onAddToPlaylist: song.map { s in { openAddToPlaylist(for: s) } },
-            onExportDownloaded: isXimalaya ? nil : { exportingAudioFile = ExportedAudioFileItem(url: $0) },
-            onSelectDisplayMode: isXimalaya ? nil : { displayModeRaw = $0.rawValue },
-            onSelectLyricSource: isXimalaya ? nil : { source in
+        // Build actions stepwise: nested song.map/flatMap closures in one
+        // PlayerMoreOptionsActions(...) init overwhelm Swift's type checker
+        // (Xcode 27: "failed to produce diagnostic for expression").
+        var actions = PlayerMoreOptionsActions()
+        if let song {
+            actions.onToggleFavorite = { library.toggleFavorite(song) }
+            actions.onToggleDislike = { library.toggleDislike(song) }
+            if let onShowArtist {
+                actions.onShowArtist = { onShowArtist(song) }
+            }
+            if let onEditSong {
+                actions.onEditSong = { onEditSong(song) }
+            }
+            actions.onAddToPlaylist = { openAddToPlaylist(for: song) }
+            if song.isBiliSubtitleEligible {
+                actions.onShowBiliSubtitles = { subtitleSong = song }
+            }
+            if !isXimalaya, let onShowSongWiki {
+                actions.onShowSongWiki = { onShowSongWiki(song) }
+            }
+        }
+        if !isXimalaya {
+            actions.onExportDownloaded = { exportingAudioFile = ExportedAudioFileItem(url: $0) }
+            actions.onSelectDisplayMode = { displayModeRaw = $0.rawValue }
+            actions.onSelectLyricSource = { source in
                 player.reloadLyrics(
                     sourceOverride: source,
                     forSongID: song?.id,
                     userInitiated: true
                 )
-            },
-            onShowBiliSubtitles: song?.isBiliSubtitleEligible == true ? { subtitleSong = song } : nil,
-            onShowLyricPreferences: isXimalaya ? nil : openLyricPreferences,
-            onStartSelectingLines: {
-                if isXimalaya {
-                    let fullText = player.lyrics.map(\.text).joined(separator: "\n\n")
-                    if !fullText.isEmpty {
-                        UIPasteboard.general.string = fullText
-                        player.showPlayerToast("已复制声音文稿")
-                    }
-                    return
+            }
+            actions.onShowLyricPreferences = openLyricPreferences
+            actions.onEditLyrics = { showEditorSheet = true }
+            actions.onSwitchSource = onShowSourceSwitch
+        }
+        actions.onStartSelectingLines = {
+            if isXimalaya {
+                let fullText = player.lyrics.map(\.text).joined(separator: "\n\n")
+                if !fullText.isEmpty {
+                    UIPasteboard.general.string = fullText
+                    player.showPlayerToast("已复制声音文稿")
                 }
-                guard !player.lyrics.isEmpty else {
-                    showEditorSheet = true
-                    return
-                }
-                isSelectingLines = true
-                if let idx = player.currentLyricIndex {
-                    selectedLineIds = [idx]
-                }
-            },
-            onEditLyrics: isXimalaya ? nil : { showEditorSheet = true },
-            onSwitchSource: isXimalaya ? nil : onShowSourceSwitch,
-            onShowQuality: onShowQuality,
-            onShowArtwork: onShowArtwork,
-            onImmersive: onImmersive,
-            onShowSongWiki: isXimalaya ? nil : song.flatMap { s in onShowSongWiki.map { handler in { handler(s) } } }
-        )
+                return
+            }
+            guard !player.lyrics.isEmpty else {
+                showEditorSheet = true
+                return
+            }
+            isSelectingLines = true
+            if let idx = player.currentLyricIndex {
+                selectedLineIds = [idx]
+            }
+        }
+        actions.onShowQuality = onShowQuality
+        actions.onShowArtwork = onShowArtwork
+        actions.onImmersive = onImmersive
         return PlayerMoreOptionsMenuLeaf(state: state, actions: actions)
             .equatable()
     }

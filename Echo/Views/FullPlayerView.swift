@@ -1448,69 +1448,12 @@ struct FullPlayerView: View {
 
                     // 展开/收起过渡期间用视觉一致的轻量占位，过渡完成后再构建 UIKit 菜单按钮，避免首帧卡顿。
                     if effectsSettled {
-                        let boundSong = song
-                        let isXimalaya = boundSong.platform == .ximalaya
-                        let display = library.displaySong(boundSong)
-                        let menuState = PlayerMoreOptionsState(
-                            songID: boundSong.id,
+                        topBarMoreOptionsMenu(
+                            boundSong: song,
                             isFavorite: isFavorite,
-                            isDisliked: library.isDisliked(boundSong),
-                            hasPlaylists: !library.playlists.isEmpty,
-                            downloadedURL: isXimalaya ? nil : player.downloadedFileURL(for: boundSong.id),
-                            displayTitle: display.title,
-                            displayArtist: display.artist,
-                            publicURL: SongShareHelper.publicURL(for: boundSong),
-                            isShowingLyrics: PlayerMoreOptionsState.showsLyricsInMenu(
-                                landscape: landscape, portraitShowingLyrics: isShowingLyrics
-                            ),
-                            landscapePlayer: landscape,
-                            isXimalayaAudio: isXimalaya,
-                            lyricDisplayMode: LyricDisplayMode(rawValue: lyricDisplayModeRaw) ?? .bilingual,
-                            lyricSourceStatus: player.lyricSourceStatus,
                             buttonSize: button,
-                            accessibilityLabel: "更多选项"
+                            landscape: landscape
                         )
-                        let menuActions = PlayerMoreOptionsActions(
-                            onToggleFavorite: { library.toggleFavorite(boundSong) },
-                            onToggleDislike: { library.toggleDislike(boundSong) },
-                            onShowArtist: { artistDetailSong = boundSong },
-                            onEditSong: { editing = boundSong },
-                            onAddToPlaylist: { addingToPlaylist = boundSong },
-                            onExportDownloaded: isXimalaya ? nil : { exportingAudioFile = ExportedAudioFileItem(url: $0) },
-                            onSelectDisplayMode: isXimalaya ? nil : { lyricDisplayModeRaw = $0.rawValue },
-                            onSelectLyricSource: isXimalaya ? nil : {
-                                player.reloadLyrics(
-                                    sourceOverride: $0,
-                                    forSongID: boundSong.id,
-                                    userInitiated: true
-                                )
-                            },
-                            onShowBiliSubtitles: boundSong.isBiliSubtitleEligible ? { subtitleSong = boundSong } : nil,
-                            onShowLyricPreferences: isXimalaya ? nil : openPreferences,
-                            onStartSelectingLines: {
-                                if isXimalaya {
-                                    let fullText = player.lyrics.map(\.text).joined(separator: "\n\n")
-                                    if !fullText.isEmpty {
-                                        UIPasteboard.general.string = fullText
-                                        player.showPlayerToast("已复制声音文稿")
-                                    }
-                                    return
-                                }
-                                if player.lyrics.isEmpty { showLyricsEditor = true }
-                                else { selectLinesRequest += 1 }
-                            },
-                            onEditLyrics: isXimalaya ? nil : { showLyricsEditor = true },
-                            onSwitchSource: isXimalaya ? nil : { showSourceSwitchSheet = true },
-                            onShowQuality: { showQualitySheet = true },
-                            onShowArtwork: { showArtworkPreview = true },
-                            onImmersive: {
-                                enterImmersion(landscape: landscape)
-                            },
-                            onShowSongWiki: isXimalaya ? nil : { songWikiTarget = boundSong }
-                        )
-                        PlayerMoreOptionsMenuLeaf(state: menuState, actions: menuActions)
-                            .equatable()
-
                     } else {
                         Image(systemName: "ellipsis")
                             .font(.system(size: 18, weight: .semibold))
@@ -1528,6 +1471,80 @@ struct FullPlayerView: View {
             }
         }
         .buttonStyle(.plain)
+    }
+
+    /// Builds the more-options menu outside ViewBuilder so stepwise action
+    /// assignment is legal and Xcode 27's type checker does not collapse.
+    private func topBarMoreOptionsMenu(
+        boundSong: Song,
+        isFavorite: Bool,
+        buttonSize: CGFloat,
+        landscape: Bool
+    ) -> some View {
+        let isXimalaya = boundSong.platform == .ximalaya
+        let display = library.displaySong(boundSong)
+        let menuState = PlayerMoreOptionsState(
+            songID: boundSong.id,
+            isFavorite: isFavorite,
+            isDisliked: library.isDisliked(boundSong),
+            hasPlaylists: !library.playlists.isEmpty,
+            downloadedURL: isXimalaya ? nil : player.downloadedFileURL(for: boundSong.id),
+            displayTitle: display.title,
+            displayArtist: display.artist,
+            publicURL: SongShareHelper.publicURL(for: boundSong),
+            isShowingLyrics: PlayerMoreOptionsState.showsLyricsInMenu(
+                landscape: landscape, portraitShowingLyrics: isShowingLyrics
+            ),
+            landscapePlayer: landscape,
+            isXimalayaAudio: isXimalaya,
+            lyricDisplayMode: LyricDisplayMode(rawValue: lyricDisplayModeRaw) ?? .bilingual,
+            lyricSourceStatus: player.lyricSourceStatus,
+            buttonSize: buttonSize,
+            accessibilityLabel: "更多选项"
+        )
+        var menuActions = PlayerMoreOptionsActions()
+        menuActions.onToggleFavorite = { library.toggleFavorite(boundSong) }
+        menuActions.onToggleDislike = { library.toggleDislike(boundSong) }
+        menuActions.onShowArtist = { artistDetailSong = boundSong }
+        menuActions.onEditSong = { editing = boundSong }
+        menuActions.onAddToPlaylist = { addingToPlaylist = boundSong }
+        if !isXimalaya {
+            menuActions.onExportDownloaded = { exportingAudioFile = ExportedAudioFileItem(url: $0) }
+            menuActions.onSelectDisplayMode = { lyricDisplayModeRaw = $0.rawValue }
+            menuActions.onSelectLyricSource = {
+                player.reloadLyrics(
+                    sourceOverride: $0,
+                    forSongID: boundSong.id,
+                    userInitiated: true
+                )
+            }
+            menuActions.onShowLyricPreferences = openPreferences
+            menuActions.onEditLyrics = { showLyricsEditor = true }
+            menuActions.onSwitchSource = { showSourceSwitchSheet = true }
+            menuActions.onShowSongWiki = { songWikiTarget = boundSong }
+        }
+        if boundSong.isBiliSubtitleEligible {
+            menuActions.onShowBiliSubtitles = { subtitleSong = boundSong }
+        }
+        menuActions.onStartSelectingLines = {
+            if isXimalaya {
+                let fullText = player.lyrics.map(\.text).joined(separator: "\n\n")
+                if !fullText.isEmpty {
+                    UIPasteboard.general.string = fullText
+                    player.showPlayerToast("已复制声音文稿")
+                }
+                return
+            }
+            if player.lyrics.isEmpty { showLyricsEditor = true }
+            else { selectLinesRequest += 1 }
+        }
+        menuActions.onShowQuality = { showQualitySheet = true }
+        menuActions.onShowArtwork = { showArtworkPreview = true }
+        menuActions.onImmersive = {
+            enterImmersion(landscape: landscape)
+        }
+        return PlayerMoreOptionsMenuLeaf(state: menuState, actions: menuActions)
+            .equatable()
     }
 
     @ViewBuilder
