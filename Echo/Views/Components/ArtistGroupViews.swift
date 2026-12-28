@@ -61,7 +61,8 @@ struct ArtistGroup: Identifiable, Hashable {
 
     static func group(_ songs: [Song], display: (Song) -> Song) -> [ArtistGroup] {
         var buckets: [String: [Song]] = [:]
-        for song in songs {
+        // 喜马拉雅声音属于主播而非音乐歌手，绝不泄漏进「本地/收藏歌手」。
+        for song in songs where song.platform != .ximalaya {
             let raw = display(song).artist.trimmingCharacters(in: .whitespacesAndNewlines)
             let key = raw.isEmpty ? "未知歌手" : raw
             buckets[key, default: []].append(song)

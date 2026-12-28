@@ -23,6 +23,14 @@ struct GitHubSyncConfig: Equatable, Sendable {
             .joined(separator: "/")
         return URL(string: "https://api.github.com/repos/\(cleanOwner)/\(cleanRepo)/contents/\(encodedPath)")
     }
+
+    func gitBlobURL(sha: String) -> URL? {
+        let cleanOwner = owner.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanRepo = repo.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSha = sha.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanOwner.isEmpty, !cleanRepo.isEmpty, !cleanSha.isEmpty else { return nil }
+        return URL(string: "https://api.github.com/repos/\(cleanOwner)/\(cleanRepo)/git/blobs/\(cleanSha)")
+    }
 }
 
 struct WebDAVSyncConfig: Equatable, Sendable {
@@ -115,8 +123,28 @@ struct CloudSyncService: Sendable {
         guard (200...299).contains(http.statusCode) else {
             throw CloudSyncError.httpError(http.statusCode, String(data: data.prefix(200), encoding: .utf8) ?? "")
         }
-        let parsed = try Self.parseGitHubContent(data)
-        return (parsed.data, parsed.sha)
+        let decoded = try JSONDecoder().decode(GitHubContentPayload.self, from: data)
+        if let encoded = decoded.content, !encoded.isEmpty {
+            let cleaned = encoded.replacingOccurrences(of: "\n", with: "").replacingOccurrences(of: "\r", with: "")
+            guard let raw = Data(base64Encoded: cleaned) else { throw CloudSyncError.invalidResponse }
+            return (raw, decoded.sha)
+        }
+        // GitHub Contents API 对超 1MB 文件省略内联 content，回退 Git Blobs API 拉取。
+        guard let sha = decoded.sha, !sha.isEmpty, let blobURL = config.gitBlobURL(sha: sha) else {
+            throw CloudSyncError.invalidResponse
+        }
+        var blobReq = URLRequest(url: blobURL, timeoutInterval: 30)
+        blobReq.httpMethod = "GET"
+        blobReq.setValue("Bearer \(config.token.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
+        blobReq.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        blobReq.setValue("Echo-iOS", forHTTPHeaderField: "User-Agent")
+        let (blobData, blobResp) = try await URLSession.shared.data(for: blobReq)
+        guard let blobHttp = blobResp as? HTTPURLResponse else { throw CloudSyncError.invalidResponse }
+        guard (200...299).contains(blobHttp.statusCode) else {
+            throw CloudSyncError.httpError(blobHttp.statusCode, String(data: blobData.prefix(200), encoding: .utf8) ?? "")
+        }
+        let parsedBlob = try Self.parseGitHubContent(blobData)
+        return (parsedBlob.data, sha)
     }
 
     func pushGitHub(_ config: GitHubSyncConfig, data: Data, sha: String?) async throws {

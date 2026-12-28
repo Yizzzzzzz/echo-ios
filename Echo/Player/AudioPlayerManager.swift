@@ -593,7 +593,7 @@ final class AudioPlayerManager: ObservableObject {
         }
         let effectiveDuration = (duration.isFinite && duration > 0) ? duration : song.duration
         XimalayaResumePositionStore.shared.record(
-            trackId: song.platformId,
+            song: song,
             position: time,
             duration: effectiveDuration
         )

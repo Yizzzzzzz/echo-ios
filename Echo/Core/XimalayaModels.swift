@@ -397,29 +397,239 @@ enum XimalayaQrPollStatus: Sendable, Equatable {
     case success(cookieHeader: String, sessionToken: UUID)
 }
 
-/// 纯函数二维码防串话与过期守卫。
+struct XimalayaQrPollResult: Sendable, Equatable {
+    let status: XimalayaQrPollStatus
+    let httpStatus: Int?
+    let ret: Int?
+    let msg: String?
+    let setCookieKeys: [String]
+    let transportError: String?
+
+    init(
+        status: XimalayaQrPollStatus,
+        httpStatus: Int? = nil,
+        ret: Int? = nil,
+        msg: String? = nil,
+        setCookieKeys: [String] = [],
+        transportError: String? = nil
+    ) {
+        self.status = status
+        self.httpStatus = httpStatus
+        self.ret = ret
+        self.msg = msg
+        self.setCookieKeys = setCookieKeys
+        self.transportError = transportError
+    }
+}
+
+/// 纯函数二维码防串话守卫：只校验 sessionToken，绝不因本地估算 TTL 拦截服务端成功 Cookie 或短路轮询。
 enum XimalayaQrSessionGuard {
     static func canCommit(
         pollSessionToken: UUID,
-        activeSessionToken: UUID?,
-        expiresAt: Date,
-        now: Date = Date()
+        activeSessionToken: UUID?
     ) -> Bool {
-        guard let activeSessionToken, activeSessionToken == pollSessionToken else {
-            return false
-        }
-        return now < expiresAt
+        guard let activeSessionToken else { return false }
+        return activeSessionToken == pollSessionToken
     }
 
     static func canContinuePolling(
         session: XimalayaQrSession,
-        activeSessionToken: UUID?,
-        now: Date = Date()
+        activeSessionToken: UUID?
     ) -> Bool {
-        guard let activeSessionToken, activeSessionToken == session.sessionToken else {
-            return false
+        guard let activeSessionToken else { return false }
+        return activeSessionToken == session.sessionToken
+    }
+}
+
+/// 喜马拉雅扫码前后台生命周期事件（与 SwiftUI ScenePhase 对应）。
+enum XimalayaQrSceneEvent: Equatable, Sendable {
+    case active
+    case inactive
+    case background
+}
+
+enum XimalayaQrLifecycleAction: Equatable, Sendable {
+    case none
+    case pausePolling
+    case resumeImmediatePoll
+}
+
+/// 喜马拉雅扫码前后台生命周期纯状态机：
+/// - 仅 `.background` 视为切后台（暂停新轮询、不累计错误、保留二维码与 session）；
+/// - `.inactive`（系统相册权限弹窗、控制中心、Face ID 等）不中断在途 poll、不记 `wasBackgrounded`；
+/// - 回到 `.active` 时清零错误计数并立即触发 poll（终态除外，绝不重入已过期/已失败/已完成会话）。
+struct XimalayaQrLifecycleState: Equatable, Sendable {
+    private(set) var isInBackground: Bool = false
+    private(set) var wasBackgrounded: Bool = false
+    private(set) var backgroundedAt: Date? = nil
+    private(set) var lastBackgroundDuration: TimeInterval = 0
+    private(set) var totalBackgroundDuration: TimeInterval = 0
+    private(set) var foregroundPollSeq: Int = 0
+    private(set) var isTerminal: Bool = false
+    private(set) var consecutiveErrors: Int = 0
+    private(set) var firstErrorAt: Date? = nil
+
+    mutating func handleSceneChange(
+        _ event: XimalayaQrSceneEvent,
+        at now: Date = Date()
+    ) -> XimalayaQrLifecycleAction {
+        switch event {
+        case .inactive:
+            return .none
+        case .background:
+            if !isInBackground {
+                isInBackground = true
+                wasBackgrounded = true
+                backgroundedAt = now
+            }
+            return isTerminal ? .none : .pausePolling
+        case .active:
+            guard isInBackground else { return .none }
+            let duration = max(0, now.timeIntervalSince(backgroundedAt ?? now))
+            lastBackgroundDuration = duration
+            totalBackgroundDuration += duration
+            isInBackground = false
+            backgroundedAt = nil
+            consecutiveErrors = 0
+            firstErrorAt = nil
+            foregroundPollSeq = 0
+            return isTerminal ? .none : .resumeImmediatePoll
         }
-        return !session.isExpired(at: now)
+    }
+
+    mutating func nextForegroundPollSeq() -> Int {
+        guard wasBackgrounded, !isInBackground else { return 0 }
+        foregroundPollSeq += 1
+        return foregroundPollSeq
+    }
+
+    mutating func recordPollSuccess() {
+        consecutiveErrors = 0
+        firstErrorAt = nil
+    }
+
+    /// 后台期间不累计错误，返回是否计入了本次错误。
+    @discardableResult
+    mutating func recordPollError(at now: Date = Date()) -> Bool {
+        guard !isInBackground else { return false }
+        consecutiveErrors += 1
+        if firstErrorAt == nil {
+            firstErrorAt = now
+        }
+        return true
+    }
+
+    mutating func clearErrors() {
+        consecutiveErrors = 0
+        firstErrorAt = nil
+    }
+
+    mutating func markTerminal() {
+        isTerminal = true
+    }
+
+    mutating func reset() {
+        self = XimalayaQrLifecycleState()
+    }
+}
+
+/// 喜马拉雅扫码脱敏诊断日志格式化器（严禁输出 token 值与完整 qrId）。
+enum XimalayaQrDiagnosticLog {
+    static func qrIdPrefix(_ qrId: String?) -> String {
+        guard let raw = qrId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return "none"
+        }
+        return String(raw.prefix(6))
+    }
+
+    static func transportErrorSummary(for error: Error?) -> String {
+        guard let error else { return "none" }
+        if let urlError = error as? URLError {
+            return "URLError.\(urlErrorCodeName(urlError.code))(\(urlError.code.rawValue))"
+        }
+        if let xmError = error as? XimalayaError {
+            return xmError.technicalSummary
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain {
+            let code = URLError.Code(rawValue: nsError.code)
+            return "URLError.\(urlErrorCodeName(code))(\(nsError.code))"
+        }
+        return "\(nsError.domain)(\(nsError.code))"
+    }
+
+    static func sanitizeMessage(_ msg: String?, fullQrId: String?) -> String {
+        guard let msg else { return "none" }
+        var text = msg.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return "none" }
+        text = LogSanitizer.sanitize(text)
+        let extraPatterns: [(String, String)] = [
+            (#"(?i)(1(?:&|%26)_token)\s*[:=]\s*[^\s,;\"']+"#, "$1=[REDACTED]"),
+            (#"(?i)(qrId|qrid)\s*[:=]\s*[^\s,;\"']+"#, "$1=[REDACTED]")
+        ]
+        for (pattern, replacement) in extraPatterns {
+            if let regex = try? NSRegularExpression(pattern: pattern) {
+                let range = NSRange(text.startIndex..., in: text)
+                text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: replacement)
+            }
+        }
+        if let fullQrId = fullQrId?.trimmingCharacters(in: .whitespacesAndNewlines), fullQrId.count > 6 {
+            text = text.replacingOccurrences(of: fullQrId, with: "\(String(fullQrId.prefix(6)))...")
+        }
+        return text.replacingOccurrences(of: "\n", with: " ")
+    }
+
+    static func format(
+        stage: String,
+        qrId: String?,
+        createdAt: Date?,
+        now: Date = Date(),
+        wasBackgrounded: Bool,
+        backgroundDuration: TimeInterval,
+        httpStatus: Int?,
+        ret: Int?,
+        msg: String?,
+        setCookieKeys: [String],
+        transportError: String?,
+        foregroundPollSeq: Int
+    ) -> String {
+        let prefix = qrIdPrefix(qrId)
+        let elapsed = createdAt.map { String(format: "%.1fs", max(0, now.timeIntervalSince($0))) } ?? "0.0s"
+        let bgDuration = String(format: "%.1fs", max(0, backgroundDuration))
+        let httpStr = httpStatus.map(String.init) ?? "none"
+        let retStr = ret.map(String.init) ?? "none"
+        let safeMsg = sanitizeMessage(msg, fullQrId: qrId)
+        let safeKeys = setCookieKeys
+            .map { key -> String in
+                let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let eq = trimmed.firstIndex(of: "=") {
+                    return String(trimmed[..<eq])
+                }
+                return trimmed
+            }
+            .filter { !$0.isEmpty }
+            .sorted()
+            .joined(separator: ",")
+        let keysStr = safeKeys.isEmpty ? "none" : safeKeys
+        let transportStr = (transportError?.isEmpty == false) ? transportError! : "none"
+        return "[platform=ximalaya][stage=\(stage)] qrId=\(prefix) elapsed=\(elapsed) wasBackgrounded=\(wasBackgrounded) backgroundDuration=\(bgDuration) httpStatus=\(httpStr) ret=\(retStr) msg=\(safeMsg) setCookieKeys=\(keysStr) transportError=\(transportStr) foregroundPollSeq=\(foregroundPollSeq)"
+    }
+
+    private static func urlErrorCodeName(_ code: URLError.Code) -> String {
+        switch code {
+        case .timedOut: return "timedOut"
+        case .cannotFindHost: return "cannotFindHost"
+        case .cannotConnectToHost: return "cannotConnectToHost"
+        case .networkConnectionLost: return "networkConnectionLost"
+        case .dnsLookupFailed: return "dnsLookupFailed"
+        case .notConnectedToInternet: return "notConnectedToInternet"
+        case .cancelled: return "cancelled"
+        case .badServerResponse: return "badServerResponse"
+        case .secureConnectionFailed: return "secureConnectionFailed"
+        case .dataNotAllowed: return "dataNotAllowed"
+        case .internationalRoamingOff: return "internationalRoamingOff"
+        default: return "code"
+        }
     }
 }
 
@@ -619,12 +829,53 @@ struct XimalayaDirectRefreshPolicy: Equatable, Sendable {
     }
 }
 
-// MARK: - Local Resume Position Store (按 trackId 持久化本机续播位置)
+// MARK: - Local Resume Position Store (按 trackId 持久化本机续播位置，含可选 albumId 与最小曲目元数据支持跨页续播)
 
 struct XimalayaResumeEntry: Codable, Equatable, Sendable {
     let position: TimeInterval
     let duration: TimeInterval?
     let updatedAt: Date
+    let albumId: String?
+    let trackTitle: String?
+    let artistName: String?
+    let artistId: String?
+    let albumTitle: String?
+    let coverURL: URL?
+
+    init(
+        position: TimeInterval,
+        duration: TimeInterval?,
+        updatedAt: Date,
+        albumId: String? = nil,
+        trackTitle: String? = nil,
+        artistName: String? = nil,
+        artistId: String? = nil,
+        albumTitle: String? = nil,
+        coverURL: URL? = nil
+    ) {
+        self.position = position
+        self.duration = duration
+        self.updatedAt = updatedAt
+        self.albumId = Self.cleaned(albumId)
+        self.trackTitle = Self.cleaned(trackTitle)
+        self.artistName = Self.cleaned(artistName)
+        self.artistId = Self.cleaned(artistId)
+        self.albumTitle = Self.cleaned(albumTitle)
+        self.coverURL = coverURL
+    }
+
+    private static func cleaned(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+}
+
+struct XimalayaAlbumResumeCandidate: Equatable, Sendable {
+    let trackId: String
+    let entry: XimalayaResumeEntry
+    let loadedSong: Song?
 }
 
 enum XimalayaResumePolicy {
@@ -685,14 +936,53 @@ final class XimalayaResumePositionStore: ObservableObject {
         load()
     }
 
-    func record(trackId: String, position: TimeInterval, duration: TimeInterval?, now: Date = Date()) {
+    func record(
+        song: Song,
+        position: TimeInterval,
+        duration: TimeInterval?,
+        now: Date = Date()
+    ) {
+        guard song.platform == .ximalaya else { return }
+        record(
+            trackId: song.platformId,
+            position: position,
+            duration: duration ?? song.duration,
+            now: now,
+            albumId: song.raw["albumId"],
+            trackTitle: song.title,
+            artistName: song.artist,
+            artistId: song.artistId ?? song.raw["anchorId"],
+            albumTitle: song.album ?? song.raw["albumName"],
+            coverURL: song.coverURL
+        )
+    }
+
+    func record(
+        trackId: String,
+        position: TimeInterval,
+        duration: TimeInterval?,
+        now: Date = Date(),
+        albumId: String? = nil,
+        trackTitle: String? = nil,
+        artistName: String? = nil,
+        artistId: String? = nil,
+        albumTitle: String? = nil,
+        coverURL: URL? = nil
+    ) {
         let id = trackId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty else { return }
         if XimalayaResumePolicy.shouldSave(position: position, duration: duration) {
+            let previous = entries[id]
             entries[id] = XimalayaResumeEntry(
                 position: position,
                 duration: duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil },
-                updatedAt: now
+                updatedAt: now,
+                albumId: albumId ?? previous?.albumId,
+                trackTitle: trackTitle ?? previous?.trackTitle,
+                artistName: artistName ?? previous?.artistName,
+                artistId: artistId ?? previous?.artistId,
+                albumTitle: albumTitle ?? previous?.albumTitle,
+                coverURL: coverURL ?? previous?.coverURL
             )
             trimIfNeeded()
         } else {
@@ -728,6 +1018,30 @@ final class XimalayaResumePositionStore: ObservableObject {
         return XimalayaResumePolicy.usableResumePosition(saved: saved.position, duration: effectiveDuration)
     }
 
+    /// 查找指定专辑下最近可续播条目（同时覆盖已加载分集与跨页未加载分集）。
+    func latestResumableTrack(
+        forAlbumId albumId: String,
+        loadedTracks: [Song] = []
+    ) -> XimalayaAlbumResumeCandidate? {
+        let cleanAlbumId = albumId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let loadedMap = Dictionary(loadedTracks.map { ($0.platformId, $0) }, uniquingKeysWith: { first, _ in first })
+        var best: XimalayaAlbumResumeCandidate?
+
+        for (trackId, entry) in entries {
+            let loadedSong = loadedMap[trackId]
+            let albumMatched = !cleanAlbumId.isEmpty && entry.albumId == cleanAlbumId
+            guard albumMatched || loadedSong != nil else { continue }
+            let effectiveDuration = loadedSong?.duration ?? entry.duration
+            guard XimalayaResumePolicy.usableResumePosition(saved: entry.position, duration: effectiveDuration) != nil else {
+                continue
+            }
+            if best == nil || entry.updatedAt > best!.entry.updatedAt {
+                best = XimalayaAlbumResumeCandidate(trackId: trackId, entry: entry, loadedSong: loadedSong)
+            }
+        }
+        return best
+    }
+
     private func trimIfNeeded() {
         guard entries.count > Self.maxEntries else { return }
         let sortedKeys = entries.sorted { $0.value.updatedAt < $1.value.updatedAt }.map(\.key)
@@ -752,12 +1066,61 @@ final class XimalayaResumePositionStore: ObservableObject {
     }
 }
 
-// MARK: - Episode Jump Planner & Deduplication Helpers (纯函数)
+// MARK: - Episode Jump Planner, Sort Fallback & Deduplication Helpers (纯函数)
 
 struct XimalayaEpisodeJumpTarget: Equatable, Sendable {
     let episodeNumber: Int
     let targetPage: Int
     let indexInPage: Int
+}
+
+struct XimalayaAlbumPageState: Equatable, Sendable {
+    var tracks: [Song]
+    var firstLoadedPage: Int
+    var currentPage: Int
+    var hasMore: Bool
+    var totalCount: Int?
+}
+
+enum XimalayaAlbumSortResolver {
+    static func resolve(
+        previousTracks: [Song],
+        previousTotalCount: Int?,
+        fetchedPage: Result<XimalayaAlbumTracksPage, Error>
+    ) -> XimalayaAlbumPageState {
+        switch fetchedPage {
+        case .success(let page):
+            // 若接口忽略排序参数导致首尾顺序未变化，则在本地反转并重置分页状态，禁止继续 loadMore 混序。
+            let overlapCount = min(previousTracks.count, page.tracks.count)
+            if overlapCount > 1,
+               Array(previousTracks.prefix(overlapCount).map(\.id)) == Array(page.tracks.prefix(overlapCount).map(\.id)) {
+                return XimalayaAlbumPageState(
+                    tracks: previousTracks.reversed(),
+                    firstLoadedPage: 1,
+                    currentPage: 1,
+                    hasMore: false,
+                    totalCount: previousTotalCount
+                )
+            }
+            let resolvedPage = max(1, page.pageNum)
+            return XimalayaAlbumPageState(
+                tracks: page.tracks,
+                firstLoadedPage: resolvedPage,
+                currentPage: resolvedPage,
+                hasMore: page.hasMore,
+                totalCount: page.totalCount ?? previousTotalCount
+            )
+        case .failure:
+            // 排序接口失败时降级本地反转，重置 currentPage 与 hasMore=false 防止后续 loadMore 混序。
+            return XimalayaAlbumPageState(
+                tracks: previousTracks.reversed(),
+                firstLoadedPage: 1,
+                currentPage: 1,
+                hasMore: false,
+                totalCount: previousTotalCount
+            )
+        }
+    }
 }
 
 enum XimalayaEpisodeJumpPlanner {
@@ -786,6 +1149,48 @@ enum XimalayaEpisodeJumpPlanner {
             targetPage: page,
             indexInPage: indexInPage
         )
+    }
+
+    /// 计算分集展示集号：优先用服务端 `orderNo`/`index`，否则按当前已加载起始页、倒序与总集数准确推算。
+    static func displayEpisodeLabel(
+        for song: Song,
+        indexInList: Int,
+        firstLoadedPage: Int,
+        pageSize: Int,
+        totalCount: Int?,
+        ascending: Bool
+    ) -> String {
+        for key in ["orderNo", "index"] {
+            if let raw = song.raw[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               let parsed = Int(raw), parsed > 0 {
+                return "\(parsed)"
+            }
+        }
+        let safePage = max(1, firstLoadedPage)
+        let safePageSize = max(1, pageSize)
+        let rankFromTop = (safePage - 1) * safePageSize + max(0, indexInList) + 1
+        if ascending {
+            return "\(rankFromTop)"
+        }
+        if let totalCount, totalCount > 0 {
+            return "\(max(1, totalCount - rankFromTop + 1))"
+        }
+        return "\(rankFromTop)"
+    }
+
+    /// 计算跳集目标在当前 `tracks` 数组中的绝对下标（修复 ≤4 页顺序追加时误用页内 `plan.indexInPage` 滚回第 1 页的 Bug）。
+    static func targetIndexInLoadedTracks(
+        plan: XimalayaEpisodeJumpTarget,
+        firstLoadedPage: Int,
+        pageSize: Int,
+        loadedCount: Int
+    ) -> Int? {
+        guard loadedCount > 0, pageSize >= 1 else { return nil }
+        let pageDelta = plan.targetPage - max(1, firstLoadedPage)
+        guard pageDelta >= 0 else { return nil }
+        let absoluteIndex = pageDelta * pageSize + plan.indexInPage
+        guard absoluteIndex >= 0 && absoluteIndex < loadedCount else { return nil }
+        return absoluteIndex
     }
 }
 
@@ -821,5 +1226,153 @@ enum XimalayaDeduplicator {
             result.append(anchor)
         }
         return result
+    }
+}
+
+// MARK: - Album Import Guardrails & Paginated Track Collector (30/页、200ms 节流、可取消、429/999 中止、剥离 intro)
+
+struct XimalayaAlbumMetadataEnrichment: Equatable, Sendable {
+    let albumId: String
+    let albumTitle: String
+    let anchorName: String
+    let anchorUid: String?
+    let coverURL: URL?
+    let albumIsPaid: Bool
+
+    func enrich(_ song: Song) -> Song {
+        var raw = song.raw
+        raw.removeValue(forKey: "intro")
+        if (raw["trackId"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            raw["trackId"] = song.platformId
+        }
+        if !albumId.isEmpty, (raw["albumId"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            raw["albumId"] = albumId
+        }
+        if !albumTitle.isEmpty, (raw["albumName"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            raw["albumName"] = albumTitle
+        }
+        if let anchorUid, !anchorUid.isEmpty, (raw["anchorId"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            raw["anchorId"] = anchorUid
+        }
+        // 仅在付费专辑且单集付费状态已知时补充 albumIsPaid，避免降级接口未知状态被误标免费集。
+        if albumIsPaid && raw["paidStatus"]?.lowercased() != "unknown" {
+            raw["albumIsPaid"] = "true"
+        }
+        let resolvedArtist = song.artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? anchorName : song.artist
+        let resolvedAlbum = (song.album?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? song.album
+            : (albumTitle.isEmpty ? nil : albumTitle)
+        let resolvedArtistId = (song.artistId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? song.artistId
+            : anchorUid
+        return Song(
+            platform: song.platform,
+            platformId: song.platformId,
+            title: song.title,
+            artist: resolvedArtist,
+            album: resolvedAlbum,
+            coverURL: song.coverURL ?? coverURL,
+            duration: song.duration,
+            raw: raw,
+            artistId: resolvedArtistId
+        )
+    }
+}
+
+enum XimalayaImportDecision: Equatable, Sendable {
+    case fetchAll(limit: Int)
+    case promptChoice(loadedCount: Int, totalCount: Int, maxCap: Int)
+}
+
+enum XimalayaImportStrategy {
+    static let pageSize = 30
+    static let throttleNanoseconds: UInt64 = 200_000_000
+    static let autoFullFetchThreshold = 150
+    static let maxBatchImportCap = 300
+
+    static func decide(totalCount: Int, loadedCount: Int) -> XimalayaImportDecision {
+        if totalCount > autoFullFetchThreshold {
+            return .promptChoice(
+                loadedCount: max(0, loadedCount),
+                totalCount: totalCount,
+                maxCap: maxBatchImportCap
+            )
+        }
+        return .fetchAll(limit: autoFullFetchThreshold)
+    }
+}
+
+struct XimalayaAlbumTrackCollectResult: Equatable, Sendable {
+    let tracks: [Song]
+    let fetchedPages: Int
+    let truncatedByCap: Bool
+}
+
+enum XimalayaAlbumTrackCollector {
+    static func collect(
+        maxCount: Int,
+        pageSize: Int = XimalayaImportStrategy.pageSize,
+        throttleNanoseconds: UInt64 = XimalayaImportStrategy.throttleNanoseconds,
+        metadata: XimalayaAlbumMetadataEnrichment,
+        expectedTotal: Int? = nil,
+        onProgress: (@Sendable (Int, Int?) async -> Void)? = nil,
+        sleep: @Sendable (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) },
+        fetchPage: @Sendable (_ page: Int, _ pageSize: Int) async throws -> XimalayaAlbumTracksPage
+    ) async throws -> XimalayaAlbumTrackCollectResult {
+        let cap = max(1, min(maxCount, XimalayaImportStrategy.maxBatchImportCap))
+        let safePageSize = max(1, pageSize)
+        var collected: [Song] = []
+        var seen = Set<String>()
+        var page = 1
+        var fetchedPages = 0
+        var targetTotal = expectedTotal.flatMap { $0 > 0 ? min($0, cap) : nil }
+        var truncatedByCap = false
+
+        while collected.count < cap {
+            try Task.checkCancellation()
+            if page > 1 && throttleNanoseconds > 0 {
+                try await sleep(throttleNanoseconds)
+                try Task.checkCancellation()
+            }
+
+            let batch = try await fetchPage(page, safePageSize)
+            fetchedPages += 1
+
+            if let remoteTotal = batch.totalCount, remoteTotal > 0 {
+                targetTotal = min(remoteTotal, cap)
+            }
+
+            var addedInPage = 0
+            for rawSong in batch.tracks {
+                guard collected.count < cap else {
+                    truncatedByCap = true
+                    break
+                }
+                let enriched = metadata.enrich(rawSong)
+                if seen.insert(enriched.id).inserted {
+                    collected.append(enriched)
+                    addedInPage += 1
+                }
+            }
+
+            await onProgress?(collected.count, targetTotal)
+
+            if collected.count >= cap {
+                if batch.hasMore || (batch.totalCount.map { $0 > cap } ?? false) || batch.tracks.count > addedInPage {
+                    truncatedByCap = true
+                }
+                break
+            }
+            if !batch.hasMore || batch.tracks.isEmpty || addedInPage == 0 {
+                break
+            }
+            page += 1
+        }
+
+        return XimalayaAlbumTrackCollectResult(
+            tracks: collected,
+            fetchedPages: fetchedPages,
+            truncatedByCap: truncatedByCap
+        )
     }
 }

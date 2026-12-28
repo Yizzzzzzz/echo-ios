@@ -1138,6 +1138,16 @@ struct MineView: View {
                         playlistRow(list)
                     }
                 }
+                if !library.favoriteXimalayaAlbums.isEmpty {
+                    groupedSection(title: "喜马拉雅专辑") {
+                        ForEach(Array(library.favoriteXimalayaAlbums.enumerated()), id: \.element.id) { index, album in
+                            if index > 0 {
+                                Divider().padding(.leading, 68)
+                            }
+                            favoriteXimalayaAlbumRow(album)
+                        }
+                    }
+                }
             } else if favSubTab == "歌手" {
                 artistListCard(groups: favoriteArtistGroups, emptyMessage: "暂无收藏歌手")
             } else {
@@ -1426,6 +1436,27 @@ struct MineView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .contextMenu {
+                            Button {
+                                route = .ximalayaAlbum(album)
+                            } label: {
+                                Label("打开专辑", systemImage: "headphones")
+                            }
+                            let favorited = library.isFavoriteXimalayaAlbum(album.id)
+                            Button {
+                                library.toggleFavoriteXimalayaAlbum(
+                                    FavoriteXimalayaAlbum(
+                                        albumId: album.id,
+                                        title: album.title,
+                                        coverURL: album.coverURL,
+                                        anchorName: album.anchorName,
+                                        trackCount: album.trackCount
+                                    )
+                                )
+                            } label: {
+                                Label(favorited ? "取消收藏专辑" : "收藏专辑", systemImage: favorited ? "bookmark.slash" : "bookmark")
+                            }
+                        }
                     }
                     if ximalayaSubsHasMore {
                         Divider().padding(.leading, 16)
@@ -2287,6 +2318,79 @@ struct MineView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+
+    private func favoriteXimalayaAlbumRow(_ album: FavoriteXimalayaAlbum) -> some View {
+        HStack(spacing: 10) {
+            Button {
+                route = .ximalayaAlbum(album.asAlbumSummary)
+            } label: {
+                HStack(spacing: 12) {
+                    SongArtworkView(url: album.coverURL, size: 44, cornerRadius: 8)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(album.title)
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Text("喜马拉雅")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(theme.accentColor)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(theme.accentColor.opacity(0.12), in: Capsule())
+                                .fixedSize()
+                        }
+                        let meta: [String] = [
+                            album.anchorName.isEmpty ? nil : album.anchorName,
+                            album.trackCount > 0 ? "共 \(album.trackCount) 集" : nil
+                        ].compactMap { $0 }
+                        Text(meta.isEmpty ? "喜马拉雅专辑" : meta.joined(separator: " · "))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Menu {
+                Button {
+                    route = .ximalayaAlbum(album.asAlbumSummary)
+                } label: {
+                    Label("打开专辑", systemImage: "headphones")
+                }
+                Button(role: .destructive) {
+                    library.removeFavoriteXimalayaAlbum(album.albumId)
+                } label: {
+                    Label("取消收藏", systemImage: "bookmark.slash")
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .rotationEffect(.degrees(90))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 30, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("更多操作")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .contextMenu {
+            Button {
+                route = .ximalayaAlbum(album.asAlbumSummary)
+            } label: {
+                Label("打开专辑", systemImage: "headphones")
+            }
+            Button(role: .destructive) {
+                library.removeFavoriteXimalayaAlbum(album.albumId)
+            } label: {
+                Label("取消收藏", systemImage: "bookmark.slash")
+            }
+        }
     }
 
     private func playlistRow(_ list: UserPlaylist) -> some View {

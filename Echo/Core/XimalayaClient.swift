@@ -525,7 +525,7 @@ struct XimalayaClient: Sendable {
 
     // MARK: - QR Login (ephemeral session, no automatic HTTPCookieStorage swallowing)
 
-    private static func makeQrURLSession() -> URLSession {
+    static func makeQrURLSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
@@ -536,32 +536,13 @@ struct XimalayaClient: Sendable {
     }
 
     func createQrSession(qrSession: URLSession? = nil) async throws -> XimalayaQrSession {
-        try Task.checkCancellation()
-        guard let url = URL(string: XimalayaQrLoginEndpoints.generateURL) else {
-            throw XimalayaError.invalidResponse
+        let client = XimalayaQrSessionClient(session: qrSession)
+        defer {
+            if qrSession == nil {
+                Task { await client.invalidate() }
+            }
         }
-        let activeSession = qrSession ?? Self.makeQrURLSession()
-        var request = URLRequest(url: url, timeoutInterval: 15)
-        request.allHTTPHeaderFields = [
-            "User-Agent": Self.mobileUserAgent,
-            "Referer": "https://passport.ximalaya.com/",
-            "Accept": "application/json, text/plain, */*"
-        ]
-        let (data, response): (Data, URLResponse)
-        do {
-            (data, response) = try await activeSession.data(for: request)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            throw XimalayaError.networkError(error.localizedDescription)
-        }
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            throw XimalayaError.networkError("HTTP 异常")
-        }
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? JSONObject else {
-            throw XimalayaError.invalidResponse
-        }
-        return try Self.parseQrCreateResponse(root)
+        return try await client.createQrSession().session
     }
 
     func pollQrSession(
@@ -569,37 +550,13 @@ struct XimalayaClient: Sendable {
         qrSession: URLSession? = nil,
         nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) async throws -> XimalayaQrPollStatus {
-        try Task.checkCancellation()
-        if session.isExpired() {
-            return .expired
+        let client = XimalayaQrSessionClient(session: qrSession)
+        defer {
+            if qrSession == nil {
+                Task { await client.invalidate() }
+            }
         }
-        let checkURLStr = "\(XimalayaQrLoginEndpoints.checkBaseURL)/\(encoded(session.qrId))/\(nowMs)"
-        guard let url = URL(string: checkURLStr) else {
-            throw XimalayaError.invalidResponse
-        }
-        let activeSession = qrSession ?? Self.makeQrURLSession()
-        var request = URLRequest(url: url, timeoutInterval: 15)
-        request.allHTTPHeaderFields = [
-            "User-Agent": Self.mobileUserAgent,
-            "Referer": "https://passport.ximalaya.com/",
-            "Accept": "application/json, text/plain, */*"
-        ]
-        let (data, response): (Data, URLResponse)
-        do {
-            (data, response) = try await activeSession.data(for: request)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            throw XimalayaError.networkError(error.localizedDescription)
-        }
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            throw XimalayaError.networkError("HTTP 异常")
-        }
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? JSONObject else {
-            throw XimalayaError.invalidResponse
-        }
-        let cookies = Self.parseSetCookieHeaders(http.allHeaderFields)
-        return Self.parseQrPollResponse(root, setCookies: cookies, sessionToken: session.sessionToken)
+        return try await client.pollQrSession(session, nowMs: nowMs).status
     }
 
     // MARK: - Current User / Read-Only User Data / Anchor Page
@@ -1332,23 +1289,54 @@ struct XimalayaClient: Sendable {
         )
     }
 
-    /// 从 `HTTPURLResponse.allHeaderFields` 原始头提取全部 Set-Cookie 键值对（支持合并多 Cookie 串）。
-    static func parseSetCookieHeaders(_ allHeaderFields: [AnyHashable: Any], now: Date = Date()) -> [String: String] {
-        var collected: [String: String] = [:]
+    /// 从 `HTTPURLResponse.allHeaderFields` 原始头提取 Set-Cookie 增删集合（保留 `removed` 以便会话容器删除失效 Cookie）。
+    static func parseSetCookieUpdates(
+        _ allHeaderFields: [AnyHashable: Any],
+        now: Date = Date()
+    ) -> (set: [String: String], removed: Set<String>) {
+        var setCookies: [String: String] = [:]
+        var removedCookies: Set<String> = []
+
+        func apply(_ parsed: (set: [String: String], removed: Set<String>)) {
+            for key in parsed.removed {
+                setCookies.removeValue(forKey: key)
+                removedCookies.insert(key)
+            }
+            for (key, value) in parsed.set {
+                let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
+                let v = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !k.isEmpty, !v.isEmpty else { continue }
+                removedCookies.remove(k)
+                setCookies[k] = v
+            }
+        }
+
         for (rawKey, rawValue) in allHeaderFields {
             guard let key = rawKey as? String,
                   key.caseInsensitiveCompare("Set-Cookie") == .orderedSame else { continue }
             if let str = rawValue as? String {
-                let parsed = PlatformCookieUtils.parseSetCookieHeaderString(str, now: now)
-                collected = PlatformCookieUtils.mergeCookies(collected, with: parsed.set)
+                apply(PlatformCookieUtils.parseSetCookieHeaderString(str, now: now))
             } else if let list = rawValue as? [String] {
                 for item in list {
-                    let parsed = PlatformCookieUtils.parseSetCookieHeaderString(item, now: now)
-                    collected = PlatformCookieUtils.mergeCookies(collected, with: parsed.set)
+                    apply(PlatformCookieUtils.parseSetCookieHeaderString(item, now: now))
                 }
             }
         }
-        return collected
+        return (set: setCookies, removed: removedCookies)
+    }
+
+    /// 从 `HTTPURLResponse.allHeaderFields` 原始头提取全部有效 Set-Cookie 键值对（支持合并多 Cookie 串）。
+    static func parseSetCookieHeaders(_ allHeaderFields: [AnyHashable: Any], now: Date = Date()) -> [String: String] {
+        parseSetCookieUpdates(allHeaderFields, now: now).set
+    }
+
+    static func extractAuthToken(from cookies: [String: String]) -> String? {
+        for key in ["1&_token", "1%26_token"] {
+            if let value = cookies[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
+                return value
+            }
+        }
+        return nil
     }
 
     static func parseQrPollResponse(
@@ -1361,21 +1349,33 @@ struct XimalayaClient: Sendable {
         let lowerMsg = msg.lowercased()
 
         if ret == 0 {
-            let token = setCookies["1&_token"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard !token.isEmpty else {
+            guard extractAuthToken(from: setCookies) != nil else {
                 return .waiting
             }
             let cookieHeader = PlatformCookieUtils.formatCookieHeader(setCookies)
             return .success(cookieHeader: cookieHeader, sessionToken: sessionToken)
         }
 
-        if ret == 32000 || msg.contains("过期") || msg.contains("失效") || lowerMsg.contains("expired") {
+        if ret == 32000 || ret == 32001 || msg.contains("过期") || msg.contains("失效") || lowerMsg.contains("expired") {
             return .expired
+        }
+        if (3001...3008).contains(ret) || ret == 403 {
+            return .failed("喜马拉雅触发安全验证，请稍后刷新二维码或使用 Cookie 登录")
+        }
+        if ret == 429 || ret == 999 {
+            return .failed("请求过于频繁，请稍后刷新二维码重试")
+        }
+        if ret == 1001 {
+            return .failed("喜马拉雅服务繁忙，请稍后刷新二维码重试")
         }
         if msg.contains("已扫") || msg.contains("确认") || lowerMsg.contains("scanned") {
             return .scanned
         }
         return .waiting
+    }
+
+    static func extractQrPollMetadata(_ root: JSONObject) -> (ret: Int?, msg: String?) {
+        (readInt(root, keys: ["ret"]), nonEmpty(root.string("msg"), root.string("message")))
     }
 
     /// 剥离 `data:image/png;base64,` 前缀并解码二维码图片数据。
@@ -2036,5 +2036,186 @@ struct XimalayaClient: Sendable {
             }
         }
         return nil
+    }
+}
+
+// MARK: - Session-Scoped QR Login Client (Isolated Ephemeral Cookie Container, No Delegate Leak)
+
+/// 喜马拉雅扫码会话级客户端：
+/// - 在单次 `gen -> check` 周期内复用隔离内存 Cookie 容器（仅向 `passport.ximalaya.com` 回传）；
+/// - 使用无自定义 delegate 的 ephemeral `URLSession`，无 delegate 循环引用，且在 `invalidate()` 时强制 `invalidateAndCancel()`；
+/// - 同步处理 `Set-Cookie` 的增删（`parsed.set` 与 `parsed.removed`）；
+/// - 绝不在发请求前按本地 TTL 短路判过期，所有状态均以服务端返回为权威。
+actor XimalayaQrSessionClient {
+    private static let passportHost = "passport.ximalaya.com"
+
+    private let session: URLSession
+    private var cookieStore: [String: String] = [:]
+    private(set) var isInvalidated = false
+
+    init(session: URLSession? = nil) {
+        self.session = session ?? XimalayaClient.makeQrURLSession()
+    }
+
+    func invalidate() {
+        isInvalidated = true
+        cookieStore.removeAll()
+        session.invalidateAndCancel()
+    }
+
+    func currentCookies() -> [String: String] {
+        cookieStore
+    }
+
+    func currentCookieKeys() -> [String] {
+        cookieStore.keys.sorted()
+    }
+
+    func currentCookieHeader(for url: URL) -> String? {
+        guard !isInvalidated,
+              url.host?.lowercased() == Self.passportHost,
+              !cookieStore.isEmpty else {
+            return nil
+        }
+        let header = PlatformCookieUtils.formatCookieHeader(cookieStore)
+        return header.isEmpty ? nil : header
+    }
+
+    func applySetCookieUpdates(_ updates: (set: [String: String], removed: Set<String>)) {
+        guard !isInvalidated else { return }
+        for key in updates.removed {
+            cookieStore.removeValue(forKey: key)
+        }
+        cookieStore = PlatformCookieUtils.mergeCookies(cookieStore, with: updates.set)
+    }
+
+    func createQrSession() async throws -> (session: XimalayaQrSession, httpStatus: Int, setCookieKeys: [String]) {
+        try Task.checkCancellation()
+        guard !isInvalidated else { throw XimalayaError.qrInvalidSession }
+        guard let url = URL(string: XimalayaQrLoginEndpoints.generateURL) else {
+            throw XimalayaError.invalidResponse
+        }
+
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        var headers: [String: String] = [
+            "User-Agent": XimalayaClient.mobileUserAgent,
+            "Referer": "https://passport.ximalaya.com/",
+            "Accept": "application/json, text/plain, */*"
+        ]
+        if let cookieHeader = currentCookieHeader(for: url) {
+            headers["Cookie"] = cookieHeader
+        }
+        request.allHTTPHeaderFields = headers
+
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError {
+            throw urlError
+        } catch {
+            throw XimalayaError.networkError(error.localizedDescription)
+        }
+
+        guard let http = response as? HTTPURLResponse else {
+            throw XimalayaError.networkError("HTTP 异常")
+        }
+        let updates = XimalayaClient.parseSetCookieUpdates(http.allHeaderFields)
+        applySetCookieUpdates(updates)
+        let setKeys = Array(updates.set.keys).sorted()
+
+        guard (200...299).contains(http.statusCode) else {
+            if http.statusCode == 429 {
+                throw XimalayaError.rateLimited(ret: 429)
+            }
+            if http.statusCode == 403 {
+                throw XimalayaError.riskControl
+            }
+            throw XimalayaError.networkError("HTTP \(http.statusCode)")
+        }
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? JSONObject else {
+            throw XimalayaError.invalidResponse
+        }
+        let qrSession = try XimalayaClient.parseQrCreateResponse(root)
+        return (session: qrSession, httpStatus: http.statusCode, setCookieKeys: setKeys)
+    }
+
+    func pollQrSession(
+        _ qrSession: XimalayaQrSession,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) async throws -> XimalayaQrPollResult {
+        try Task.checkCancellation()
+        guard !isInvalidated else { throw XimalayaError.qrInvalidSession }
+        let checkURLStr = "\(XimalayaQrLoginEndpoints.checkBaseURL)/\(encoded(qrSession.qrId))/\(nowMs)"
+        guard let url = URL(string: checkURLStr) else {
+            throw XimalayaError.invalidResponse
+        }
+
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        var headers: [String: String] = [
+            "User-Agent": XimalayaClient.mobileUserAgent,
+            "Referer": "https://passport.ximalaya.com/",
+            "Accept": "application/json, text/plain, */*"
+        ]
+        if let cookieHeader = currentCookieHeader(for: url) {
+            headers["Cookie"] = cookieHeader
+        }
+        request.allHTTPHeaderFields = headers
+
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError {
+            throw urlError
+        } catch {
+            throw XimalayaError.networkError(error.localizedDescription)
+        }
+
+        guard let http = response as? HTTPURLResponse else {
+            throw XimalayaError.networkError("HTTP 异常")
+        }
+        let updates = XimalayaClient.parseSetCookieUpdates(http.allHeaderFields)
+        applySetCookieUpdates(updates)
+        let setKeys = Array(updates.set.keys).sorted()
+
+        if http.statusCode == 403 || http.statusCode == 429 {
+            let status = XimalayaClient.parseQrPollResponse(
+                ["ret": http.statusCode, "msg": "HTTP \(http.statusCode)"],
+                setCookies: cookieStore,
+                sessionToken: qrSession.sessionToken
+            )
+            return XimalayaQrPollResult(
+                status: status,
+                httpStatus: http.statusCode,
+                ret: http.statusCode,
+                msg: "HTTP \(http.statusCode)",
+                setCookieKeys: setKeys,
+                transportError: nil
+            )
+        }
+
+        guard (200...299).contains(http.statusCode) else {
+            throw XimalayaError.networkError("HTTP \(http.statusCode)")
+        }
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? JSONObject else {
+            throw XimalayaError.invalidResponse
+        }
+        let meta = XimalayaClient.extractQrPollMetadata(root)
+        let status = XimalayaClient.parseQrPollResponse(
+            root,
+            setCookies: cookieStore,
+            sessionToken: qrSession.sessionToken
+        )
+        return XimalayaQrPollResult(
+            status: status,
+            httpStatus: http.statusCode,
+            ret: meta.ret,
+            msg: meta.msg,
+            setCookieKeys: setKeys,
+            transportError: nil
+        )
     }
 }

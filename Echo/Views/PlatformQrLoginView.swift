@@ -93,10 +93,11 @@ enum QrPhotoSaver {
     }
 }
 
-/// 通用三平台扫码登录弹层（网易云 / QQ音乐[QQ+微信双通道] / 酷狗）
+/// 通用平台扫码登录弹层（网易云 / QQ音乐[QQ+微信双通道] / 酷狗 / 喜马拉雅）
 @MainActor
 struct PlatformQrLoginSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     let platform: CredentialPlatform
     let onComplete: (String) -> Void
@@ -114,6 +115,9 @@ struct PlatformQrLoginSheet: View {
     @State private var pollTask: Task<Void, Never>?
     @State private var flowGeneration = 0
     @State private var activeXimalayaSessionToken: UUID?
+    @State private var activeXimalayaSession: XimalayaQrSession?
+    @State private var ximalayaQrClient: XimalayaQrSessionClient?
+    @State private var ximalayaLifecycle = XimalayaQrLifecycleState()
     @State private var resumePollAction: (() -> Void)?
     @State private var overwriteConfirmation = DestructiveConfirmationState<CredentialPlatform>()
     @State private var overwriteConfirmed = false
@@ -286,12 +290,26 @@ struct PlatformQrLoginSheet: View {
                 overwriteConfirmed = true
                 startQrFlow()
             }
+            .onChange(of: scenePhase) { _, newPhase in
+                guard platform == .ximalaya else { return }
+                handleXimalayaScenePhaseChange(newPhase)
+            }
             .onDisappear {
                 flowGeneration += 1
-                activeXimalayaSessionToken = nil
+                invalidateXimalayaQrSession()
                 pollTask?.cancel()
                 pollTask = nil
             }
+        }
+    }
+
+    private func invalidateXimalayaQrSession() {
+        activeXimalayaSessionToken = nil
+        activeXimalayaSession = nil
+        ximalayaLifecycle.reset()
+        if let oldClient = ximalayaQrClient {
+            ximalayaQrClient = nil
+            Task { await oldClient.invalidate() }
         }
     }
 
@@ -307,7 +325,7 @@ struct PlatformQrLoginSheet: View {
         }
         flowGeneration += 1
         let gen = flowGeneration
-        activeXimalayaSessionToken = nil
+        invalidateXimalayaQrSession()
         pollTask?.cancel()
         isLoading = true
         isExpired = false
@@ -878,28 +896,131 @@ struct PlatformQrLoginSheet: View {
 
     // MARK: - Ximalaya Flow
 
+    private func handleXimalayaScenePhaseChange(_ phase: ScenePhase) {
+        let event: XimalayaQrSceneEvent
+        switch phase {
+        case .active: event = .active
+        case .inactive: event = .inactive
+        case .background: event = .background
+        @unknown default: event = .inactive
+        }
+        let action = ximalayaLifecycle.handleSceneChange(event)
+        switch action {
+        case .none:
+            break
+        case .pausePolling:
+            // 仅 .background 暂停新轮询，不累计错误，保留二维码与会话。
+            if activeXimalayaSession != nil {
+                pollTask?.cancel()
+                pollTask = nil
+            }
+        case .resumeImmediatePoll:
+            guard let client = ximalayaQrClient,
+                  let session = activeXimalayaSession,
+                  activeXimalayaSessionToken == session.sessionToken,
+                  !isExpired else {
+                return
+            }
+            isNetworkPaused = false
+            resumePollAction = nil
+            subtleHint = nil
+            errorMessage = nil
+            let gen = flowGeneration
+            pollTask?.cancel()
+            pollTask = Task {
+                await pollXimalayaLoop(
+                    client: client,
+                    session: session,
+                    generation: gen,
+                    immediateFirstPoll: true
+                )
+            }
+        }
+    }
+
     private func runXimalayaFlow(generation: Int) async {
-        let client = XimalayaClient()
-        let session: XimalayaQrSession
+        let client = XimalayaQrSessionClient()
+        ximalayaQrClient = client
+
+        let created: (session: XimalayaQrSession, httpStatus: Int, setCookieKeys: [String])
         do {
-            session = try await client.createQrSession()
+            created = try await client.createQrSession()
         } catch {
-            guard !Task.isCancelled, generation == flowGeneration else { return }
+            guard !Task.isCancelled, generation == flowGeneration else {
+                await client.invalidate()
+                return
+            }
             LogStore.shared.log(
-                "[platform=ximalaya][stage=create] \(PlatformQrDiagnostics.technicalSummary(for: error))",
+                XimalayaQrDiagnosticLog.format(
+                    stage: "create",
+                    qrId: nil,
+                    createdAt: nil,
+                    wasBackgrounded: ximalayaLifecycle.wasBackgrounded,
+                    backgroundDuration: ximalayaLifecycle.totalBackgroundDuration,
+                    httpStatus: nil,
+                    ret: nil,
+                    msg: nil,
+                    setCookieKeys: [],
+                    transportError: XimalayaQrDiagnosticLog.transportErrorSummary(for: error),
+                    foregroundPollSeq: 0
+                ),
                 level: .warning,
                 category: "QrLogin"
             )
+            await client.invalidate()
+            if ximalayaQrClient === client { ximalayaQrClient = nil }
             isLoading = false
             statusText = "喜马拉雅扫码：获取二维码失败"
-            errorMessage = error.localizedDescription
+            errorMessage = (error is URLError) ? XimalayaError.networkError(nil).localizedDescription : error.localizedDescription
             return
         }
 
-        guard !Task.isCancelled, generation == flowGeneration else { return }
+        let session = created.session
+        guard !Task.isCancelled, generation == flowGeneration else {
+            await client.invalidate()
+            return
+        }
+
+        LogStore.shared.log(
+            XimalayaQrDiagnosticLog.format(
+                stage: "create",
+                qrId: session.qrId,
+                createdAt: session.createdAt,
+                wasBackgrounded: ximalayaLifecycle.wasBackgrounded,
+                backgroundDuration: ximalayaLifecycle.totalBackgroundDuration,
+                httpStatus: created.httpStatus,
+                ret: 0,
+                msg: "ok",
+                setCookieKeys: created.setCookieKeys,
+                transportError: nil,
+                foregroundPollSeq: 0
+            ),
+            level: .info,
+            category: "QrLogin"
+        )
+
         guard let imageData = XimalayaClient.decodeQrImageData(from: session.imageBase64),
               let image = UIImage(data: imageData) else {
-            LogStore.shared.log("[platform=ximalaya][stage=create] invalid qr png data", level: .warning, category: "QrLogin")
+            LogStore.shared.log(
+                XimalayaQrDiagnosticLog.format(
+                    stage: "create",
+                    qrId: session.qrId,
+                    createdAt: session.createdAt,
+                    wasBackgrounded: ximalayaLifecycle.wasBackgrounded,
+                    backgroundDuration: ximalayaLifecycle.totalBackgroundDuration,
+                    httpStatus: created.httpStatus,
+                    ret: 0,
+                    msg: "invalid_qr_png",
+                    setCookieKeys: created.setCookieKeys,
+                    transportError: nil,
+                    foregroundPollSeq: 0
+                ),
+                level: .warning,
+                category: "QrLogin"
+            )
+            await client.invalidate()
+            if ximalayaQrClient === client { ximalayaQrClient = nil }
+            ximalayaLifecycle.markTerminal()
             isLoading = false
             statusText = "喜马拉雅扫码：获取二维码失败"
             errorMessage = "二维码图片解析失败，请刷新重试"
@@ -908,49 +1029,84 @@ struct PlatformQrLoginSheet: View {
         }
 
         activeXimalayaSessionToken = session.sessionToken
+        activeXimalayaSession = session
         qrImage = image
         isLoading = false
         statusText = "请使用喜马拉雅 App 扫描二维码"
 
-        await pollXimalayaLoop(client: client, session: session, generation: generation)
+        guard !ximalayaLifecycle.isInBackground else { return }
+        await pollXimalayaLoop(
+            client: client,
+            session: session,
+            generation: generation,
+            immediateFirstPoll: false
+        )
     }
 
     private func pollXimalayaLoop(
-        client: XimalayaClient,
+        client: XimalayaQrSessionClient,
         session: XimalayaQrSession,
-        generation: Int
+        generation: Int,
+        immediateFirstPoll: Bool
     ) async {
-        var consecutiveErrors = 0
-        var firstErrorAt: Date?
+        var skipNextDelay = immediateFirstPoll
 
         while !Task.isCancelled, generation == flowGeneration {
-            let delay = Self.pollDelayNanoseconds(consecutiveErrors: consecutiveErrors)
-            try? await Task.sleep(nanoseconds: delay)
-            guard !Task.isCancelled, generation == flowGeneration else { return }
+            if skipNextDelay {
+                skipNextDelay = false
+            } else {
+                let delay = Self.pollDelayNanoseconds(consecutiveErrors: ximalayaLifecycle.consecutiveErrors)
+                try? await Task.sleep(nanoseconds: delay)
+            }
+            guard !Task.isCancelled,
+                  generation == flowGeneration,
+                  !ximalayaLifecycle.isInBackground,
+                  !ximalayaLifecycle.isTerminal else {
+                return
+            }
 
             guard XimalayaQrSessionGuard.canContinuePolling(
                 session: session,
                 activeSessionToken: activeXimalayaSessionToken
             ) else {
-                if session.isExpired() {
-                    statusText = "喜马拉雅扫码：二维码已过期，请刷新"
-                    subtleHint = nil
-                    errorMessage = nil
-                    isNetworkPaused = false
-                    isExpired = true
-                }
                 return
             }
 
+            let fgSeq = ximalayaLifecycle.nextForegroundPollSeq()
             do {
-                let state = try await client.pollQrSession(session)
+                let result = try await client.pollQrSession(session)
                 guard !Task.isCancelled, generation == flowGeneration else { return }
-                consecutiveErrors = 0
-                firstErrorAt = nil
+
+                let logLevel: AppLogLevel
+                switch result.status {
+                case .waiting, .scanned, .success:
+                    logLevel = .info
+                case .expired, .failed:
+                    logLevel = .warning
+                }
+                LogStore.shared.log(
+                    XimalayaQrDiagnosticLog.format(
+                        stage: "poll",
+                        qrId: session.qrId,
+                        createdAt: session.createdAt,
+                        wasBackgrounded: ximalayaLifecycle.wasBackgrounded,
+                        backgroundDuration: ximalayaLifecycle.totalBackgroundDuration,
+                        httpStatus: result.httpStatus,
+                        ret: result.ret,
+                        msg: result.msg,
+                        setCookieKeys: result.setCookieKeys,
+                        transportError: result.transportError,
+                        foregroundPollSeq: fgSeq
+                    ),
+                    level: logLevel,
+                    category: "QrLogin"
+                )
+
+                ximalayaLifecycle.recordPollSuccess()
                 subtleHint = nil
                 isNetworkPaused = false
 
-                switch state {
+                switch result.status {
                 case .waiting:
                     statusText = "请使用喜马拉雅 App 扫描二维码"
                     errorMessage = nil
@@ -958,72 +1114,95 @@ struct PlatformQrLoginSheet: View {
                     statusText = "已扫码，请在喜马拉雅 App 上确认登录"
                     errorMessage = nil
                 case .expired:
-                    statusText = "喜马拉雅扫码：二维码已过期，请刷新"
+                    // 服务端明确返回 32000/32001：停留在明确过期态并提示手动刷新，绝不静默换码。
+                    ximalayaLifecycle.markTerminal()
+                    isLoading = false
+                    isNetworkPaused = false
+                    resumePollAction = nil
                     errorMessage = nil
                     isExpired = true
+                    statusText = "喜马拉雅扫码：二维码已过期，请手动刷新"
+                    if ximalayaLifecycle.wasBackgrounded {
+                        subtleHint = "切回前台后旧二维码已失效，已保存到相册的旧图不可再用，请点击「刷新二维码」重新保存，或使用另一台设备扫码 / Cookie 登录"
+                    } else {
+                        subtleHint = "已保存到相册的旧二维码不可再用，请点击「刷新二维码」重新获取"
+                    }
                     return
                 case .failed(let reason):
-                    LogStore.shared.log("[platform=ximalaya][stage=poll] failed", level: .warning, category: "QrLogin")
-                    statusText = "喜马拉雅扫码：登录失败，请刷新二维码重试"
-                    errorMessage = reason.isEmpty ? nil : reason
+                    ximalayaLifecycle.markTerminal()
+                    isLoading = false
+                    isNetworkPaused = false
+                    resumePollAction = nil
                     isExpired = true
+                    statusText = "喜马拉雅扫码：登录失败，请刷新二维码重试"
+                    subtleHint = "已保存到相册的旧二维码不可再用，请重新获取二维码或改用 Cookie 登录"
+                    errorMessage = reason.isEmpty ? nil : reason
                     return
                 case .success(let cookieHeader, let token):
                     guard XimalayaQrSessionGuard.canCommit(
                         pollSessionToken: token,
-                        activeSessionToken: activeXimalayaSessionToken,
-                        expiresAt: session.expiresAt
+                        activeSessionToken: activeXimalayaSessionToken
                     ) else {
+                        isLoading = false
                         LogStore.shared.log("[platform=ximalaya][stage=poll] session token mismatch ignored", level: .warning, category: "QrLogin")
                         return
                     }
+                    ximalayaLifecycle.markTerminal()
                     statusText = "登录成功，正在保存凭据并获取资料…"
                     await handleXimalayaSuccess(
                         cookieHeader: cookieHeader,
                         sessionToken: token,
-                        expiresAt: session.expiresAt,
                         generation: generation
                     )
                     return
                 }
             } catch {
                 guard !Task.isCancelled, generation == flowGeneration else { return }
-                consecutiveErrors += 1
                 let now = Date()
-                if firstErrorAt == nil { firstErrorAt = now }
                 LogStore.shared.log(
-                    "[platform=ximalaya][stage=poll] attempt=\(consecutiveErrors) \(PlatformQrDiagnostics.technicalSummary(for: error))",
+                    XimalayaQrDiagnosticLog.format(
+                        stage: "poll",
+                        qrId: session.qrId,
+                        createdAt: session.createdAt,
+                        now: now,
+                        wasBackgrounded: ximalayaLifecycle.wasBackgrounded,
+                        backgroundDuration: ximalayaLifecycle.totalBackgroundDuration,
+                        httpStatus: nil,
+                        ret: nil,
+                        msg: nil,
+                        setCookieKeys: [],
+                        transportError: XimalayaQrDiagnosticLog.transportErrorSummary(for: error),
+                        foregroundPollSeq: fgSeq
+                    ),
                     level: .warning,
                     category: "QrLogin"
                 )
-                let streakExceeded = consecutiveErrors >= Self.maxConsecutiveErrors
-                    || now.timeIntervalSince(firstErrorAt ?? now) >= Self.maxErrorStreakSeconds
+                // 切后台期间不累计错误，直接停止当前轮询等待回到前台恢复。
+                guard ximalayaLifecycle.recordPollError(at: now) else { return }
+                let streakExceeded = ximalayaLifecycle.consecutiveErrors >= Self.maxConsecutiveErrors
+                    || now.timeIntervalSince(ximalayaLifecycle.firstErrorAt ?? now) >= Self.maxErrorStreakSeconds
                 if streakExceeded {
-                    if session.isExpired(at: now) {
-                        statusText = "喜马拉雅扫码：二维码已过期，请刷新"
-                        subtleHint = nil
-                        isExpired = true
-                    } else {
-                        statusText = "喜马拉雅扫码：网络不稳定，暂时无法获取登录状态"
-                        subtleHint = "若已在手机上确认登录，可点击「继续等待」重试"
-                        errorMessage = nil
-                        isNetworkPaused = true
-                        resumePollAction = {
-                            isNetworkPaused = false
-                            subtleHint = "喜马拉雅扫码：网络不稳定，正在重试"
-                            pollTask?.cancel()
-                            pollTask = Task {
-                                await pollXimalayaLoop(
-                                    client: client,
-                                    session: session,
-                                    generation: generation
-                                )
-                            }
+                    statusText = "喜马拉雅扫码：网络不稳定，暂时无法获取登录状态"
+                    subtleHint = "若已在手机上确认登录，可点击「继续等待」立即重试"
+                    errorMessage = nil
+                    isNetworkPaused = true
+                    resumePollAction = {
+                        ximalayaLifecycle.clearErrors()
+                        isNetworkPaused = false
+                        subtleHint = "喜马拉雅扫码：正在重新检查登录状态…"
+                        pollTask?.cancel()
+                        pollTask = Task {
+                            await pollXimalayaLoop(
+                                client: client,
+                                session: session,
+                                generation: generation,
+                                immediateFirstPoll: true
+                            )
                         }
                     }
                     return
                 }
-                if consecutiveErrors >= 2 {
+                if ximalayaLifecycle.consecutiveErrors >= 2 {
                     subtleHint = "喜马拉雅扫码：网络不稳定，正在重试"
                 }
             }
@@ -1033,7 +1212,6 @@ struct PlatformQrLoginSheet: View {
     private func handleXimalayaSuccess(
         cookieHeader: String,
         sessionToken: UUID,
-        expiresAt: Date,
         generation: Int
     ) async {
         isLoading = true
@@ -1041,9 +1219,9 @@ struct PlatformQrLoginSheet: View {
               generation == flowGeneration,
               XimalayaQrSessionGuard.canCommit(
                   pollSessionToken: sessionToken,
-                  activeSessionToken: activeXimalayaSessionToken,
-                  expiresAt: expiresAt
+                  activeSessionToken: activeXimalayaSessionToken
               ) else {
+            isLoading = false
             return
         }
         guard !cookieHeader.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -1060,18 +1238,29 @@ struct PlatformQrLoginSheet: View {
             return
         }
         PlatformProfileStorage.clear(for: .ximalaya)
+        if let client = ximalayaQrClient {
+            ximalayaQrClient = nil
+            await client.invalidate()
+        }
 
         do {
             let profile = try await XimalayaClient().getCurrentUser(cookie: cookieHeader)
-            guard !Task.isCancelled, generation == flowGeneration else { return }
+            guard !Task.isCancelled, generation == flowGeneration else {
+                isLoading = false
+                return
+            }
             PlatformProfileStorage.save(profile.asPlatformProfile, for: .ximalaya)
             let displayNick = profile.nickname.isEmpty ? "已登录" : profile.nickname
             let vipSuffix = profile.isVip ? " · VIP" : ""
             onComplete("已登录喜马拉雅（\(displayNick)\(vipSuffix)），凭据已保存至 Keychain。")
         } catch {
-            guard !Task.isCancelled, generation == flowGeneration else { return }
+            guard !Task.isCancelled, generation == flowGeneration else {
+                isLoading = false
+                return
+            }
             onComplete("已保存喜马拉雅凭据，资料同步失败：\(error.localizedDescription)")
         }
+        isLoading = false
         guard !Task.isCancelled, generation == flowGeneration else { return }
         dismiss()
     }

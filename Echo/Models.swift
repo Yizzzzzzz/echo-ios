@@ -110,6 +110,24 @@ struct Song: Identifiable, Codable, Equatable, Hashable {
         let stripped = String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
         return stripped.isEmpty ? title : stripped
     }
+
+    /// 剥离喜马拉雅长文本 `raw["intro"]`，避免批量导入本地歌单时导致 `library.json` 膨胀。
+    func strippingXimalayaIntro() -> Song {
+        guard platform == .ximalaya, raw["intro"] != nil else { return self }
+        var cleanedRaw = raw
+        cleanedRaw.removeValue(forKey: "intro")
+        return Song(
+            platform: platform,
+            platformId: platformId,
+            title: title,
+            artist: artist,
+            album: album,
+            coverURL: coverURL,
+            duration: duration,
+            raw: cleanedRaw,
+            artistId: artistId
+        )
+    }
 }
 
 enum PlaybackSourceKind: String, Codable, Hashable, Sendable {

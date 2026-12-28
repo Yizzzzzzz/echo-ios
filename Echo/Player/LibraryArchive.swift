@@ -128,6 +128,43 @@ struct RecentPlay: Codable, Equatable {
     }
 }
 
+struct FavoriteXimalayaAlbum: Identifiable, Codable, Equatable, Hashable, Sendable {
+    let albumId: String
+    var title: String
+    var coverURL: URL?
+    var anchorName: String
+    var trackCount: Int
+    var addedAt: Date
+
+    var id: String { albumId }
+
+    init(
+        albumId: String,
+        title: String,
+        coverURL: URL? = nil,
+        anchorName: String = "",
+        trackCount: Int = 0,
+        addedAt: Date = Date()
+    ) {
+        self.albumId = albumId.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.coverURL = coverURL
+        self.anchorName = anchorName.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.trackCount = max(0, trackCount)
+        self.addedAt = addedAt
+    }
+
+    var asAlbumSummary: XimalayaAlbumSummary {
+        XimalayaAlbumSummary(
+            id: albumId,
+            title: title,
+            coverURL: coverURL,
+            trackCount: trackCount,
+            anchorName: anchorName
+        )
+    }
+}
+
 struct LibraryArchive: Codable, Equatable {
     static let version = 1
     var schemaVersion = LibraryArchive.version
@@ -138,6 +175,7 @@ struct LibraryArchive: Codable, Equatable {
     var recents: [RecentPlay] = []
     var photos: [String: Data] = [:]
     var coverUrlMappings: [String: String]? = nil
+    var favoriteXimalayaAlbums: [FavoriteXimalayaAlbum]? = nil
 
     enum ImportError: LocalizedError {
         case version, invalid
@@ -206,6 +244,32 @@ struct LibraryArchive: Codable, Equatable {
                 mergedMappings[k] = v
             }
             result.coverUrlMappings = mergedMappings
+        }
+        if let incomingAlbums = incoming.favoriteXimalayaAlbums {
+            var mergedAlbums = result.favoriteXimalayaAlbums ?? []
+            var indexById = Dictionary(mergedAlbums.enumerated().map { ($0.element.albumId.trimmingCharacters(in: .whitespacesAndNewlines), $0.offset) }, uniquingKeysWith: { first, _ in first })
+            for rawAlbum in incomingAlbums {
+                let cleanId = rawAlbum.albumId.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleanTitle = rawAlbum.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleanId.isEmpty, !cleanTitle.isEmpty else { throw ImportError.invalid }
+                let normalized = FavoriteXimalayaAlbum(
+                    albumId: cleanId,
+                    title: cleanTitle,
+                    coverURL: rawAlbum.coverURL,
+                    anchorName: rawAlbum.anchorName,
+                    trackCount: rawAlbum.trackCount,
+                    addedAt: rawAlbum.addedAt
+                )
+                if let existingIdx = indexById[cleanId] {
+                    if normalized.addedAt > mergedAlbums[existingIdx].addedAt {
+                        mergedAlbums[existingIdx] = normalized
+                    }
+                } else {
+                    indexById[cleanId] = mergedAlbums.count
+                    mergedAlbums.append(normalized)
+                }
+            }
+            result.favoriteXimalayaAlbums = mergedAlbums
         }
         return result
     }

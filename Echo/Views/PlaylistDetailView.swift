@@ -104,6 +104,7 @@ struct PlaylistDetailView: View {
     @State private var destructiveConfirmation = DestructiveConfirmationState<DestructiveTarget>()
     @State private var history = false
     @State private var cover = false
+    @State private var ximalayaAlbumSeed: Song?
 
     init(playlistId: UUID) {
         self.source = .playlist(playlistId)
@@ -285,6 +286,9 @@ struct PlaylistDetailView: View {
         .sheet(isPresented: $cover) {
             if let playlist { CoverPicker(list: playlist) }
         }
+        .sheet(item: $ximalayaAlbumSeed) { seed in
+            XimalayaAlbumView(seed: seed, isPresentedAsSheet: true)
+        }
     }
 
     private func songsList(songs: [Song], includeHeader: Bool) -> some View {
@@ -367,7 +371,14 @@ struct PlaylistDetailView: View {
                 Text(item.artist).font(.caption).foregroundStyle(.secondary)
             }.lineLimit(1)
         } else {
-            SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions.playback(song, player: player, selection: playSelection)) {
+            let rowActions: SongRowActions = {
+                var actions = SongRowActions.playback(song, player: player, selection: playSelection)
+                if song.platform == .ximalaya {
+                    actions.onViewAlbum = { ximalayaAlbumSeed = song }
+                }
+                return actions
+            }()
+            SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: rowActions) {
                 playSelection(player, song: song, in: songs)
             }
         }

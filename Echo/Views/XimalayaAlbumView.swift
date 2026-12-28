@@ -9,15 +9,22 @@ struct XimalayaAlbumView: View {
     private let seedSong: Song?
     private let isPresentedAsSheet: Bool
 
+    @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var theme: ThemeManager
     @Environment(\.playSelection) private var playSelection
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var resumeStore = XimalayaResumePositionStore.shared
 
+    private enum ImportDestination {
+        case localPlaylist
+        case liked
+    }
+
     @State private var resolvedAlbumId: String = ""
     @State private var albumInfo: XimalayaAlbumSummary?
     @State private var tracks: [Song] = []
+    @State private var firstLoadedPage = 1
     @State private var currentPage = 0
     @State private var totalCount: Int?
     @State private var hasMore = false
@@ -25,6 +32,7 @@ struct XimalayaAlbumView: View {
     @State private var isLoading = true
     @State private var isLoadingMore = false
     @State private var isJumping = false
+    @State private var isResumingCrossPage = false
     @State private var introExpanded = false
     @State private var errorMessage: String?
     @State private var showJumpPrompt = false
@@ -33,6 +41,16 @@ struct XimalayaAlbumView: View {
     @State private var highlightedTrackId: String?
     @State private var pendingScrollTrackId: String?
     @State private var copiedLinkNotice = false
+    @State private var showLargeAlbumChoice = false
+    @State private var pendingImportDestination: ImportDestination = .localPlaylist
+    @State private var importTask: Task<Void, Never>?
+    @State private var isCollectingImport = false
+    @State private var importProgressLoaded = 0
+    @State private var importProgressTotal: Int?
+    @State private var collectedTracksForPicker: [Song] = []
+    @State private var showPlaylistPicker = false
+    @State private var newPlaylistName = ""
+    @State private var toastMessage = ""
 
     private let pageSize = 30
 
@@ -116,18 +134,34 @@ struct XimalayaAlbumView: View {
         )
     }
 
-    /// 查找本专辑中最近一次有续播进度的声音，供「续播」按钮使用。
-    private var lastResumedTrack: Song? {
-        var best: (song: Song, updatedAt: Date)?
-        for track in tracks {
-            if let entry = resumeStore.entry(for: track.platformId),
-               XimalayaResumePolicy.usableResumePosition(saved: entry.position, duration: track.duration ?? entry.duration) != nil {
-                if best == nil || entry.updatedAt > best!.updatedAt {
-                    best = (track, entry.updatedAt)
-                }
-            }
-        }
-        return best?.song
+    private var isAlbumFavorited: Bool {
+        library.isFavoriteXimalayaAlbum(effectiveAlbumId)
+    }
+
+    private var favoriteAlbumSnapshot: FavoriteXimalayaAlbum {
+        FavoriteXimalayaAlbum(
+            albumId: effectiveAlbumId,
+            title: effectiveAlbumTitle,
+            coverURL: effectiveCoverURL,
+            anchorName: effectiveAnchorName,
+            trackCount: effectiveTotalCount
+        )
+    }
+
+    private var albumMetadataEnrichment: XimalayaAlbumMetadataEnrichment {
+        XimalayaAlbumMetadataEnrichment(
+            albumId: effectiveAlbumId,
+            albumTitle: effectiveAlbumTitle,
+            anchorName: effectiveAnchorName,
+            anchorUid: effectiveAnchorUid,
+            coverURL: effectiveCoverURL,
+            albumIsPaid: effectiveIsPaid
+        )
+    }
+
+    /// 查找本专辑中最近一次有续播进度的声音（支持跨页未加载分集），供「继续收听」按钮使用。
+    private var lastResumedCandidate: XimalayaAlbumResumeCandidate? {
+        resumeStore.latestResumableTrack(forAlbumId: effectiveAlbumId, loadedTracks: tracks)
     }
 
     var body: some View {
@@ -185,7 +219,7 @@ struct XimalayaAlbumView: View {
                             .echoRowBackground()
                     } else {
                         ForEach(Array(tracks.enumerated()), id: \.element.id) { index, song in
-                            trackRow(song: song, fallbackIndex: index + 1)
+                            trackRow(song: song, listIndex: index)
                                 .id(song.id)
                                 .echoRowBackground()
                         }
@@ -211,10 +245,19 @@ struct XimalayaAlbumView: View {
                     HStack {
                         Text(effectiveTotalCount > 0 ? "节目列表（共 \(effectiveTotalCount) 集）" : "节目列表")
                         Spacer()
-                        Text(isAscending ? "正序" : "倒序")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        Button {
+                            Task { await toggleSortOrder() }
+                        } label: {
+                            Label(isAscending ? "正序" : "倒序", systemImage: "arrow.up.arrow.down")
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(theme.accentColor)
+                        .disabled(isLoading || isJumping)
                     }
+                    .textCase(nil)
                 }
             }
             .listStyle(.insetGrouped)
@@ -222,8 +265,44 @@ struct XimalayaAlbumView: View {
             .navigationTitle(effectiveAlbumTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if !effectiveAlbumId.isEmpty {
+                        Button {
+                            toggleFavoriteAlbum()
+                        } label: {
+                            Image(systemName: isAlbumFavorited ? "bookmark.fill" : "bookmark")
+                                .foregroundStyle(isAlbumFavorited ? theme.accentColor : .primary)
+                        }
+                        .accessibilityLabel(isAlbumFavorited ? "取消收藏专辑" : "收藏专辑")
+                    }
+
                     Menu {
+                        if !effectiveAlbumId.isEmpty {
+                            Button {
+                                toggleFavoriteAlbum()
+                            } label: {
+                                Label(
+                                    isAlbumFavorited ? "取消收藏专辑" : "收藏专辑",
+                                    systemImage: isAlbumFavorited ? "bookmark.slash" : "bookmark"
+                                )
+                            }
+                        }
+                        Button {
+                            beginImportFlow(destination: .localPlaylist)
+                        } label: {
+                            Label("添加到本地歌单", systemImage: "text.badge.plus")
+                        }
+                        .disabled(isLoading || (effectiveAlbumId.isEmpty && tracks.isEmpty) || isCollectingImport)
+
+                        Button {
+                            beginImportFlow(destination: .liked)
+                        } label: {
+                            Label("添加到我喜欢", systemImage: "heart")
+                        }
+                        .disabled(isLoading || (effectiveAlbumId.isEmpty && tracks.isEmpty) || isCollectingImport)
+
+                        Divider()
+
                         ShareLink(item: sharePayload) {
                             Label("分享专辑", systemImage: "square.and.arrow.up")
                         }
@@ -236,10 +315,71 @@ struct XimalayaAlbumView: View {
                             }
                         }
                     } label: {
-                        Image(systemName: "square.and.arrow.up")
+                        Image(systemName: "ellipsis.circle")
                     }
-                    .accessibilityLabel("分享专辑")
+                    .accessibilityLabel("专辑更多操作")
                 }
+            }
+            .overlay(alignment: .bottom) {
+                VStack(spacing: 8) {
+                    if isCollectingImport {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text(importProgressText)
+                                .font(.subheadline)
+                                .lineLimit(2)
+                            Spacer(minLength: 4)
+                            Button("取消") {
+                                importTask?.cancel()
+                            }
+                            .font(.subheadline.weight(.semibold))
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .padding(.horizontal, 16)
+                    } else if !toastMessage.isEmpty {
+                        Text(toastMessage)
+                            .font(.subheadline)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .padding(.horizontal, 16)
+                            .allowsHitTesting(false)
+                            .task(id: toastMessage) {
+                                try? await Task.sleep(for: .seconds(3))
+                                if !Task.isCancelled { toastMessage = "" }
+                            }
+                    }
+                }
+                .padding(.bottom, 12)
+            }
+            .confirmationDialog(
+                "专辑共 \(effectiveTotalCount) 集，请选择导入范围",
+                isPresented: $showLargeAlbumChoice,
+                titleVisibility: .visible
+            ) {
+                if !tracks.isEmpty {
+                    Button("仅导入当前已加载的 \(tracks.count) 集") {
+                        finishImportWithLoadedTracks(destination: pendingImportDestination)
+                    }
+                }
+                Button("分批拉取最多 \(XimalayaImportStrategy.maxBatchImportCap) 集") {
+                    startPaginatedImport(
+                        destination: pendingImportDestination,
+                        maxCount: XimalayaImportStrategy.maxBatchImportCap
+                    )
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("为避免连续分页请求触发喜马拉雅频控，超长专辑建议仅导入已加载分集或限额分批拉取。")
+            }
+            .sheet(isPresented: $showPlaylistPicker, onDismiss: { collectedTracksForPicker = [] }) {
+                importPlaylistPickerSheet
+            }
+            .onDisappear {
+                importTask?.cancel()
+                importTask = nil
             }
             .onChange(of: pendingScrollTrackId) { _, targetId in
                 guard let targetId else { return }
@@ -365,33 +505,28 @@ struct XimalayaAlbumView: View {
 
             HStack(spacing: 10) {
                 Button {
-                    if let resumeTrack = lastResumedTrack {
-                        playSelection(player, song: resumeTrack, in: tracks)
+                    if let candidate = lastResumedCandidate {
+                        if let loadedSong = candidate.loadedSong {
+                            playSelection(player, song: loadedSong, in: tracks)
+                        } else {
+                            Task { await resumeCrossPageTrack(candidate) }
+                        }
                     } else if let first = tracks.first {
                         playSelection(player, song: first, in: tracks)
                     }
                 } label: {
-                    Label(lastResumedTrack != nil ? "继续收听" : "播放全部", systemImage: "play.fill")
+                    Label(lastResumedCandidate != nil ? "继续收听" : "播放全部", systemImage: "play.fill")
                         .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .minimumScaleFactor(0.85)
                         .foregroundStyle(theme.onAccentColor)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
                         .background(theme.accentColor, in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .disabled(tracks.isEmpty)
-
-                Button {
-                    Task { await toggleSortOrder() }
-                } label: {
-                    Label(isAscending ? "正序" : "倒序", systemImage: "arrow.up.arrow.down")
-                        .font(.subheadline.weight(.medium))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(Color(.tertiarySystemFill), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .disabled(isLoading || isJumping)
+                .disabled((tracks.isEmpty && lastResumedCandidate == nil) || isResumingCrossPage)
 
                 Button {
                     jumpEpisodeInput = ""
@@ -399,6 +534,9 @@ struct XimalayaAlbumView: View {
                 } label: {
                     Label("跳集", systemImage: "arrow.right.to.line")
                         .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .minimumScaleFactor(0.85)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
                         .background(Color(.tertiarySystemFill), in: Capsule())
@@ -413,11 +551,18 @@ struct XimalayaAlbumView: View {
 
     // MARK: - Track Row
 
-    private func trackRow(song: Song, fallbackIndex: Int) -> some View {
+    private func trackRow(song: Song, listIndex: Int) -> some View {
         let isCurrent = player.currentSong?.id == song.id
         let isHighlighted = highlightedTrackId == song.id
         let badge = XimalayaPaidBadge.badge(for: song)
-        let orderLabel = song.raw["orderNo"] ?? song.raw["index"] ?? "\(fallbackIndex)"
+        let orderLabel = XimalayaEpisodeJumpPlanner.displayEpisodeLabel(
+            for: song,
+            indexInList: listIndex,
+            firstLoadedPage: firstLoadedPage,
+            pageSize: pageSize,
+            totalCount: effectiveTotalCount > 0 ? effectiveTotalCount : nil,
+            ascending: isAscending
+        )
         let resumeEntry = resumeStore.entry(for: song.platformId)
         let resumePos = resumeEntry.flatMap {
             XimalayaResumePolicy.usableResumePosition(saved: $0.position, duration: song.duration ?? $0.duration)
@@ -529,7 +674,8 @@ struct XimalayaAlbumView: View {
             do {
                 let page = try await client.albumTracks(seedTrackId: seed.platformId, cookie: cookie)
                 tracks = enrichingAlbumPaidFlag(page.tracks)
-                currentPage = page.pageNum
+                firstLoadedPage = max(1, page.pageNum)
+                currentPage = max(1, page.pageNum)
                 hasMore = page.hasMore
                 totalCount = page.totalCount
             } catch {
@@ -554,13 +700,78 @@ struct XimalayaAlbumView: View {
         do {
             let page = try await tracksTask
             tracks = enrichingAlbumPaidFlag(page.tracks)
-            currentPage = page.pageNum
+            firstLoadedPage = max(1, page.pageNum)
+            currentPage = max(1, page.pageNum)
             totalCount = page.totalCount ?? albumInfo?.trackCount
             hasMore = page.hasMore
         } catch {
             errorMessage = error.localizedDescription
         }
         isLoading = false
+    }
+
+    private func resumeCrossPageTrack(_ candidate: XimalayaAlbumResumeCandidate) async {
+        guard !isResumingCrossPage else { return }
+        isResumingCrossPage = true
+        defer { isResumingCrossPage = false }
+
+        let cookie = PlatformCredentialStore.shared.loadCredentialIfEnabled(for: .ximalaya)
+        let entry = candidate.entry
+        var resumedSong: Song?
+
+        if let info = try? await XimalayaClient().trackInfo(trackId: candidate.trackId, cookie: cookie) {
+            var raw: [String: String] = [
+                "trackId": candidate.trackId,
+                "albumId": info.albumId ?? entry.albumId ?? effectiveAlbumId,
+                "anchorId": info.anchorUid ?? entry.artistId ?? effectiveAnchorUid ?? "",
+                "isPaid": info.isPaid ? "true" : "false",
+                "isVipFree": info.isVipFree ? "true" : "false",
+                "paidStatus": "known"
+            ]
+            if effectiveIsPaid || info.albumIsPaid {
+                raw["albumIsPaid"] = "true"
+            }
+            let title = info.title.isEmpty ? (entry.trackTitle ?? "声音 \(candidate.trackId)") : info.title
+            let artist = info.anchorName ?? entry.artistName ?? effectiveAnchorName
+            let albumTitle = info.albumTitle ?? entry.albumTitle ?? effectiveAlbumTitle
+            if !albumTitle.isEmpty { raw["albumName"] = albumTitle }
+            resumedSong = Song(
+                platform: .ximalaya,
+                platformId: candidate.trackId,
+                title: title,
+                artist: artist,
+                album: albumTitle.isEmpty ? nil : albumTitle,
+                coverURL: info.coverURL ?? entry.coverURL ?? effectiveCoverURL,
+                duration: info.duration ?? entry.duration,
+                raw: raw,
+                artistId: info.anchorUid ?? entry.artistId ?? effectiveAnchorUid
+            )
+        } else {
+            // 离线或详情接口暂时不可用时，使用本机保存的最小曲目元数据直接续播。
+            let resolvedAlbumId = entry.albumId ?? effectiveAlbumId
+            var raw: [String: String] = [
+                "trackId": candidate.trackId,
+                "albumId": resolvedAlbumId,
+                "anchorId": entry.artistId ?? effectiveAnchorUid ?? ""
+            ]
+            let albumTitle = entry.albumTitle ?? effectiveAlbumTitle
+            if !albumTitle.isEmpty { raw["albumName"] = albumTitle }
+            resumedSong = Song(
+                platform: .ximalaya,
+                platformId: candidate.trackId,
+                title: entry.trackTitle ?? "声音 \(candidate.trackId)",
+                artist: entry.artistName ?? effectiveAnchorName,
+                album: albumTitle.isEmpty ? nil : albumTitle,
+                coverURL: entry.coverURL ?? effectiveCoverURL,
+                duration: entry.duration,
+                raw: raw,
+                artistId: entry.artistId ?? effectiveAnchorUid
+            )
+        }
+
+        if let song = resumedSong {
+            playSelection(player, song: song, in: [song])
+        }
     }
 
     private func loadMore() async {
@@ -593,12 +804,16 @@ struct XimalayaAlbumView: View {
         let previousTracks = tracks
         isAscending = nextAscending
         guard !effectiveAlbumId.isEmpty else {
-            tracks.reverse()
+            tracks = previousTracks.reversed()
+            firstLoadedPage = 1
+            currentPage = 1
+            hasMore = false
             return
         }
         isLoading = true
         errorMessage = nil
         let cookie = PlatformCredentialStore.shared.loadCredentialIfEnabled(for: .ximalaya)
+        let fetchResult: Result<XimalayaAlbumTracksPage, Error>
         do {
             let page = try await XimalayaClient().albumTracks(
                 albumId: effectiveAlbumId,
@@ -607,22 +822,29 @@ struct XimalayaAlbumView: View {
                 ascending: nextAscending,
                 cookie: cookie
             )
-            let fetched = enrichingAlbumPaidFlag(page.tracks)
-            // 若接口忽略排序参数导致首尾顺序未变化，则在本地反转当前已加载列表以保持语义准确。
-            if !previousTracks.isEmpty,
-               fetched.count > 1,
-               fetched.first?.id == previousTracks.first?.id,
-               fetched.last?.id == previousTracks.last?.id {
-                tracks = previousTracks.reversed()
-            } else {
-                tracks = fetched
-                currentPage = page.pageNum
-                if let total = page.totalCount { totalCount = total }
-                hasMore = page.hasMore
-            }
+            let enrichedPage = XimalayaAlbumTracksPage(
+                tracks: enrichingAlbumPaidFlag(page.tracks),
+                pageNum: page.pageNum,
+                pageSize: page.pageSize,
+                hasMore: page.hasMore,
+                totalCount: page.totalCount,
+                maxPageId: page.maxPageId
+            )
+            fetchResult = .success(enrichedPage)
         } catch {
-            tracks = previousTracks.reversed()
+            fetchResult = .failure(error)
         }
+
+        let resolved = XimalayaAlbumSortResolver.resolve(
+            previousTracks: previousTracks,
+            previousTotalCount: totalCount,
+            fetchedPage: fetchResult
+        )
+        tracks = resolved.tracks
+        firstLoadedPage = resolved.firstLoadedPage
+        currentPage = resolved.currentPage
+        hasMore = resolved.hasMore
+        totalCount = resolved.totalCount
         isLoading = false
     }
 
@@ -651,8 +873,8 @@ struct XimalayaAlbumView: View {
 
         let cookie = PlatformCredentialStore.shared.loadCredentialIfEnabled(for: .ximalaya)
         do {
-            // 若目标页仅领先当前页不多（<= 4 页），顺序补齐页码以保持列表连续；否则直接定位加载目标页。
-            if plan.targetPage > currentPage && plan.targetPage - currentPage <= 4 {
+            // 若目标页仅领先当前页不多（<= 4 页）且起点连续，顺序补齐页码以保持列表连续；否则直接定位加载目标页。
+            if plan.targetPage >= firstLoadedPage && plan.targetPage > currentPage && plan.targetPage - currentPage <= 4 {
                 for p in (currentPage + 1)...plan.targetPage {
                     let page = try await XimalayaClient().albumTracks(
                         albumId: effectiveAlbumId,
@@ -677,6 +899,7 @@ struct XimalayaAlbumView: View {
                     cookie: cookie
                 )
                 tracks = enrichingAlbumPaidFlag(page.tracks)
+                firstLoadedPage = plan.targetPage
                 currentPage = plan.targetPage
                 if let total = page.totalCount { totalCount = total }
                 hasMore = page.hasMore
@@ -684,8 +907,13 @@ struct XimalayaAlbumView: View {
 
             if let matched = matchEpisode(episode, in: tracks) {
                 highlightAndScroll(to: matched.id)
-            } else if tracks.indices.contains(plan.indexInPage) {
-                highlightAndScroll(to: tracks[plan.indexInPage].id)
+            } else if let targetIndex = XimalayaEpisodeJumpPlanner.targetIndexInLoadedTracks(
+                plan: plan,
+                firstLoadedPage: firstLoadedPage,
+                pageSize: pageSize,
+                loadedCount: tracks.count
+            ) {
+                highlightAndScroll(to: tracks[targetIndex].id)
             } else if let first = tracks.first {
                 highlightAndScroll(to: first.id)
             } else {
@@ -715,23 +943,187 @@ struct XimalayaAlbumView: View {
         }
     }
 
-    /// 付费专辑中的曲目补充 `albumIsPaid` 以便「免费集」徽标准确显示。
-    private func enrichingAlbumPaidFlag(_ list: [Song]) -> [Song] {
-        guard effectiveIsPaid else { return list }
-        return list.map { song in
-            var raw = song.raw
-            raw["albumIsPaid"] = "true"
-            return Song(
-                platform: song.platform,
-                platformId: song.platformId,
-                title: song.title,
-                artist: song.artist,
-                album: song.album ?? albumInfo?.title,
-                coverURL: song.coverURL ?? effectiveCoverURL,
-                duration: song.duration,
-                raw: raw,
-                artistId: song.artistId ?? effectiveAnchorUid
-            )
+    // MARK: - Favorite Album & Local Playlist Import
+
+    private var importProgressText: String {
+        if let total = importProgressTotal, total > 0 {
+            return "正在拉取分集（\(importProgressLoaded) / \(total)）…"
         }
+        return "正在拉取分集（已加载 \(importProgressLoaded) 集）…"
+    }
+
+    private func toggleFavoriteAlbum() {
+        guard !effectiveAlbumId.isEmpty else { return }
+        let nowFavorited = library.toggleFavoriteXimalayaAlbum(favoriteAlbumSnapshot)
+        toastMessage = nowFavorited ? "已收藏专辑（可在「我的 → 收藏 → 歌单」直达）" : "已取消收藏专辑"
+    }
+
+    private func beginImportFlow(destination: ImportDestination) {
+        guard !isLoading, !isCollectingImport else { return }
+        toastMessage = ""
+        if effectiveAlbumId.isEmpty {
+            finishImportWithLoadedTracks(destination: destination)
+            return
+        }
+        switch XimalayaImportStrategy.decide(totalCount: effectiveTotalCount, loadedCount: tracks.count) {
+        case .fetchAll(let limit):
+            startPaginatedImport(destination: destination, maxCount: limit)
+        case .promptChoice:
+            pendingImportDestination = destination
+            showLargeAlbumChoice = true
+        }
+    }
+
+    private func finishImportWithLoadedTracks(destination: ImportDestination) {
+        let enrichment = albumMetadataEnrichment
+        let prepared = XimalayaDeduplicator.appendUniqueSongs(
+            existing: [],
+            incoming: tracks.map { enrichment.enrich($0) }
+        )
+        guard !prepared.isEmpty else {
+            toastMessage = "当前暂无可导入的声音"
+            return
+        }
+        deliverCollectedTracks(prepared, destination: destination, truncatedByCap: false)
+    }
+
+    private func startPaginatedImport(destination: ImportDestination, maxCount: Int) {
+        let albumId = effectiveAlbumId
+        guard !albumId.isEmpty else {
+            finishImportWithLoadedTracks(destination: destination)
+            return
+        }
+        let enrichment = albumMetadataEnrichment
+        let expected = effectiveTotalCount > 0 ? effectiveTotalCount : nil
+        let cookie = PlatformCredentialStore.shared.loadCredentialIfEnabled(for: .ximalaya)
+
+        importTask?.cancel()
+        isCollectingImport = true
+        importProgressLoaded = 0
+        importProgressTotal = expected.map { min($0, maxCount) }
+
+        importTask = Task {
+            defer {
+                isCollectingImport = false
+                importTask = nil
+            }
+            do {
+                let result = try await XimalayaAlbumTrackCollector.collect(
+                    maxCount: maxCount,
+                    pageSize: XimalayaImportStrategy.pageSize,
+                    throttleNanoseconds: XimalayaImportStrategy.throttleNanoseconds,
+                    metadata: enrichment,
+                    expectedTotal: expected,
+                    onProgress: { loaded, total in
+                        await MainActor.run {
+                            importProgressLoaded = loaded
+                            if let total { importProgressTotal = total }
+                        }
+                    },
+                    fetchPage: { page, size in
+                        try await XimalayaClient().albumTracks(
+                            albumId: albumId,
+                            page: page,
+                            pageSize: size,
+                            ascending: true,
+                            cookie: cookie
+                        )
+                    }
+                )
+                guard !Task.isCancelled else { return }
+                guard !result.tracks.isEmpty else {
+                    toastMessage = "专辑内暂无可添加的声音"
+                    return
+                }
+                deliverCollectedTracks(result.tracks, destination: destination, truncatedByCap: result.truncatedByCap)
+            } catch is CancellationError {
+                toastMessage = "已取消拉取专辑分集"
+            } catch {
+                toastMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func deliverCollectedTracks(
+        _ tracksToAdd: [Song],
+        destination: ImportDestination,
+        truncatedByCap: Bool
+    ) {
+        switch destination {
+        case .liked:
+            do {
+                let count = try library.addSongs(tracksToAdd, to: .liked)
+                let capNote = truncatedByCap ? "（已按上限截断至 \(tracksToAdd.count) 集）" : ""
+                toastMessage = count == 0 ? "所选声音已全部在「我喜欢」中" : "已添加 \(count) 集到「我喜欢」\(capNote)"
+            } catch {
+                toastMessage = error.localizedDescription
+            }
+        case .localPlaylist:
+            collectedTracksForPicker = tracksToAdd
+            newPlaylistName = effectiveAlbumTitle
+            showPlaylistPicker = true
+        }
+    }
+
+    private var importPlaylistPickerSheet: some View {
+        NavigationStack {
+            List {
+                Section("新建本地歌单") {
+                    TextField("歌单名称", text: $newPlaylistName)
+                    Button("创建并添加 \(collectedTracksForPicker.count) 集") {
+                        let trimmed = newPlaylistName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        commitImportToLocalPlaylist(
+                            target: .create(name: trimmed, source: nil),
+                            targetName: trimmed,
+                            coverURL: effectiveCoverURL
+                        )
+                    }
+                    .disabled(newPlaylistName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                Section("添加到已有歌单") {
+                    Button("我喜欢") {
+                        commitImportToLocalPlaylist(target: .liked, targetName: "我喜欢", coverURL: nil)
+                    }
+                    ForEach(library.playlists) { list in
+                        Button("\(list.name)（\(list.songs.count) 首）") {
+                            commitImportToLocalPlaylist(target: .playlist(list.id), targetName: list.name, coverURL: nil)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("导入 \(collectedTracksForPicker.count) 集声音")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { showPlaylistPicker = false }
+                }
+            }
+        }
+    }
+
+    private func commitImportToLocalPlaylist(
+        target: LibraryStore.BatchTarget,
+        targetName: String,
+        coverURL: URL?
+    ) {
+        let items = collectedTracksForPicker
+        showPlaylistPicker = false
+        do {
+            let count = try library.addSongs(items, to: target, coverURL: coverURL)
+            if case .create = target {
+                toastMessage = "已创建「\(targetName)」，导入 \(count) 集声音"
+            } else {
+                toastMessage = count == 0 ? "所选声音已全部存在于「\(targetName)」" : "已导入 \(count) 集声音到「\(targetName)」"
+            }
+        } catch {
+            toastMessage = error.localizedDescription
+        }
+    }
+
+    /// 补齐专辑元数据（albumId/albumTitle/anchor/cover/albumIsPaid）并剥离长文本 intro。
+    private func enrichingAlbumPaidFlag(_ list: [Song]) -> [Song] {
+        let enrichment = albumMetadataEnrichment
+        return list.map { enrichment.enrich($0) }
     }
 }

@@ -144,7 +144,7 @@ struct SongRowView: View {
             Button("播放（保留队列）") { actions.onPlay() }
             Button("下一首播放") { actions.onPlayNext() }
             if !display.artist.isEmpty {
-                Button("查看歌手") { viewingArtist = true }
+                Button(song.platform == .ximalaya ? "查看主播" : "查看歌手") { viewingArtist = true }
             }
             if let onViewAlbum = actions.onViewAlbum {
                 Button("查看专辑曲目") { onViewAlbum() }
@@ -397,6 +397,11 @@ struct TrackEditor: View {
     private let searchClient = SearchClient()
     private let lyricsClient = LyricsClient()
 
+    /// 喜马拉雅有声内容禁用跨平台在线重配，避免音乐搜索结果污染标题、封面或生成孤儿歌词覆盖。
+    nonisolated static func supportsOnlineRematch(for platform: Platform) -> Bool {
+        platform != .ximalaya
+    }
+
     private var hasAnyOverride: Bool {
         library.overrides[song.id] != nil
             || CoverUrlMappingStore.shared.url(for: song.id) != nil
@@ -407,58 +412,70 @@ struct TrackEditor: View {
         NavigationStack {
             Form {
                 Section("元数据（仅覆盖本地展示）") {
-                    TextField("歌曲名", text: $title)
-                    TextField("歌手", text: $artist)
+                    TextField(song.platform == .ximalaya ? "声音标题" : "歌曲名", text: $title)
+                    TextField(song.platform == .ximalaya ? "主播" : "歌手", text: $artist)
                     TextField("专辑", text: $album)
                 }
 
-                Section {
-                    Button {
-                        Task { await searchRematchCandidates() }
-                    } label: {
-                        HStack {
-                            Label("在线重配候选", systemImage: "sparkle.magnifyingglass")
-                            Spacer()
-                            if isSearchingRematch || isApplyingRematch {
-                                ProgressView()
-                            }
-                        }
-                    }
-                    .disabled(isSearchingRematch || isApplyingRematch || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                    if let rematchStatus {
-                        Text(rematchStatus)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    ForEach(rematchCandidates) { candidate in
+                if Self.supportsOnlineRematch(for: song.platform) {
+                    Section {
                         Button {
-                            Task { await applyRematchCandidate(candidate) }
+                            Task { await searchRematchCandidates() }
                         } label: {
-                            HStack(spacing: 10) {
-                                SongArtworkView(url: candidate.coverURL, size: 40, cornerRadius: 6)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(candidate.title)
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                    Text([candidate.artist, candidate.album ?? "", candidate.platform.displayName]
-                                        .filter { !$0.isEmpty }
-                                        .joined(separator: " · "))
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
+                            HStack {
+                                Label("在线重配候选", systemImage: "sparkle.magnifyingglass")
+                                Spacer()
+                                if isSearchingRematch || isApplyingRematch {
+                                    ProgressView()
                                 }
-                                Spacer(minLength: 0)
                             }
                         }
-                        .disabled(isApplyingRematch)
+                        .disabled(isSearchingRematch || isApplyingRematch || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                        if let rematchStatus {
+                            Text(rematchStatus)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        ForEach(rematchCandidates) { candidate in
+                            Button {
+                                Task { await applyRematchCandidate(candidate) }
+                            } label: {
+                                HStack(spacing: 10) {
+                                    SongArtworkView(url: candidate.coverURL, size: 40, cornerRadius: 6)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(candidate.title)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Text([candidate.artist, candidate.album ?? "", candidate.platform.displayName]
+                                            .filter { !$0.isEmpty }
+                                            .joined(separator: " · "))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                            }
+                            .disabled(isApplyingRematch)
+                        }
+                    } header: {
+                        Text("在线重配")
+                    } footer: {
+                        Text("使用当前歌曲名与歌手搜索在线候选，选中后应用其元数据、封面与歌词覆盖。")
                     }
-                } header: {
-                    Text("在线重配")
-                } footer: {
-                    Text("使用当前歌曲名与歌手搜索在线候选，选中后应用其元数据、封面与歌词覆盖。")
+                } else {
+                    Section {
+                        Label("喜马拉雅有声内容已禁用在线重配", systemImage: "nosign")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    } header: {
+                        Text("在线重配")
+                    } footer: {
+                        Text("为避免跨平台音乐匹配覆写声音标题、封面或生成无效歌词覆盖，喜马拉雅条目仅支持手动编辑本地展示信息。")
+                    }
                 }
 
                 if hasAnyOverride {
@@ -507,6 +524,7 @@ struct TrackEditor: View {
     }
 
     private func searchRematchCandidates() async {
+        guard Self.supportsOnlineRematch(for: song.platform) else { return }
         let keyword = [title, artist]
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -536,6 +554,7 @@ struct TrackEditor: View {
     }
 
     private func applyRematchCandidate(_ candidate: Song) async {
+        guard Self.supportsOnlineRematch(for: song.platform) else { return }
         rematchGeneration += 1
         let generation = rematchGeneration
         isApplyingRematch = true
