@@ -492,7 +492,11 @@ enum PrefetchRetryRunner {
             guard !Task.isCancelled, await isCurrent() else { return .cancelled }
 
             let outcome = await downloadAndValidate(compactAudio, .compact)
-            if outcome == .cancelled || Task.isCancelled || !(await isCurrent()) {
+            if outcome == .cancelled || Task.isCancelled {
+                return .cancelled
+            }
+            let stillCurrentAfterDownload = await isCurrent()
+            if !stillCurrentAfterDownload {
                 return .cancelled
             }
             if !outcome.shouldTriggerFullRaceRetry {
@@ -507,7 +511,11 @@ enum PrefetchRetryRunner {
                 await onCompactFailed("compact_download", outcome.failureSummary)
             }
         } catch {
-            if isCancellationOrStale(error) || Task.isCancelled || !(await isCurrent()) {
+            if isCancellationOrStale(error) || Task.isCancelled {
+                return .cancelled
+            }
+            let stillCurrentAfterCompactError = await isCurrent()
+            if !stillCurrentAfterCompactError {
                 return .cancelled
             }
             if let onCompactFailed {
@@ -522,12 +530,20 @@ enum PrefetchRetryRunner {
                 let fullAudio = try await fullRaceResolve(excludedAttempts)
                 guard !Task.isCancelled, await isCurrent() else { return .cancelled }
                 let outcome = await downloadAndValidate(fullAudio, .fullRaceRetry)
-                if outcome == .cancelled || Task.isCancelled || !(await isCurrent()) {
+                if outcome == .cancelled || Task.isCancelled {
+                    return .cancelled
+                }
+                let stillCurrentAfterRetryDownload = await isCurrent()
+                if !stillCurrentAfterRetryDownload {
                     return .cancelled
                 }
                 return .completed(audio: fullAudio, pass: .fullRaceRetry, outcome: outcome)
             } catch {
-                if isCancellationOrStale(error) || Task.isCancelled || !(await isCurrent()) {
+                if isCancellationOrStale(error) || Task.isCancelled {
+                    return .cancelled
+                }
+                let stillCurrentAfterRetryError = await isCurrent()
+                if !stillCurrentAfterRetryError {
                     return .cancelled
                 }
                 lastError = error
