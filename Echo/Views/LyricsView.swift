@@ -602,7 +602,19 @@ struct LyricsView: View {
         let displayTitle = display?.title ?? ""
         let displayArtist = display?.artist ?? ""
         let isXimalaya = song?.platform == .ximalaya
-        let state = PlayerMoreOptionsState(
+        let state = lyricsMoreOptionsState(
+            song: song, isXimalaya: isXimalaya,
+            displayTitle: displayTitle, displayArtist: displayArtist
+        )
+        let actions = lyricsMoreOptionsActions(song: song, isXimalaya: isXimalaya)
+        return PlayerMoreOptionsMenuLeaf(state: state, actions: actions)
+            .equatable()
+    }
+
+    private func lyricsMoreOptionsState(
+        song: Song?, isXimalaya: Bool, displayTitle: String, displayArtist: String
+    ) -> PlayerMoreOptionsState {
+        return PlayerMoreOptionsState(
             songID: song?.id,
             isFavorite: song.map { library.isFavorite($0) } ?? false,
             isDisliked: song.map { library.isDisliked($0) } ?? false,
@@ -621,12 +633,21 @@ struct LyricsView: View {
             buttonSize: 36,
             accessibilityLabel: "更多选项"
         )
-        let actions = PlayerMoreOptionsActions(
-            onToggleFavorite: song.map { s in { library.toggleFavorite(s) } },
-            onToggleDislike: song.map { s in { library.toggleDislike(s) } },
-            onShowArtist: song.flatMap { s in onShowArtist.map { handler in { handler(s) } } },
-            onEditSong: song.flatMap { s in onEditSong.map { handler in { handler(s) } } },
-            onAddToPlaylist: song.map { s in { openAddToPlaylist(for: s) } },
+    }
+
+    private func lyricsMoreOptionsActions(song: Song?, isXimalaya: Bool) -> PlayerMoreOptionsActions {
+        let toggleFavoriteAction: (() -> Void)? = song.map { s in { library.toggleFavorite(s) } }
+        let toggleDislikeAction: (() -> Void)? = song.map { s in { library.toggleDislike(s) } }
+        let showArtistAction: (() -> Void)? = song.flatMap { s in onShowArtist.map { handler in { handler(s) } } }
+        let editSongAction: (() -> Void)? = song.flatMap { s in onEditSong.map { handler in { handler(s) } } }
+        let addToPlaylistAction: (() -> Void)? = song.map { s in { openAddToPlaylist(for: s) } }
+        let showSongWikiAction: (() -> Void)? = isXimalaya ? nil : song.flatMap { s in onShowSongWiki.map { handler in { handler(s) } } }
+        return PlayerMoreOptionsActions(
+            onToggleFavorite: toggleFavoriteAction,
+            onToggleDislike: toggleDislikeAction,
+            onShowArtist: showArtistAction,
+            onEditSong: editSongAction,
+            onAddToPlaylist: addToPlaylistAction,
             onExportDownloaded: isXimalaya ? nil : { exportingAudioFile = ExportedAudioFileItem(url: $0) },
             onSelectDisplayMode: isXimalaya ? nil : { displayModeRaw = $0.rawValue },
             onSelectLyricSource: isXimalaya ? nil : { source in
@@ -661,10 +682,8 @@ struct LyricsView: View {
             onShowQuality: onShowQuality,
             onShowArtwork: onShowArtwork,
             onImmersive: onImmersive,
-            onShowSongWiki: isXimalaya ? nil : song.flatMap { s in onShowSongWiki.map { handler in { handler(s) } } }
+            onShowSongWiki: showSongWikiAction
         )
-        return PlayerMoreOptionsMenuLeaf(state: state, actions: actions)
-            .equatable()
     }
 
     // MARK: - Static Transcript View (喜马拉雅静态文稿，不假装同步滚动)

@@ -1476,14 +1476,29 @@ struct FullPlayerView: View {
     ) -> some View {
         let isXimalaya = boundSong.platform == .ximalaya
         let display = library.displaySong(boundSong)
-        let menuState = PlayerMoreOptionsState(
+        let menuState = moreOptionsState(
+            boundSong: boundSong, isFavorite: isFavorite, landscape: landscape, button: button,
+            isXimalaya: isXimalaya, displayTitle: display.title, displayArtist: display.artist
+        )
+        let menuActions = moreOptionsActions(
+            boundSong: boundSong, isXimalaya: isXimalaya, landscape: landscape
+        )
+        PlayerMoreOptionsMenuLeaf(state: menuState, actions: menuActions)
+            .equatable()
+    }
+
+    private func moreOptionsState(
+        boundSong: Song, isFavorite: Bool, landscape: Bool, button: CGFloat,
+        isXimalaya: Bool, displayTitle: String, displayArtist: String
+    ) -> PlayerMoreOptionsState {
+        return PlayerMoreOptionsState(
             songID: boundSong.id,
             isFavorite: isFavorite,
             isDisliked: library.isDisliked(boundSong),
             hasPlaylists: !library.playlists.isEmpty,
             downloadedURL: isXimalaya ? nil : player.downloadedFileURL(for: boundSong.id),
-            displayTitle: display.title,
-            displayArtist: display.artist,
+            displayTitle: displayTitle,
+            displayArtist: displayArtist,
             publicURL: SongShareHelper.publicURL(for: boundSong),
             isShowingLyrics: PlayerMoreOptionsState.showsLyricsInMenu(
                 landscape: landscape, portraitShowingLyrics: isShowingLyrics
@@ -1495,7 +1510,12 @@ struct FullPlayerView: View {
             buttonSize: button,
             accessibilityLabel: "更多选项"
         )
-        let menuActions = PlayerMoreOptionsActions(
+    }
+
+    private func moreOptionsActions(
+        boundSong: Song, isXimalaya: Bool, landscape: Bool
+    ) -> PlayerMoreOptionsActions {
+        return PlayerMoreOptionsActions(
             onToggleFavorite: { library.toggleFavorite(boundSong) },
             onToggleDislike: { library.toggleDislike(boundSong) },
             onShowArtist: { artistDetailSong = boundSong },
@@ -1533,8 +1553,6 @@ struct FullPlayerView: View {
             },
             onShowSongWiki: isXimalaya ? nil : { songWikiTarget = boundSong }
         )
-        PlayerMoreOptionsMenuLeaf(state: menuState, actions: menuActions)
-            .equatable()
     }
 
     @ViewBuilder
