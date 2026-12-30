@@ -264,6 +264,10 @@ struct SearchView: View {
                 .frame(maxWidth: .infinity, minHeight: geometry.size.height, alignment: .top)
                 .background { blankTapTarget }
             }
+            .playingSongLocator(
+                in: !submittedQuery.isEmpty && (selectedCategory == .song || selectedCategory == .video) ? results : [],
+                currentID: player.currentSong?.id
+            )
             .scrollDismissesKeyboard(.immediately)
             .sheet(item: $ximalayaAlbumSeed) { seed in
                 XimalayaAlbumView(seed: seed, isPresentedAsSheet: true)
@@ -323,12 +327,15 @@ struct SearchView: View {
             case .song, .video:
                 if !results.isEmpty {
                     VStack(spacing: 0) {
-                        ForEach(Array(results.enumerated()), id: \.element.id) { index, song in
+                        ForEach(songRows(results)) { entry in
+                            let index = entry.id.index
+                            let song = entry.item
                             SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: searchRowActions(for: song)) {
                                 playSelection(player, song: song, in: results)
                             }
                             .padding(.horizontal, 14)
                             .padding(.vertical, 10)
+                            .id(entry.id)
                             if index + 1 < results.count {
                                 Divider().padding(.leading, 74)
                             }

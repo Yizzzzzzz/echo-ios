@@ -163,8 +163,8 @@ struct PlayStatsView: View {
         let allEvents = eventStore.events
         let allTotalPlays = PlayStatsAggregator.totalPlays(events: allEvents, legacyPlayCounts: library.playCounts)
         let eventCount = allEvents.count
-        let estimatedMinutes = Int((allEvents.reduce(0.0) { $0 + max(0, $1.estimatedDuration) } / 60.0).rounded())
-        let actualMinutes = Int((eventStore.totalActualListeningSeconds / 60.0).rounded())
+        let estimatedMinutes = PlayStatsAggregator.roundedMinutes(allEvents.reduce(0.0) { $0 + max(0, $1.estimatedDuration) })
+        let actualMinutes = PlayStatsAggregator.roundedMinutes(eventStore.totalActualListeningSeconds)
         if eventStore.totalActualListeningSeconds > 0 && actualMinutes > 0 {
             return "将删除 \(allTotalPlays) 次播放记录（\(eventCount) 条详细记录，估算收听 \(estimatedMinutes) 分钟，实测收听 \(actualMinutes) 分钟）。"
         }
@@ -413,7 +413,7 @@ struct PlayStatsView: View {
             }
             if dateRange == .all && eventStore.totalActualListeningSeconds >= 60 {
                 LabeledContent("实测累计播放时长") {
-                    Text("\(Int((eventStore.totalActualListeningSeconds / 60).rounded())) 分钟")
+                    Text("\(PlayStatsAggregator.roundedMinutes(eventStore.totalActualListeningSeconds)) 分钟")
                 }
             } else {
                 LabeledContent("估算累计时长") {
@@ -516,10 +516,10 @@ struct PlayStatsView: View {
 
     private static func formatEstimatedDuration(_ seconds: TimeInterval) -> String {
         let clamped = max(0, seconds)
-        let totalSeconds = Int(clamped.rounded())
+        let totalSeconds = Int(exactly: clamped.rounded()) ?? 0
         if totalSeconds == 0 { return "0 分钟" }
         if totalSeconds < 60 { return "\(totalSeconds) 秒" }
-        let minutes = Int((clamped / 60.0).rounded())
+        let minutes = PlayStatsAggregator.roundedMinutes(clamped)
         if minutes >= 60 {
             let hours = minutes / 60
             let remMinutes = minutes % 60

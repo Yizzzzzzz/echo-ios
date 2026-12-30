@@ -306,8 +306,10 @@ struct PlaylistDetailView: View {
                     Text(query.isEmpty ? (isFavorites ? "暂无喜欢的歌曲" : "歌单内暂无歌曲") : "没有匹配的歌曲")
                         .foregroundStyle(.secondary)
                 }
-                ForEach(songs) { song in
+                ForEach(songRows(songs)) { entry in
+                    let song = entry.item
                     row(song, songs: songs)
+                        .id(entry.id)
                         .tag(song.id)
                         .moveDisabled(!canMove)
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
@@ -333,6 +335,7 @@ struct PlaylistDetailView: View {
                 }
             }
         }
+        .playingSongLocator(in: songs, currentID: player.currentSong?.id)
         .listStyle(.insetGrouped)
     }
 

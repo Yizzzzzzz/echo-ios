@@ -906,15 +906,14 @@ enum XimalayaResumePolicy {
     }
 
     static func formatTime(_ seconds: TimeInterval) -> String {
-        guard seconds.isFinite, seconds >= 0 else { return "00:00" }
-        let total = Int(seconds)
+        guard seconds >= 0, let total = Int(exactly: seconds.rounded(.down)) else { return "00:00" }
         let h = total / 3600
         let m = (total % 3600) / 60
         let s = total % 60
         if h > 0 {
-            return String(format: "%d:%02d:%02d", h, m, s)
+            return String(format: "%ld:%02ld:%02ld", h, m, s)
         }
-        return String(format: "%02d:%02d", m, s)
+        return String(format: "%02ld:%02ld", m, s)
     }
 }
 

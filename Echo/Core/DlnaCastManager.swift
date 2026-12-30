@@ -30,8 +30,8 @@ enum DlnaSoap {
 
     /// "H:MM:SS" as UPnP REL_TIME / duration expects.
     static func formatTime(_ seconds: TimeInterval) -> String {
-        let total = seconds.isFinite ? max(0, Int(seconds.rounded())) : 0
-        return String(format: "%d:%02d:%02d", total / 3600, (total % 3600) / 60, total % 60)
+        let total = max(0, Int(exactly: seconds.rounded()) ?? 0)
+        return String(format: "%ld:%02ld:%02ld", total / 3600, (total % 3600) / 60, total % 60)
     }
 
     /// Parses "H:MM:SS" / "MM:SS" (fraction allowed). "NOT_IMPLEMENTED" -> nil.

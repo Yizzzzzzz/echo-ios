@@ -10,9 +10,98 @@ struct AudioSourcesView: View {
     @State private var deleting: LxScript?
     @State private var inspecting: LxScript?
     @State private var confirmingRestore = false
-    @State private var showingAllPresent = false
+    @State private var restoreNotice: String?
+    @State private var selecting = false
+    @State private var selected = Set<UUID>()
+    @State private var confirmingDelete = false
+
+    private var scriptIDs: Set<UUID> { Set(store.scripts.map(\.id)) }
 
     var body: some View {
+        Group {
+            if selecting { selectionList } else { sourceList }
+        }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button(selecting ? "完成" : "编辑") {
+                    selected.removeAll()
+                    selecting.toggle()
+                }.disabled(store.scripts.isEmpty && !selecting)
+            }
+        }
+        .onChange(of: scriptIDs) { _, ids in
+            selected.formIntersection(ids)
+            if selected.isEmpty { confirmingDelete = false }
+            if ids.isEmpty { selecting = false }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("自定义音源").navigationBarTitleDisplayMode(.inline)
+        .sheet(item: $mode) { SourceImportSheet(mode: $0) }
+        .sheet(item: $inspecting) { ScriptDetailSheet(script: $0) }
+        .alert("删除自定义音源", isPresented: Binding(
+            get: { deleting != nil }, set: { if !$0 { deleting = nil } }
+        ), presenting: deleting) { source in
+            Button("取消", role: .cancel) {}
+            Button("删除", role: .destructive) { store.delete(id: source.id) }
+        } message: { source in
+            if LxDefaultSources.isDefaultURL(source.sourceURL) {
+                Text("确定要删除「\(source.name)」吗？删除后不会自动添加，可通过“恢复默认音源”重新下载。")
+            } else {
+                Text("确定要删除「\(source.name)」吗？删除后将无法恢复，需要重新导入。")
+            }
+        }
+        .alert(restoreNotice ?? "", isPresented: Binding(
+            get: { restoreNotice != nil }, set: { if !$0 { restoreNotice = nil } }
+        )) {
+            Button("好", role: .cancel) {}
+        }
+    }
+
+    private var selectionList: some View {
+        List {
+            Section {
+                HStack {
+                    Button(selected == scriptIDs ? "取消全选" : "全选") {
+                        selected = selected == scriptIDs ? [] : scriptIDs
+                    }
+                    Spacer()
+                    Button("删除（\(selected.count)）", role: .destructive) {
+                        confirmingDelete = true
+                    }
+                    .disabled(selected.isEmpty)
+                    .confirmationDialog("删除选中的 \(selected.count) 个音源？",
+                                        isPresented: $confirmingDelete, titleVisibility: .visible) {
+                        Button("删除 \(selected.count) 个音源", role: .destructive) {
+                            store.delete(ids: selected)
+                            selected.removeAll()
+                            selecting = false
+                        }
+                        Button("取消", role: .cancel) {}
+                    } message: {
+                        Text("默认音源可通过“恢复默认音源”重新下载，非默认音源删除后无法恢复，需要重新导入。")
+                    }
+                }.buttonStyle(.borderless)
+            }
+            Section {
+                ForEach(store.scripts) { script in
+                    Button {
+                        if !selected.insert(script.id).inserted { selected.remove(script.id) }
+                    } label: {
+                        HStack {
+                            Image(systemName: selected.contains(script.id) ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(theme.accentColor)
+                            Text(script.name)
+                            Spacer()
+                        }.contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityValue(selected.contains(script.id) ? "已选中" : "未选中")
+                }
+            }
+        }
+    }
+
+    private var sourceList: some View {
         List {
             defaultSourceStatus
             Section {
@@ -28,22 +117,13 @@ struct AudioSourcesView: View {
                     .disabled(probeCoordinator.isProbing || store.scripts.isEmpty)
                 }.buttonStyle(.echoBorderlessCapsule)
                 if !store.scripts.isEmpty {
-                    Button("恢复默认音源") {
-                        if LxDefaultSources.missingDefaultSourcesForRestore(existingScripts: store.scripts).isEmpty {
-                            showingAllPresent = true
-                        } else {
-                            confirmingRestore = true
-                        }
-                    }
+                    Button("恢复默认音源") { confirmingRestore = true }
                     .disabled(store.defaultSeedState.isSeeding)
                     .confirmationDialog("恢复默认音源", isPresented: $confirmingRestore, titleVisibility: .visible) {
                         Button("恢复默认音源") { restoreDefaults() }
                         Button("取消", role: .cancel) {}
                     } message: {
                         Text("仅补充缺失的默认音源，跳过同名音源，不会覆盖或删除现有音源。")
-                    }
-                    .alert("所有默认音源均已存在", isPresented: $showingAllPresent) {
-                        Button("好", role: .cancel) {}
                     }
                 }
                 VStack(alignment: .leading, spacing: 4) {
@@ -102,22 +182,6 @@ struct AudioSourcesView: View {
                 }
             }
         }
-        .listStyle(.insetGrouped)
-        .navigationTitle("自定义音源").navigationBarTitleDisplayMode(.inline)
-        .sheet(item: $mode) { SourceImportSheet(mode: $0) }
-        .sheet(item: $inspecting) { ScriptDetailSheet(script: $0) }
-        .alert("删除自定义音源", isPresented: Binding(
-            get: { deleting != nil }, set: { if !$0 { deleting = nil } }
-        ), presenting: deleting) { source in
-            Button("取消", role: .cancel) {}
-            Button("删除", role: .destructive) { store.delete(id: source.id) }
-        } message: { source in
-            if LxDefaultSources.isDefaultURL(source.sourceURL) {
-                Text("确定要删除「\(source.name)」吗？删除后不会自动添加，可通过“恢复默认音源”重新下载。")
-            } else {
-                Text("确定要删除「\(source.name)」吗？删除后将无法恢复，需要重新导入。")
-            }
-        }
     }
 
     @ViewBuilder
@@ -127,8 +191,12 @@ struct AudioSourcesView: View {
             EmptyView()
         case .seeding(let completed, let total):
             Section {
-                ProgressView(value: Double(completed), total: Double(total)) {
-                    Text("正在加载默认音源（\(completed)/\(total)）…")
+                if total == 0 {
+                    ProgressView("正在获取默认音源目录…")
+                } else {
+                    ProgressView(value: Double(completed), total: Double(total)) {
+                        Text("正在加载默认音源（\(completed)/\(total)）…")
+                    }
                 }
             }
         case .failed(let failed, let reason):
@@ -164,6 +232,7 @@ struct AudioSourcesView: View {
         Task {
             let wasEmpty = store.scripts.isEmpty
             await store.restoreDefaultSources()
+            restoreNotice = store.restoreNotice
             // An initial probe can reorder scripts. Keep an existing list untouched on restore.
             if wasEmpty { await probeCoordinator.probeOnStartupIfNeeded() }
         }

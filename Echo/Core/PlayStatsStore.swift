@@ -116,6 +116,10 @@ struct ListeningReport: Equatable, Sendable {
 }
 
 enum PlayStatsAggregator {
+    static func roundedMinutes(_ seconds: TimeInterval) -> Int {
+        Int(exactly: (max(0, seconds) / 60).rounded()) ?? 0
+    }
+
     /// 合并 PlayEvent 与历史 playCounts，避免重复计数：对每首歌取 max(事件数, 历史计数)。
     static func mergedSongCounts(events: [PlayEvent], legacyPlayCounts: [String: Int]) -> [String: Int] {
         var eventCounts: [String: Int] = [:]
@@ -373,7 +377,7 @@ enum PlayStatsAggregator {
             favoriteArtistCount: artists.first?.count ?? 0,
             peakHour: peakHour,
             streakDays: streak,
-            totalEstimatedMinutes: Int((totalSeconds / 60.0).rounded()),
+            totalEstimatedMinutes: roundedMinutes(totalSeconds),
             trackingSince: trackingSince
         )
     }
@@ -409,7 +413,7 @@ enum PlayStatsAggregator {
         let hours = hourlyDistribution(events: filtered, calendar: calendar)
         let peak = hours.max(by: { $0.count < $1.count })
         let peakHour = (peak?.count ?? 0) > 0 ? peak?.hour : nil
-        let estimatedMinutes = Int((filtered.reduce(0.0) { $0 + max(0, $1.estimatedDuration) } / 60.0).rounded())
+        let estimatedMinutes = roundedMinutes(filtered.reduce(0.0) { $0 + max(0, $1.estimatedDuration) })
 
         let topSongsList = topSongs(events: filtered, legacyPlayCounts: [:], knownSongs: knownSongs, limit: 5)
         let topArtistsList = topArtists(events: filtered, legacyPlayCounts: [:], knownSongs: knownSongs, limit: 5)
@@ -453,7 +457,7 @@ final class PlayEventStore: ObservableObject {
     }
 
     func record(song: Song, at date: Date = Date()) {
-        let duration = song.duration.flatMap { $0 > 0 ? $0 : nil } ?? 180
+        let duration = song.duration.flatMap { $0 > 0 && Int(exactly: $0.rounded()) != nil ? $0 : nil } ?? 180
         let event = PlayEvent(
             songId: song.id,
             title: song.title,

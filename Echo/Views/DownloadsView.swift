@@ -71,7 +71,8 @@ struct DownloadsView: View {
                         .foregroundStyle(.secondary)
                 }
                 let songs = filteredDownloaded.map(\.song)
-                ForEach(filteredDownloaded) { item in
+                ForEach(songRows(filteredDownloaded, id: \.song.id)) { entry in
+                    let item = entry.item
                     if isSelecting {
                         Button {
                             toggleSelection(item.id)
@@ -109,6 +110,7 @@ struct DownloadsView: View {
                 }
             }
         }
+        .playingSongLocator(in: filteredDownloaded.map(\.song), currentID: player.currentSong?.id)
         .listStyle(.insetGrouped)
         .searchable(text: $query, prompt: "搜索已下载的歌曲")
         .navigationTitle("下载管理")

@@ -204,7 +204,12 @@ enum LxScriptBatchImporter {
         if mime.contains("json") || body.hasPrefix("{") || isJSONLiteral {
             throw DefaultError.invalid("返回了 JSON 数据")
         }
-        guard body.contains("lx"), body.contains("inited") || body.contains("EVENT_NAMES") else {
+        // 兼容全局别名、IIFE 传参和野花、野草的转义属性名，仍要求 LX 初始化标记。
+        let lx = #"(?:lx|\\u006[cC]\\u0078)"#
+        let hasLX = body.range(of: #"(?<!\w)\#(lx)\s*[.\[]|(?:[=(]|\b(?:window|globalThis|self|global)\s*\.)\s*\#(lx)\b"#,
+                               options: .regularExpression) != nil ||
+            body.range(of: #"\[\s*(['"])(?:\#(lx)|\\x6[cC]\\x78)\1\s*\]"#, options: .regularExpression) != nil
+        guard hasLX, body.contains("inited") || body.contains("EVENT_NAMES") else {
             throw DefaultError.invalid("脚本缺少 LX 初始化协议")
         }
     }
@@ -302,6 +307,7 @@ final class LxScriptStore: ObservableObject {
     private static let key = "echo.lx.scripts.v1"
     private static let manualOffKey = "echo.lx.scripts.manualOff.v1"
     private static let migratedManualOffKey = "echo.lx.scripts.manualOff.migrated.v1"
+    private static let catalogKey = "echo.lx.defaults.catalog.v1"
     private static let handledDefaultsKey = "echo.lx.defaults.handled.v1"
     private static let deletedDefaultsKey = "echo.lx.defaults.deleted.v1"
     private static let migratedDefaultsKey = "echo.lx.defaults.migrated.v2"
@@ -328,11 +334,19 @@ final class LxScriptStore: ObservableObject {
     private(set) var persistCount: Int = 0
     private let userDefaults: UserDefaults
     private let fetcher: LxScriptBatchImporter.DefaultFetcher
+    private let catalogFetcher: LxDefaultSources.CatalogFetcher
+    private var catalog: [LxDefaultSource]
+    private(set) var restoreNotice: String?
     private let domainHealth = LxDefaultDomainHealth()
     private var manualOff: Set<UUID>
     private var deletedDefaultSlugs: Set<String>
     private var skippedDefaultSlugs: Set<String> = []
-    private var activeBootstrapTask: Task<Void, Never>?
+    private struct Bootstrap {
+        let trigger: SeedTrigger
+        let task: Task<Void, Never>
+        var deletedAtRequest: Set<String>
+    }
+    private var activeBootstrap: Bootstrap?
     private let now: () -> TimeInterval
     private var autoRetryCount = 0
     private var lastAutoAttempt: TimeInterval = 0
@@ -340,11 +354,15 @@ final class LxScriptStore: ObservableObject {
 
     init(
         userDefaults: UserDefaults = .standard,
+        catalogFetcher: @escaping LxDefaultSources.CatalogFetcher = LxDefaultSources.fetchCatalog,
         fetcher: @escaping LxScriptBatchImporter.DefaultFetcher = LxScriptBatchImporter.fetchDefault,
         now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.userDefaults = userDefaults
         self.fetcher = fetcher
+        self.catalogFetcher = catalogFetcher
+        let cached = LxDefaultSources.catalog(slugs: userDefaults.stringArray(forKey: Self.catalogKey) ?? [])
+        catalog = cached.isEmpty ? LxDefaultSources.fallback : cached
         self.now = now
         var loaded: [LxScript] = []
         var decodeFailed = false
@@ -492,7 +510,7 @@ final class LxScriptStore: ObservableObject {
 
     private var pendingDefaults: [LxDefaultSource] {
         LxDefaultSources.pendingDefaultSources(
-            deletedSlugs: deletedDefaultSlugs, skippedSlugs: skippedDefaultSlugs, existingScripts: scripts
+            defaults: catalog, deletedSlugs: deletedDefaultSlugs, skippedSlugs: skippedDefaultSlugs, existingScripts: scripts
         )
     }
 
@@ -506,7 +524,7 @@ final class LxScriptStore: ObservableObject {
     // Coalesce recovery events in the app, then recheck any early failures of a slow round.
     // A single delayed retry keeps an edge received during cooldown (e.g. cellular permission).
     func waitForAutomaticRetry() async -> Bool {
-        await activeBootstrapTask?.value
+        await activeBootstrap?.task.value
         // 冷却时钟为 systemUptime（休眠暂停），Task.sleep 时钟不同；
         // 循环等到冷却真正归零，避免提前唤醒后被 ensure 的 ==0 校验静默吞掉。
         while !Task.isCancelled, hasPendingDefaultSources {
@@ -518,43 +536,68 @@ final class LxScriptStore: ObservableObject {
     }
 
     func ensureDefaultSources(trigger: SeedTrigger = .startup) async {
-        if let activeBootstrapTask {
-            await activeBootstrapTask.value
+        let restoring = trigger == .restore
+        let previous = activeBootstrap?.task
+        if let previous, !restoring || activeBootstrap?.trigger == .restore {
+            await previous.value
             return
         }
-        let pending = pendingDefaults
-        guard !pending.isEmpty else { return }
-        if trigger != .manualRetry && trigger != .restore {
+        if trigger != .manualRetry && !restoring {
             guard automaticRetryDelay == 0 else { return }
             lastAutoAttempt = now()
             autoRetryCount += 1
         }
-        defaultSeedState = .seeding(completed: 0, total: pending.count)
+        var deletedAtRequest = Set<String>()
+        if restoring {
+            restoreNotice = nil
+            // 只撤销点击恢复时已经缺失的删除记录。
+            deletedAtRequest = deletedDefaultSlugs.subtracting(scripts.compactMap { LxDefaultSources.slug(forURL: $0.sourceURL) })
+        }
         let task = Task(priority: .utility) { @MainActor in
-            defer { self.activeBootstrapTask = nil }
+            // 排队的恢复轮立即接管入口。前一轮退出时不能清掉它，其他调用也会等到恢复完成。
+            defer {
+                if self.activeBootstrap?.trigger == trigger { self.activeBootstrap = nil }
+            }
+            await previous?.value
+            self.defaultSeedState = .seeding(completed: 0, total: 0)
+            // 即使本地清单已齐全，也先发现新目录。失败时沿用上次成功目录或内置清单。
+            let data = try? await self.catalogFetcher()
+            let fresh = data.flatMap(LxDefaultSources.parseCatalog)
+            if let fresh {
+                self.catalog = fresh
+                self.userDefaults.set(fresh.map(\.slug), forKey: Self.catalogKey)
+            }
+            if restoring {
+                let missing = LxDefaultSources.missingDefaultSourcesForRestore(
+                    defaults: self.catalog, existingScripts: self.scripts
+                )
+                let missingSlugs = Set(missing.map(\.slug))
+                let reset = self.activeBootstrap?.deletedAtRequest.intersection(missingSlugs) ?? []
+                if !self.deletedDefaultSlugs.isDisjoint(with: reset) {
+                    self.deletedDefaultSlugs.subtract(reset)
+                    self.persistDeletedDefaults()
+                }
+                // 前一轮可能刚刚因同名跳过了部分源，恢复时按当前列表重新判断。
+                self.skippedDefaultSlugs.subtract(missingSlugs)
+                if missing.isEmpty {
+                    self.restoreNotice = fresh == nil
+                        ? "未能获取最新目录，本地清单中的默认音源均已存在"
+                        : "所有默认音源均已存在"
+                }
+            }
+            let pending = self.pendingDefaults
+            guard !pending.isEmpty else {
+                self.defaultSeedState = .idle
+                return
+            }
+            self.defaultSeedState = .seeding(completed: 0, total: pending.count)
             await self.seed(pending, trigger: trigger)
         }
-        activeBootstrapTask = task
+        activeBootstrap = Bootstrap(trigger: trigger, task: task, deletedAtRequest: deletedAtRequest)
         await task.value
     }
 
-    /// Explicit restore may include tombstones excluded from an already-running round.
     func restoreDefaultSources() async {
-        let missing = LxDefaultSources.missingDefaultSourcesForRestore(existingScripts: scripts)
-        guard !missing.isEmpty else { return }
-        let slugs = Set(missing.map(\.slug))
-        // Clear only the exclusions that existed at the tap. Later deletions must still win.
-        let hasDeleted = !deletedDefaultSlugs.isDisjoint(with: slugs)
-        let hasSkipped = !skippedDefaultSlugs.isDisjoint(with: slugs)
-        if hasDeleted {
-            deletedDefaultSlugs.subtract(slugs)
-            persistDeletedDefaults()
-        }
-        skippedDefaultSlugs.subtract(slugs)
-        if let activeBootstrapTask {
-            await activeBootstrapTask.value
-            guard hasDeleted || hasSkipped else { return }
-        }
         await ensureDefaultSources(trigger: .restore)
     }
 
@@ -565,6 +608,7 @@ final class LxScriptStore: ObservableObject {
         let fetch = fetcher
         var imported = 0
         var failed = 0
+        var skippedByName = 0
         var firstError: String?
         let batchSize = 4
         for start in stride(from: 0, to: total, by: batchSize) {
@@ -600,6 +644,7 @@ final class LxScriptStore: ObservableObject {
                     let name = title.isEmpty ? source.slug : title
                     guard names.insert(name.lowercased()).inserted else {
                         skippedDefaultSlugs.insert(source.slug)
+                        skippedByName += 1
                         LogStore.shared.log("默认音源 \(source.slug) 同名，跳过", category: "LX")
                         continue
                     }
@@ -616,6 +661,9 @@ final class LxScriptStore: ObservableObject {
             }
         }
 
+        if trigger == .restore, skippedByName == total {
+            restoreNotice = "缺失的 \(skippedByName) 个默认音源均与现有音源同名，已跳过"
+        }
         if let firstError, hasPendingDefaultSources {
             defaultSeedState = imported > 0
                 ? .partialFailure(imported: imported, failed: failed, lastError: firstError)
@@ -697,17 +745,25 @@ final class LxScriptStore: ObservableObject {
     }
 
     func delete(id: UUID) {
-        if manualOff.remove(id) != nil { persistManualOff() }
-        if let removed = scripts.first(where: { $0.id == id }),
-           let slug = LxDefaultSources.slug(forURL: removed.sourceURL) {
-            deletedDefaultSlugs.insert(slug)
+        delete(ids: [id])
+    }
+
+    func delete(ids: Set<UUID>) {
+        let removed = scripts.filter { ids.contains($0.id) }
+        guard !removed.isEmpty else { return }
+        let slugs = removed.compactMap { LxDefaultSources.slug(forURL: $0.sourceURL) }
+        if !slugs.isEmpty {
+            // 即使是恢复期间重新导入又删除的同一源，也以新删除为准。
+            activeBootstrap?.deletedAtRequest.subtract(slugs)
+            deletedDefaultSlugs.formUnion(slugs)
             persistDeletedDefaults()
         }
-        let before = scripts.count
-        scripts.removeAll { $0.id == id }
-        if scripts.count != before {
-            orderVersion &+= 1
+        if !manualOff.isDisjoint(with: ids) {
+            manualOff.subtract(ids)
+            persistManualOff()
         }
+        scripts.removeAll { ids.contains($0.id) }
+        orderVersion &+= 1
         persist()
     }
 }
@@ -802,6 +858,7 @@ final class LxProbeCoordinator: ObservableObject {
     private let runner: ProbeRunner
 
     private var activeTask: Task<[UUID: LxProbeResult], Never>?
+    private var probingStartup = false
     private var hasRunStartupProbe = false
 
     init(
@@ -837,7 +894,9 @@ final class LxProbeCoordinator: ObservableObject {
 
     @discardableResult
     func probeManually() async -> [UUID: LxProbeResult] {
-        guard !store.scripts.isEmpty else { return [:] }
+        // 启动轮只测已启用脚本且不改开关，不能替代一键探活。
+        if probingStartup { _ = await activeTask?.value }
+        guard !Task.isCancelled, !store.scripts.isEmpty else { return [:] }
         return await startOrJoin(.manual)
     }
 
@@ -851,6 +910,7 @@ final class LxProbeCoordinator: ObservableObject {
         let snapshot = isStartup ? store.scripts.filter(\.enabled) : store.scripts
         guard !snapshot.isEmpty else { return [:] }
         let startOrderVersion = store.orderVersion
+        probingStartup = isStartup
         isProbing = true
         results = [:]
         summary = isStartup ? "正在后台探活音源…" : ""
@@ -890,6 +950,7 @@ final class LxProbeCoordinator: ObservableObject {
                         category: "LX"
                     )
                 }
+                self.probingStartup = false
                 self.isProbing = false
                 self.activeTask = nil
             }
@@ -924,8 +985,12 @@ struct LxScriptEngine: Sendable {
 
     static func probe(_ script: LxScript) async -> LxProbeResult {
         let text = script.text
-        guard text.contains("lx"), text.contains("inited") || text.contains("EVENT_NAMES") else {
-            return .unavailable(0, "缺少 inited 协议")
+        do {
+            try LxScriptBatchImporter.validateScriptText(text, contentType: nil)
+        } catch let error as LxScriptBatchImporter.DefaultError {
+            return .unavailable(0, error.reason)
+        } catch {
+            return .unavailable(0, error.localizedDescription)
         }
         guard !ScriptExecutionGuard.probes.isStuck(script.id) else {
             return .unavailable(0, "上次探活仍在阻塞")
@@ -1082,6 +1147,7 @@ private final class ScriptRuntime: @unchecked Sendable {
 
     private let probing: Bool
     private let executionGuard: ScriptExecutionGuard
+    private var reportingException = false  // 只在 JS 队列访问
     private var probeValue: String?  // 只在 JS 队列访问
 
     init(probing: Bool = false) {
@@ -1130,12 +1196,16 @@ private final class ScriptRuntime: @unchecked Sendable {
         context = js
         let scriptName = script.name
         js.exceptionHandler = { [weak self] _, exception in
+            // 脚本可抛出自定义对象，其 toString() 再次抛错时会重入异常处理器。
+            guard let self, !self.reportingException else { return }
+            self.reportingException = true
+            defer { self.reportingException = false }
             let message = exception?.toString() ?? "Unknown JS exception"
-            if self?.probing == true {
-                self?.finish("脚本异常：" + String(message.prefix(120)))
+            if self.probing {
+                self.finish("脚本异常：" + String(message.prefix(120)))
             } else {
                 lxLog("LX 脚本异常 [\(scriptName)]: \(message)")
-                self?.finish("")
+                self.finish("")
             }
         }
         let done: @convention(block) (JSValue?) -> Void = { [weak self] value in
@@ -1279,6 +1349,8 @@ private final class ScriptRuntime: @unchecked Sendable {
   function noop() {}
   globalThis.console = { log: noop, info: noop, warn: noop, error: noop, debug: noop, trace: noop };
   if (typeof globalThis.window === 'undefined') globalThis.window = globalThis;
+  if (typeof globalThis.self === 'undefined') globalThis.self = globalThis;
+  if (typeof globalThis.global === 'undefined') globalThis.global = globalThis;
   var handler = null, sources = {}, pending = {}, serial = 0, pendingStart = null, resolvedOnce = false;
   function safeDone(val) {
     if (resolvedOnce) return;

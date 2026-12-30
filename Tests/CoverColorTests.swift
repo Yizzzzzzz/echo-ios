@@ -4,6 +4,17 @@ import XCTest
 @testable import Echo
 
 final class CoverColorTests: XCTestCase {
+    func testImageDrawingUsesValidPixelBuffer() throws {
+        XCTAssertNil(CoverColorExtractor.extractPalette(from: UIImage()))
+        let size = CGSize(width: 8, height: 8)
+        let image = UIGraphicsImageRenderer(size: size).image { context in
+            UIColor.red.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+        }
+        let palette = try XCTUnwrap(CoverColorExtractor.extractPalette(from: image))
+        XCTAssertGreaterThan(palette.primaryRGB.r, palette.primaryRGB.b)
+    }
+
     func testEmptyInputReturnsNil() {
         XCTAssertNil(CoverColorExtractor.extractPalette(from: []))
         XCTAssertNil(CoverColorExtractor.extractPalette(from: [255, 0, 0]))

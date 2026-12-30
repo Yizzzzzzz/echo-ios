@@ -127,7 +127,8 @@ struct LocalMusicView: View {
                         )
                     } else {
                         let songs = localMusic.songs
-                        ForEach(localMusic.tracks) { track in
+                        ForEach(songRows(localMusic.tracks, id: \.song.id)) { entry in
+                            let track = entry.item
                             SongRowView(song: track.song, isCurrent: player.currentSong?.id == track.song.id, actions: SongRowActions.playback(track.song, player: player, selection: playSelection)) {
                                 playSelection(player, song: track.song, in: songs)
                             }
@@ -184,6 +185,7 @@ struct LocalMusicView: View {
                 }
             }
         }
+        .playingSongLocator(in: viewMode == .songs ? localMusic.songs : [], currentID: player.currentSong?.id)
         .listStyle(.insetGrouped)
         .navigationTitle("本地音乐")
         .playlistActions("本地音乐") { localMusic.songs }
@@ -302,7 +304,8 @@ private struct LocalAlbumDetailView: View {
                 }
             }
             Section {
-                ForEach(group.songs) { song in
+                ForEach(songRows(group.songs)) { entry in
+                    let song = entry.item
                     SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions.playback(song, player: player, selection: playSelection)) {
                         playSelection(player, song: song, in: group.songs)
                     }
@@ -311,6 +314,7 @@ private struct LocalAlbumDetailView: View {
                 Text("\(group.artist) · \(group.songs.count) 首")
             }
         }
+        .playingSongLocator(in: group.songs, currentID: player.currentSong?.id)
         .listStyle(.insetGrouped)
         .navigationTitle(group.name)
         .playlistActions(group.name) { group.songs }

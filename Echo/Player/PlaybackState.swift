@@ -126,3 +126,27 @@ struct PlaybackFailureRun {
         return .skip(to: next)
     }
 }
+
+/// 只在候选耗尽后消费一次。与连续跳歌计数分开，同一首的重试不另起回合。
+struct PlaybackProbeRetry {
+    private var attemptedSongID: String?
+
+    mutating func reset() {
+        attemptedSongID = nil
+    }
+
+    mutating func consume(songID: String, platform: Platform, hasScripts: Bool, online: Bool,
+                          wantsPlayback: Bool, listener: Bool, casting: Bool,
+                          restricted: Bool, canUseLX: Bool) -> Bool {
+        guard attemptedSongID != songID, hasScripts, online, wantsPlayback, !listener, !casting,
+              !restricted, canUseLX, platform != .ximalaya, platform != .bilibili else { return false }
+        attemptedSongID = songID
+        return true
+    }
+}
+
+/// 列表手势提交前，房间同步或清空操作可能已经缩短了队列。
+func validSongListEdit(count: Int, offsets: IndexSet, destination: Int? = nil) -> Bool {
+    guard count > 0, !offsets.isEmpty, offsets.allSatisfy((0..<count).contains) else { return false }
+    return destination.map { (0...count).contains($0) } ?? true
+}

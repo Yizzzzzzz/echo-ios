@@ -9,6 +9,13 @@ import UniformTypeIdentifiers
 final class CachingResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelegate, URLSessionDataDelegate, @unchecked Sendable {
     static let customSchemePrefix = "echo-cache-"
 
+    /// 断点偏移与服务端声明长度相加前检查 Int64 边界。
+    static func combinedLength(offset: Int64, count: Int64) -> Int64? {
+        guard offset >= 0, count >= 0 else { return nil }
+        let (total, overflow) = offset.addingReportingOverflow(count)
+        return overflow ? nil : total
+    }
+
     static func customURL(from originalURL: URL) -> URL? {
         guard let scheme = originalURL.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
             return nil
@@ -223,7 +230,12 @@ final class CachingResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
                let total = Int64(totalPart), total > 0 {
                 expectedLength = total
             } else if response.expectedContentLength > 0 {
-                expectedLength = downloadedBytes + response.expectedContentLength
+                guard let total = Self.combinedLength(offset: downloadedBytes, count: response.expectedContentLength) else {
+                    failAllRequests(with: URLError(.badServerResponse))
+                    completionHandler(.cancel)
+                    return
+                }
+                expectedLength = total
             }
             if let handle = try? FileHandle(forWritingTo: partFileURL) {
                 _ = try? handle.seekToEnd()
@@ -250,8 +262,11 @@ final class CachingResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard !isCancelled, terminalError == nil, !data.isEmpty else { return }
         do {
+            guard let total = Self.combinedLength(offset: downloadedBytes, count: Int64(data.count)) else {
+                throw URLError(.badServerResponse)
+            }
             try writeHandle?.write(contentsOf: data)
-            downloadedBytes += Int64(data.count)
+            downloadedBytes = total
             processPendingRequests()
         } catch {
             Task { @MainActor in

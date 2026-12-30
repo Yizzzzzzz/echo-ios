@@ -237,9 +237,11 @@ struct XimalayaAlbumView: View {
                             .foregroundStyle(.secondary)
                             .echoRowBackground()
                     } else {
-                        ForEach(Array(tracks.enumerated()), id: \.element.id) { index, song in
+                        ForEach(songRows(tracks)) { entry in
+                            let index = entry.id.index
+                            let song = entry.item
                             trackRow(song: song, listIndex: index)
-                                .id(song.id)
+                                .id(entry.id)
                                 .echoRowBackground()
                         }
 
@@ -278,6 +280,11 @@ struct XimalayaAlbumView: View {
                     }
                     .textCase(nil)
                 }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                PlayingSongLocator(target: SongListRowID.target(in: tracks, currentID: player.currentSong?.id),
+                                   proxy: scrollProxy)
+                    .padding(.bottom, isCollectingImport || !toastMessage.isEmpty ? 60 : 0)
             }
             .listStyle(.insetGrouped)
             .echoListBackground()
@@ -407,10 +414,11 @@ struct XimalayaAlbumView: View {
             }
             .onChange(of: pendingScrollTrackId) { _, targetId in
                 guard let targetId else { return }
-                withAnimation(.easeInOut(duration: 0.25)) {
-                    scrollProxy.scrollTo(targetId, anchor: .center)
-                }
                 pendingScrollTrackId = nil
+                guard let row = SongListRowID.target(in: tracks, currentID: targetId) else { return }
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    scrollProxy.scrollTo(row, anchor: .center)
+                }
             }
             .alert("跳集定位", isPresented: $showJumpPrompt) {
                 TextField(

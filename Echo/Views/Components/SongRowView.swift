@@ -108,8 +108,8 @@ struct SongRowView: View {
                     }
                     .lineLimit(1)
                     Spacer(minLength: 0)
-                    if let duration = song.duration, duration.isFinite, duration > 0 {
-                        Text(String(format: "%02d:%02d", Int(duration) / 60, Int(duration) % 60))
+                    if let duration = song.duration, duration > 0, let seconds = Int(exactly: duration.rounded(.down)) {
+                        Text(String(format: "%02ld:%02ld", seconds / 60, seconds % 60))
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }

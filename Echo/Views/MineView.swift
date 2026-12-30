@@ -205,7 +205,7 @@ struct MineView: View {
 
     private var totalEstimatedMinutes: Int {
         let totalSeconds = eventStore.events.reduce(0.0) { $0 + max(0, $1.estimatedDuration) }
-        return Int((totalSeconds / 60.0).rounded())
+        return PlayStatsAggregator.roundedMinutes(totalSeconds)
     }
 
     private func profileSubtitle(for profile: ResolvedProfile) -> String {
@@ -254,6 +254,10 @@ struct MineView: View {
                     }
                     .padding(.top, 8)
                     .padding(.bottom, 16)
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    PlayingSongLocator(target: SongListRowID.target(in: visibleXimalayaSongs, currentID: player.currentSong?.id),
+                                       proxy: proxy)
                 }
             }
             .echoPageBackground()
@@ -1347,6 +1351,13 @@ struct MineView: View {
 
     // MARK: - Ximalaya Category Content (订阅 / 收藏 / 关注 只读同步 + 本机历史)
 
+    private var visibleXimalayaSongs: [Song] {
+        guard category == "喜马拉雅" else { return [] }
+        if ximalayaSubTab == "历史" { return localXimalayaHistory }
+        if ximalayaSubTab == "收藏", isPlatformLoggedIn(.ximalaya) { return ximalayaLikedTracks }
+        return []
+    }
+
     private var localXimalayaHistory: [Song] {
         library.recentlyPlayed.filter { $0.platform == .ximalaya }
     }
@@ -1497,7 +1508,9 @@ struct MineView: View {
         } else {
             VStack(alignment: .leading, spacing: 10) {
                 plainCard {
-                    ForEach(Array(ximalayaLikedTracks.enumerated()), id: \.element.id) { index, song in
+                    ForEach(songRows(ximalayaLikedTracks)) { entry in
+                        let index = entry.id.index
+                        let song = entry.item
                         if index > 0 { Divider().padding(.leading, 74) }
                         SongRowView(
                             song: song,
@@ -1508,6 +1521,7 @@ struct MineView: View {
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
+                        .id(entry.id)
                     }
                     if ximalayaLikedHasMore {
                         Divider().padding(.leading, 16)
@@ -1621,7 +1635,9 @@ struct MineView: View {
                 if items.isEmpty {
                     emptyInfoRow("暂无本机喜马拉雅收听记录，播放声音后将自动记录续播位置")
                 } else {
-                    ForEach(Array(items.enumerated()), id: \.element.id) { index, song in
+                    ForEach(songRows(items)) { entry in
+                        let index = entry.id.index
+                        let song = entry.item
                         if index > 0 { Divider().padding(.leading, 74) }
                         let resumeEntry = ximalayaResumeStore.entry(for: song.platformId)
                         let resumePos = resumeEntry.flatMap {
@@ -1648,6 +1664,7 @@ struct MineView: View {
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
+                        .id(entry.id)
                     }
                 }
             }
@@ -2477,7 +2494,8 @@ private struct LibrarySongs: View {
                     }
                 }
                 Section {
-                    ForEach(songs) { song in
+                    ForEach(songRows(songs)) { entry in
+                        let song = entry.item
                         SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions.playback(song, player: player, selection: playSelection)) {
                             playSelection(player, song: song, in: songs)
                         }
@@ -2491,6 +2509,7 @@ private struct LibrarySongs: View {
                 }
             }
         }
+        .playingSongLocator(in: songs, currentID: player.currentSong?.id)
         .listStyle(.insetGrouped)
         .echoListBackground()
         .navigationTitle(title)
@@ -2563,7 +2582,8 @@ private struct BiliFavSongsView: View {
                 }
 
                 Section {
-                    ForEach(songs) { song in
+                    ForEach(songRows(songs)) { entry in
+                        let song = entry.item
                         SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions.playback(song, player: player, selection: playSelection)) {
                             playSelection(player, song: song, in: songs)
                         }
@@ -2589,6 +2609,7 @@ private struct BiliFavSongsView: View {
                 }
             }
         }
+        .playingSongLocator(in: songs, currentID: player.currentSong?.id)
         .listStyle(.insetGrouped)
         .echoListBackground()
         .navigationTitle(title)

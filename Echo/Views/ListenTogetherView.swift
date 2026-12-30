@@ -126,6 +126,7 @@ struct ListenTogetherView: View {
                 .padding(.top, 6)
                 .padding(.bottom, 28)
             }
+            .playingSongLocator(target: queueTarget)
         }
         .background {
             if !fromPlayer {
@@ -171,6 +172,13 @@ struct ListenTogetherView: View {
         } onConfirm: { _ in
             Task { await manager.leaveRoom() }
         }
+    }
+
+    private var queueTarget: SongListRowID? {
+        guard selectedTab == .cloud, isQueueExpanded, let state = manager.roomState,
+              state.queue.indices.contains(state.currentIndex),
+              let track = state.track, state.queue[state.currentIndex].id == track.id else { return nil }
+        return SongListRowID(index: state.currentIndex, songID: track.id)
     }
 
     // MARK: - Cloud Tab
@@ -618,8 +626,9 @@ struct ListenTogetherView: View {
                         .padding(.top, 8)
                 } else {
                     VStack(alignment: .leading, spacing: 8) {
-                        ForEach(state.queue.indices, id: \.self) { index in
-                            let song = state.queue[index]
+                        ForEach(songRows(state.queue, id: \.id)) { entry in
+                            let index = entry.id.index
+                            let song = entry.item
                             HStack(spacing: 8) {
                                 if index == state.currentIndex {
                                     Image(systemName: "speaker.wave.2.fill")
@@ -642,6 +651,7 @@ struct ListenTogetherView: View {
                                 }
                                 Spacer()
                             }
+                            .id(entry.id)
                             if index != state.queue.indices.last {
                                 Divider()
                             }

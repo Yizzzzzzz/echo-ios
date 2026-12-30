@@ -354,7 +354,8 @@ struct ArtistDetailView: View {
 
             if !displaySongs.isEmpty {
                 Section(platform == .bilibili ? "投稿列表" : (detail != nil ? "热门歌曲" : "曲库歌曲")) {
-                    ForEach(displaySongs) { song in
+                    ForEach(songRows(displaySongs)) { entry in
+                        let song = entry.item
                         SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions.playback(song, player: player, selection: playSelection)) {
                             playSelection(player, song: song, in: displaySongs)
                         }
@@ -393,6 +394,7 @@ struct ArtistDetailView: View {
                 }
             }
         }
+        .playingSongLocator(in: displaySongs, currentID: player.currentSong?.id)
         .listStyle(.insetGrouped)
         .navigationTitle(effectiveName)
         .playlistActions(effectiveName, source: artistSource, visible: !isLoading, load: artistSongs)
@@ -483,7 +485,8 @@ struct RemotePlaylistSongsView: View {
                             .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                     }
                     Section {
-                        ForEach(songs) { song in
+                        ForEach(songRows(songs)) { entry in
+                            let song = entry.item
                             SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions.playback(song, player: player, selection: playSelection)) {
                                 playSelection(player, song: song, in: songs)
                             }
@@ -506,6 +509,7 @@ struct RemotePlaylistSongsView: View {
                 }
             }
         }
+        .playingSongLocator(in: songs ?? [], currentID: player.currentSong?.id)
         .listStyle(.insetGrouped)
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)

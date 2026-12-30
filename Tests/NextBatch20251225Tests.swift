@@ -465,7 +465,7 @@ final class NextBatch20251225Tests: XCTestCase {
         XCTAssertEqual(store.scripts.map(\.id), [s1.id, s2.id])
         XCTAssertEqual(store.persistCount, baselinePersists)
 
-        // 3. Mutex: concurrent startup + manual probe execute runner only once, and startup yields to playback
+        // 3. Manual probing waits for startup and uses its sorted snapshot. Only startup yields to playback.
         let runCounter = RunCounter()
         let yieldCounter = RunCounter()
         let gate = AsyncBarrier()
@@ -486,23 +486,24 @@ final class NextBatch20251225Tests: XCTestCase {
         )
         let startupTask = Task { await mutexCoordinator.probeOnStartupIfNeeded() }
         await gate.waitEntered()
-        let manualTask = Task { await mutexCoordinator.probeManually() }
-        // Give manualTask a turn on MainActor to join activeTask before releasing the barrier.
-        try? await Task.sleep(for: .milliseconds(5))
-        await gate.release()
-        _ = await (startupTask.value, manualTask.value)
+        let releaseStartup = Task { @MainActor in await gate.release() }
+        let manualResults = await mutexCoordinator.probeManually()
+        await releaseStartup.value
+        let startupResults = await startupTask.value
 
         let totalRuns = await runCounter.count
         let totalYields = await yieldCounter.count
-        XCTAssertEqual(totalRuns, 1)
+        XCTAssertEqual(totalRuns, 2)
         XCTAssertEqual(totalYields, 2)
-        // Faster S2 sorted ahead of slower S1
-        XCTAssertEqual(store.scripts.map(\.id), [s2.id, s1.id])
+        // The second row is faster in each round. Startup moves S2 first, then manual moves S1 first.
+        XCTAssertEqual(startupResults[s2.id]?.latency, 40)
+        XCTAssertEqual(manualResults[s1.id]?.latency, 40)
+        XCTAssertEqual(store.scripts.map(\.id), [s1.id, s2.id])
 
         // 4. Cold-start guard: second call to probeOnStartupIfNeeded is a no-op
         _ = await mutexCoordinator.probeOnStartupIfNeeded()
         let afterSecondStartup = await runCounter.count
-        XCTAssertEqual(afterSecondStartup, 1)
+        XCTAssertEqual(afterSecondStartup, 2)
 
         // 5. PlaybackActivityGate blocks background waiter while playback resolve is active
         let activityGate = PlaybackActivityGate()

@@ -105,7 +105,8 @@ struct SongWikiSheet: View {
 
             if !detail.similarSongs.isEmpty {
                 Section("相似歌曲") {
-                    ForEach(detail.similarSongs) { item in
+                    ForEach(songRows(detail.similarSongs)) { entry in
+                        let item = entry.item
                         SongRowView(song: item, isCurrent: player.currentSong?.id == item.id, actions: SongRowActions.playback(item, player: player, selection: playSelection)) {
                             playSelection(player, song: item, in: detail.similarSongs)
                         }
@@ -143,6 +144,7 @@ struct SongWikiSheet: View {
                 }
             }
         }
+        .playingSongLocator(in: detail.similarSongs, currentID: player.currentSong?.id)
         .listStyle(.insetGrouped)
     }
 

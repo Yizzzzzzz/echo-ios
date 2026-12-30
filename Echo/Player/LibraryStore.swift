@@ -191,8 +191,7 @@ final class LibraryStore: ObservableObject {
     }
 
     func reorderFavorites(from offsets: IndexSet, to destination: Int) {
-        guard !offsets.isEmpty, offsets.allSatisfy(favorites.indices.contains),
-              (0...favorites.count).contains(destination) else { return }
+        guard validSongListEdit(count: favorites.count, offsets: offsets, destination: destination) else { return }
         var updated = favorites
         updated.move(fromOffsets: offsets, toOffset: destination)
         commitFavorites(updated)
@@ -441,6 +440,8 @@ final class LibraryStore: ObservableObject {
     }
 
     func reorder(_ id: UUID, from offsets: IndexSet, to destination: Int) {
+        guard let list = playlists.first(where: { $0.id == id }),
+              validSongListEdit(count: list.songs.count, offsets: offsets, destination: destination) else { return }
         change(id, "调整顺序") { $0.songs.move(fromOffsets: offsets, toOffset: destination) }
         save()
     }

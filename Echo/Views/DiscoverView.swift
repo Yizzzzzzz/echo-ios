@@ -395,11 +395,13 @@ private struct HomeSongs: View {
                 }
             }
             Section {
-                ForEach(items) { song in
+                ForEach(songRows(items)) { entry in
+                    let song = entry.item
                     row(song)
                 }
             }
         }
+        .playingSongLocator(in: items, currentID: player.currentSong?.id)
         .listStyle(.insetGrouped)
         .echoListBackground()
         .navigationTitle(title)
@@ -477,7 +479,8 @@ private struct NeteaseDailyRecommendView: View {
                             .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                     }
                     Section {
-                        ForEach(songs) { song in
+                        ForEach(songRows(songs)) { entry in
+                            let song = entry.item
                             SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions.playback(song, player: player, selection: playSelection)) {
                                 playSelection(player, song: song, in: songs)
                             }
@@ -501,6 +504,7 @@ private struct NeteaseDailyRecommendView: View {
                 }
             }
         }
+        .playingSongLocator(in: songs ?? [], currentID: player.currentSong?.id)
         .listStyle(.insetGrouped)
         .echoListBackground()
         .navigationTitle("每日推荐")

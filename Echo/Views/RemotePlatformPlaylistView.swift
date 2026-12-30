@@ -95,7 +95,8 @@ struct RemotePlatformPlaylistView: View {
                 }
             } else {
                 Section {
-                    ForEach(songs) { song in
+                    ForEach(songRows(songs)) { entry in
+                        let song = entry.item
                         SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions.playback(song, player: player, selection: playSelection)) {
                             playSelection(player, song: song, in: songs)
                         }
@@ -129,6 +130,7 @@ struct RemotePlatformPlaylistView: View {
                 }
             }
         }
+        .playingSongLocator(in: songs, currentID: player.currentSong?.id)
         .listStyle(.insetGrouped)
         .navigationTitle(playlist.name)
         .playlistActions(playlist.name, source: collectionID, load: completeSongs)

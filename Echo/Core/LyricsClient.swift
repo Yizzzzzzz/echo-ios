@@ -622,8 +622,8 @@ struct LyricsClient: Sendable {
         if let album = song.album, !album.isEmpty {
             params["album_name"] = album
         }
-        if let duration = song.duration, duration > 0 {
-            params["duration"] = String(Int(duration.rounded()))
+        if let duration = song.duration, duration > 0, let seconds = Int(exactly: duration.rounded()) {
+            params["duration"] = String(seconds)
         }
         let urlString = "https://lrclib.net/api/get?" + query(params)
         let root = try await client.get(urlString, headers: ["User-Agent": "Echo-iOS/1.0"], timeout: 8)

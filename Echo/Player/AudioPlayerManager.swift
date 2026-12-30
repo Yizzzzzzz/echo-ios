@@ -88,6 +88,8 @@ final class AudioPlayerManager: ObservableObject {
     private var skipNoticeTask: Task<Void, Never>?
     private var playerToastTask: Task<Void, Never>?
     private var failureRun = PlaybackFailureRun()
+    private var probeRetry = PlaybackProbeRetry()
+    private var awaitingProbe = false
     @Published private(set) var isPrivateFMActive: Bool = false
 
     func showPlayerToast(_ message: String, duration: Duration = .seconds(2.2)) {
@@ -810,6 +812,7 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     func moveQueue(from offsets: IndexSet, to destination: Int) {
+        guard validSongListEdit(count: queue.count, offsets: offsets, destination: destination) else { return }
         if ListenTogetherCoordinator.shared.intercept(.move(offsets, destination)) { return }
         guard ListenTogetherCoordinator.shared.permitLocalAction() else { return }
         guard let id = currentSong?.id else { return }
@@ -877,6 +880,14 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     func pauseLocal() {
+        if awaitingProbe {
+            // 只取消本次等待，其他入口可能正在共享同一轮探活。
+            loadTask?.cancel()
+            loadTask = nil
+            awaitingProbe = false
+            pendingPosition = nil
+            skipNotice = nil
+        }
         wantsPlayback = false
         player.pause()
         // 暂停不卸载 audioTap，仅停监控并关闭采样门控，恢复播放时无重建 audioMix 卡顿。
@@ -908,9 +919,15 @@ final class AudioPlayerManager: ObservableObject {
 
     func resumeLocal() {
         guard !lanManaged else { return }
-        guard currentSong != nil else { return }
+        guard let song = currentSong else { return }
         wantsPlayback = true
-        guard !interrupted, !checkDeadline(), pendingPosition == nil else { return }
+        guard !interrupted, !checkDeadline() else { return }
+        // 中断期间探活已完成，先重建播放项，才能恢复 pendingPosition。
+        if awaitingProbe, loadTask == nil {
+            retryAfterProbe(song)
+            return
+        }
+        guard pendingPosition == nil else { return }
         if deferPlayUntilReadyForTap, player.currentItem != nil {
             isLoading = true
             return
@@ -1355,6 +1372,7 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     func removeFromQueue(at offsets: IndexSet) {
+        guard validSongListEdit(count: queue.count, offsets: offsets) else { return }
         if ListenTogetherCoordinator.shared.intercept(.remove(offsets)) { return }
         guard ListenTogetherCoordinator.shared.permitLocalAction() else { return }
         var replacingTrack = false
@@ -1412,6 +1430,9 @@ final class AudioPlayerManager: ObservableObject {
         playSessionSongId = nil
         pendingPosition = nil
         pendingSourceSwitch = nil
+        probeRetry.reset()
+        if awaitingProbe { skipNotice = nil }
+        awaitingProbe = false
         generation = UUID()
         let nextEpoch = requestEpoch.advance()
         sawPreviewRejection = false
@@ -1862,6 +1883,42 @@ final class AudioPlayerManager: ObservableObject {
         }
     }
 
+    private func probeAndRetry(_ song: Song) {
+        let token = generation
+        let epoch = requestEpoch.current
+        skipNoticeTask?.cancel()
+        skipNoticeTask = nil
+        skipNotice = "播放失败，正在探活音源并重试…"
+        awaitingProbe = true
+        loadTask = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            await LxProbeCoordinator.shared.probeManually()
+            guard !Task.isCancelled, let self, self.generation == token,
+                  self.requestEpoch.isCurrent(epoch), self.currentSong?.id == song.id else { return }
+            self.loadTask = nil
+            self.skipNotice = nil
+            self.retryAfterProbe(song)
+        }
+    }
+
+    private func retryAfterProbe(_ song: Song) {
+        guard wantsPlayback, !lanManaged, !ListenTogetherCoordinator.shared.isListener,
+              !isCastDisplayActive, !DlnaCastManager.shared.isCasting else {
+            pauseLocal()
+            return
+        }
+        // 仅系统中断时保留播放意图，由中断结束的 shouldResume 决定续播或取消。
+        guard !interrupted else {
+            syncPlayback()
+            return
+        }
+        awaitingProbe = false
+        // 保留原进度、歌词、失败回合和手动选源，仅重新解析候选。
+        attempts = PlaybackAttempts(scriptCount: LxScriptStore.shared.scripts.count)
+        loadAudio(song, bypassNegativeCache: true)
+        syncPlayback()
+    }
+
     private enum FailureStage { case session, resolution, item }
 
     private func fail(_ error: Error?, stage: FailureStage) {
@@ -1880,6 +1937,21 @@ final class AudioPlayerManager: ObservableObject {
         )
         let isPendingSourceSwitch = pendingSourceSwitch?.generation == generation
             && pendingSourceSwitch?.songId == currentSong?.id
+        // 会话错误和原生直链不经过 LX。探活优先于跳歌，重试也失败才计入连续失败。
+        if stage != .session, let song = currentSong,
+           probeRetry.consume(
+               songID: song.id, platform: song.platform, hasScripts: !LxScriptStore.shared.scripts.isEmpty,
+               online: NetworkPathObserver.shared.isConnected && (error as? URLError)?.code != .notConnectedToInternet,
+               wantsPlayback: wantsPlayback && !interrupted,
+               listener: lanManaged || ListenTogetherCoordinator.shared.isListener,
+               casting: isCastDisplayActive || DlnaCastManager.shared.isCasting,
+               restricted: sawPreviewRejection || (error as? ResolverError) == .previewOnly || error is XimalayaError,
+               canUseLX: !localOnly && song.raw["localFile"] == nil &&
+                   (ListenTogetherCoordinator.shared.isInAnyRoom || FixedAudioSourceStore.source(for: song) != .direct)
+           ) {
+            probeAndRetry(song)
+            return
+        }
         var action = PlaybackFailureRun.Decision.stop
         if stage != .session && !isPendingSourceSwitch, let current = currentIndex {
             action = failureRun.exhaustedSource(
@@ -2274,6 +2346,7 @@ final class AudioPlayerManager: ObservableObject {
             // A ready item or a momentary .playing before failure isn't proof of playback.
             if isPlaying, seconds > currentTime, let start = playSessionStartedAt, Date().timeIntervalSince(start) >= 1 {
                 failureRun.reset()
+                probeRetry.reset()
             }
             if !itemPlaybackConfirmed,
                isPlaying,

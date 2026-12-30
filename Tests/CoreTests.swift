@@ -245,7 +245,7 @@ extension CoreTests {
     }
 
     func testDefaultSourcesCatalogAndPendingPlanning() {
-        let catalog = LxDefaultSources.all
+        let catalog = LxDefaultSources.fallback
         XCTAssertEqual(catalog.map(\.slug), [
             "changqing", "feichangdao", "fish", "flower", "grass", "helloworld", "huanyin",
             "huibq", "hyw", "jiexiang", "juhe", "qdy", "qingliang", "suyin", "xinghai", "xinglan", "yuningxi"
@@ -325,6 +325,9 @@ extension CoreTests {
 
 private actor DefaultSourceRequests {
     private(set) var urls: [URL] = []
+    private(set) var catalogCount = 0
+
+    func recordCatalog() { catalogCount += 1 }
 
     @discardableResult
     func record(_ url: URL) -> Int {
@@ -349,7 +352,7 @@ final class LxDefaultSourcesTests: XCTestCase {
     func testFallbackOrderAndSessionDemotion() async throws {
         let calls = DefaultSourceRequests()
         let health = LxDefaultDomainHealth()
-        for source in LxDefaultSources.all {
+        for source in LxDefaultSources.fallback {
             let result = await LxScriptBatchImporter.fetchDefaultScriptWithFallback(
                 source: source, domainHealth: health
             ) { url in
@@ -366,14 +369,14 @@ final class LxDefaultSourcesTests: XCTestCase {
             XCTAssertEqual(host, source.slug == "changqing" ? "raw.githubusercontent.com" : "gh-proxy.org")
         }
         let urls = await calls.urls
-        XCTAssertEqual(Array(urls.prefix(4)), LxDefaultSources.all[0].candidateURLs)
+        XCTAssertEqual(Array(urls.prefix(4)), LxDefaultSources.fallback[0].candidateURLs)
         XCTAssertEqual(urls.filter { $0.host == "gitee.com" }.count, 3)
-        let ordered = await health.candidates(for: LxDefaultSources.all[0])
+        let ordered = await health.candidates(for: LxDefaultSources.fallback[0])
         XCTAssertEqual(ordered.last?.host, "gitee.com")
 
         let fresh = LxDefaultDomainHealth()
         let result = await LxScriptBatchImporter.fetchDefaultScriptWithFallback(
-            source: LxDefaultSources.all[2], domainHealth: fresh
+            source: LxDefaultSources.fallback[2], domainHealth: fresh
         ) { url in
             if url.host == "gitee.com" { throw URLError(.timedOut) }
             if url.host == "gh-proxy.org" { return (Data(), 503, nil) }
@@ -396,7 +399,7 @@ final class LxDefaultSourcesTests: XCTestCase {
         XCTAssertNoThrow(try LxScriptBatchImporter.validateScriptText("lx.EVENT_NAMES", contentType: "text/plain"))
         let defaults = try makeDefaults()
         let calls = DefaultSourceRequests()
-        let store = LxScriptStore(userDefaults: defaults, fetcher: { url in
+        let store = LxScriptStore(userDefaults: defaults, catalogFetcher: { Data() }, fetcher: { url in
             await calls.record(url)
             return (Data("<html>lx inited</html>".utf8), 200, "text/plain")
         })
@@ -420,7 +423,7 @@ final class LxDefaultSourcesTests: XCTestCase {
         let snapshotAfterSix: @MainActor @Sendable () -> Void = {
             snapshot = defaults.data(forKey: "echo.lx.scripts.v1")
         }
-        let store = LxScriptStore(userDefaults: defaults, fetcher: { url in
+        let store = LxScriptStore(userDefaults: defaults, catalogFetcher: { Data() }, fetcher: { url in
             let index = await calls.record(url)
             if index == 7 { await snapshotAfterSix() }
             if index > 6 { throw URLError(.timedOut) }
@@ -431,7 +434,7 @@ final class LxDefaultSourcesTests: XCTestCase {
         let restored = try makeDefaults()
         restored.set(try XCTUnwrap(snapshot), forKey: scriptsKey)
         let nextCalls = DefaultSourceRequests()
-        let resumed = LxScriptStore(userDefaults: restored, fetcher: { url in
+        let resumed = LxScriptStore(userDefaults: restored, catalogFetcher: { Data() }, fetcher: { url in
             await nextCalls.record(url)
             return (Self.valid, 200, nil)
         })
@@ -439,19 +442,19 @@ final class LxDefaultSourcesTests: XCTestCase {
         await resumed.ensureDefaultSources()
         let urls = await nextCalls.urls
         XCTAssertEqual(urls.count, 13)
-        XCTAssertEqual(resumed.scripts.compactMap(\.sourceURL), LxDefaultSources.all.map(\.canonicalURL))
+        XCTAssertEqual(resumed.scripts.compactMap(\.sourceURL), LxDefaultSources.fallback.map(\.canonicalURL))
         XCTAssertEqual(resumed.persistCount, 4)
     }
 
     @MainActor
     func testMigrationDistinguishesEmptyDeletedAndCorruptStores() async throws {
-        let catalog = LxDefaultSources.all
+        let catalog = LxDefaultSources.fallback
         let legacy = catalog.map { $0.candidateURLs[1].absoluteString }
         for bytes in [Data(), Data("[]".utf8), Data("broken".utf8)] {
             let defaults = try makeDefaults()
             defaults.set(bytes, forKey: scriptsKey)
             defaults.set(legacy, forKey: handledKey)
-            let store = LxScriptStore(userDefaults: defaults, fetcher: { _ in (Self.valid, 200, nil) })
+            let store = LxScriptStore(userDefaults: defaults, catalogFetcher: { Data() }, fetcher: { _ in (Self.valid, 200, nil) })
             await store.ensureDefaultSources()
             let corrupt = bytes.count > 2
             XCTAssertEqual(store.scripts.count, corrupt ? 17 : 0)
@@ -464,12 +467,12 @@ final class LxDefaultSourcesTests: XCTestCase {
                                 sourceURL: catalog[0].candidateURLs[2].absoluteString)
         defaults.set(try JSONEncoder().encode([existing]), forKey: scriptsKey)
         defaults.set(Array(legacy.prefix(3)), forKey: handledKey)
-        let store = LxScriptStore(userDefaults: defaults, fetcher: { _ in (Self.valid, 200, nil) })
+        let store = LxScriptStore(userDefaults: defaults, catalogFetcher: { Data() }, fetcher: { _ in (Self.valid, 200, nil) })
         XCTAssertEqual(defaults.stringArray(forKey: deletedKey), ["feichangdao", "fish"])
         await store.ensureDefaultSources()
         XCTAssertEqual(store.scripts.count, 15)
         store.delete(id: existing.id)
-        let restarted = LxScriptStore(userDefaults: defaults, fetcher: { _ in
+        let restarted = LxScriptStore(userDefaults: defaults, catalogFetcher: { Data() }, fetcher: { _ in
             XCTFail("Deleted defaults must stay deleted")
             return (Self.valid, 200, nil)
         })
@@ -481,7 +484,7 @@ final class LxDefaultSourcesTests: XCTestCase {
     @MainActor
     func testRestoreOnlyFillsMissingSourcesAndSkipsNames() async throws {
         let defaults = try makeDefaults()
-        let catalog = LxDefaultSources.all
+        let catalog = LxDefaultSources.fallback
         var kept = catalog.prefix(10).enumerated().map { index, source in
             LxScript(id: UUID(), name: source.slug, text: "original", enabled: index >= 2,
                      sourceURL: source.candidateURLs[index % 4].absoluteString, pinned: index == 0)
@@ -490,7 +493,7 @@ final class LxDefaultSourcesTests: XCTestCase {
         defaults.set(try JSONEncoder().encode(kept), forKey: scriptsKey)
         defaults.set(catalog.map(\.canonicalURL), forKey: handledKey)
         let calls = DefaultSourceRequests()
-        let store = LxScriptStore(userDefaults: defaults, fetcher: { url in
+        let store = LxScriptStore(userDefaults: defaults, catalogFetcher: { Data() }, fetcher: { url in
             await calls.record(url)
             return (Self.valid, 200, nil)
         })
@@ -513,22 +516,79 @@ final class LxDefaultSourcesTests: XCTestCase {
         let custom = try store.importScript(text: "user", name: last.name.uppercased())
         await store.restoreDefaultSources()
         XCTAssertEqual(store.scripts.last?.id, custom.id)
+        XCTAssertTrue(store.restoreNotice?.contains("同名") == true)
         XCTAssertFalse(store.hasPendingDefaultSources)
         XCTAssertEqual(defaults.stringArray(forKey: deletedKey), [])
         store.delete(id: custom.id)
         await store.restoreDefaultSources()
+        XCTAssertNil(store.restoreNotice)
         XCTAssertEqual(store.scripts.last?.name, last.name)
         XCTAssertEqual(store.scripts.count, 18)
     }
 
     @MainActor
+    func testRestoreQueuedDuringStartupRetriesNewNameSkipsAndJoinsConcurrentRestore() async throws {
+        let calls = DefaultSourceRequests()
+        let data = Data(#"[{"type":"dir","name":"first"},{"type":"dir","name":"second"}]"#.utf8)
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        let (resume, release) = AsyncStream<Void>.makeStream()
+        let store = LxScriptStore(userDefaults: try makeDefaults(), catalogFetcher: { data }, fetcher: { url in
+            if await calls.record(url) == 1 {
+                signal.finish()
+                for await _ in resume {}
+            }
+            return (Self.valid, 200, nil)
+        })
+        let custom = try store.importScript(text: "//", name: "FIRST")
+        let second = try store.importScript(text: "//", sourceURL: LxDefaultSource(slug: "second").canonicalURL)
+        let startup = Task { await store.ensureDefaultSources() }
+        for await _ in started {}
+        let join = Task { @MainActor in
+            store.delete(id: second.id)
+            release.finish()
+            await store.restoreDefaultSources()
+            XCTAssertTrue(store.restoreNotice?.contains("同名") == true)
+        }
+        await store.restoreDefaultSources()
+        XCTAssertTrue(store.restoreNotice?.contains("同名") == true)
+        await startup.value
+        await join.value
+        let requests = await calls.urls
+        XCTAssertEqual(requests.map { $0.deletingLastPathComponent().lastPathComponent }, ["first", "first"])
+        XCTAssertEqual(store.scripts.map(\.id), [custom.id])
+    }
+
+    @MainActor
+    func testConcurrentRestoresShareCatalogRequest() async throws {
+        let calls = DefaultSourceRequests()
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        let (resume, release) = AsyncStream<Void>.makeStream()
+        let store = LxScriptStore(userDefaults: try makeDefaults(), catalogFetcher: {
+            await calls.recordCatalog()
+            signal.finish()
+            for await _ in resume {}
+            return Data(#"[{"type":"dir","name":"first"}]"#.utf8)
+        }, fetcher: { _ in (Self.valid, 200, nil) })
+        let first = Task { await store.restoreDefaultSources() }
+        for await _ in started {}
+        let unblock = Task { @MainActor in release.finish() }
+        await store.restoreDefaultSources()
+        await first.value
+        await unblock.value
+        let count = await calls.catalogCount
+        XCTAssertEqual(count, 1)
+        XCTAssertEqual(store.scripts.map(\.name), ["first"])
+        XCTAssertNil(store.restoreNotice)
+    }
+
+    @MainActor
     func testEditsDuringRestoreTakePrecedenceOverDownloadedBatch() async throws {
         let defaults = try makeDefaults()
-        let catalog = LxDefaultSources.all
+        let catalog = LxDefaultSources.fallback
         defaults.set(catalog.map(\.slug), forKey: deletedKey)
         let (started, signal) = AsyncStream<Void>.makeStream()
         let (resume, release) = AsyncStream<Void>.makeStream()
-        let store = LxScriptStore(userDefaults: defaults, fetcher: { url in
+        let store = LxScriptStore(userDefaults: defaults, catalogFetcher: { Data() }, fetcher: { url in
             if url.absoluteString == catalog[0].canonicalURL {
                 signal.finish()
                 for await _ in resume {}
@@ -555,7 +615,7 @@ final class LxDefaultSourcesTests: XCTestCase {
     @MainActor
     func testConcurrentRequestsJoinOneRoundAndEmptyPendingDoesNothing() async throws {
         let calls = DefaultSourceRequests()
-        let store = LxScriptStore(userDefaults: try makeDefaults(), fetcher: { url in
+        let store = LxScriptStore(userDefaults: try makeDefaults(), catalogFetcher: { Data() }, fetcher: { url in
             await calls.record(url)
             try await Task.sleep(for: .milliseconds(2))
             return (Self.valid, 200, nil)
@@ -581,7 +641,7 @@ final class LxDefaultSourcesTests: XCTestCase {
         let defaults = try makeDefaults()
         let calls = DefaultSourceRequests()
         var uptime: TimeInterval = 0
-        let store = LxScriptStore(userDefaults: defaults, fetcher: { url in
+        let store = LxScriptStore(userDefaults: defaults, catalogFetcher: { Data() }, fetcher: { url in
             let index = await calls.record(url)
             if url.path.contains("/changqing/"), index <= 20 { throw URLError(.timedOut) }
             try await Task.sleep(for: .milliseconds(3))
@@ -605,7 +665,7 @@ final class LxDefaultSourcesTests: XCTestCase {
     func testCooldownCapAndManualBypass() async throws {
         let calls = DefaultSourceRequests()
         var uptime: TimeInterval = 0
-        let store = LxScriptStore(userDefaults: try makeDefaults(), fetcher: { url in
+        let store = LxScriptStore(userDefaults: try makeDefaults(), catalogFetcher: { Data() }, fetcher: { url in
             await calls.record(url)
             throw URLError(.notConnectedToInternet)
         }, now: { uptime })
@@ -624,7 +684,7 @@ final class LxDefaultSourcesTests: XCTestCase {
 
     @MainActor
     func testEmptyStartupProbeCanRunOnceAfterSeeding() async throws {
-        let store = LxScriptStore(userDefaults: try makeDefaults(), fetcher: { _ in (Self.valid, 200, nil) })
+        let store = LxScriptStore(userDefaults: try makeDefaults(), catalogFetcher: { Data() }, fetcher: { _ in (Self.valid, 200, nil) })
         let calls = DefaultSourceRequests()
         let probe = LxProbeCoordinator(store: store, isOnline: { true }, yieldToPlayback: {}) {
             scripts, _, _, onResult in
