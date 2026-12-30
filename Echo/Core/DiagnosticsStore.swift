@@ -29,20 +29,61 @@ struct CrashRecord: Codable, Equatable, Identifiable, Sendable {
 }
 
 enum LogSanitizer {
+    private static let urlRegex = try? NSRegularExpression(pattern: #"https?://[^\s"'<>)\],;]+"#)
+    private static let sensitivePatterns: [(NSRegularExpression?, String)] = [
+        (try? NSRegularExpression(pattern: #"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+"#), "$1[REDACTED]"),
+        (try? NSRegularExpression(pattern: #"(?i)(basic\s+)[A-Za-z0-9+/=]+"#), "$1[REDACTED]"),
+        (
+            try? NSRegularExpression(
+                pattern: #"(?i)(?<![A-Za-z0-9_])(access_token|refresh_token|api_key|apikey|x-amz-signature|x-amz-credential|qqmusic_key|qm_keyst|musickey|music_u|sessdata|bili_jct|wssecret|password|passwd|secret|cookie|authst|p_skey|qrsig|signature|token|skey|vkey|auth|sign|sig|pat)"?\s*[:=]\s*"?[^\s,&;"'}\]<>]+"#
+            ),
+            "$1=[REDACTED]"
+        )
+    ]
+
     static func sanitize(_ raw: String) -> String {
-        var text = raw
-        let patterns: [(String, String)] = [
-            ("(?i)(bearer\\s+)[A-Za-z0-9._~+/=-]+", "$1[REDACTED]"),
-            ("(?i)(basic\\s+)[A-Za-z0-9+/=]+", "$1[REDACTED]"),
-            ("(?i)(token|password|passwd|secret|cookie|pat|music_u|sessdata|bili_jct|p_skey|skey|qrsig|qqmusic_key|qm_keyst|musickey|authst)\\s*[:=]\\s*[^\\s,;\"']+", "$1=[REDACTED]")
-        ]
-        for (pattern, replacement) in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                let range = NSRange(text.startIndex..., in: text)
-                text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: replacement)
-            }
+        var text = redactURLs(in: raw)
+        for (regex, replacement) in sensitivePatterns {
+            guard let regex else { continue }
+            let range = NSRange(text.startIndex..., in: text)
+            text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: replacement)
         }
         return text
+    }
+
+    /// 统一将系统/网络错误格式化为「错误域(错误码)」，避免 localizedDescription 泄露完整 URL 或签名参数。
+    static func errorSummary(_ error: Error) -> String {
+        if let urlError = error as? URLError {
+            return "URLError(\(urlError.code.rawValue))"
+        }
+        let nsError = error as NSError
+        return "\(nsError.domain)(\(nsError.code))"
+    }
+
+    private static func redactURLs(in input: String) -> String {
+        guard let regex = urlRegex else { return input }
+        let nsInput = input as NSString
+        let matches = regex.matches(in: input, options: [], range: NSRange(location: 0, length: nsInput.length))
+        guard !matches.isEmpty else { return input }
+        let mutable = NSMutableString(string: input)
+        for match in matches.reversed() {
+            let matchedString = nsInput.substring(with: match.range)
+            let replacement: String
+            if let comps = URLComponents(string: matchedString),
+               let scheme = comps.scheme?.lowercased(),
+               let host = comps.host, !host.isEmpty {
+                let hasSensitiveParts = (comps.user != nil)
+                    || (comps.password != nil)
+                    || (comps.query != nil)
+                    || (comps.fragment != nil)
+                    || (!comps.path.isEmpty && comps.path != "/")
+                replacement = hasSensitiveParts ? "\(scheme)://\(host)/[REDACTED]" : "\(scheme)://\(host)"
+            } else {
+                replacement = "[REDACTED_URL]"
+            }
+            mutable.replaceCharacters(in: match.range, with: replacement)
+        }
+        return mutable as String
     }
 }
 

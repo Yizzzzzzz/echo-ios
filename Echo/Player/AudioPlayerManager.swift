@@ -382,6 +382,8 @@ final class AudioPlayerManager: ObservableObject {
             ListenTogetherCoordinator.shared.publish("PLAYBACK_MODE")
             UserDefaults.standard.set(playMode.rawValue, forKey: "playback.mode")
             history = ShuffleHistory()
+            prefetchPlanner.invalidateShufflePlan()
+            realignPrefetchIfNeeded(reason: .playModeChanged)
         }
     }
     static let lyricOffsetHalfSecondSteps = 5
@@ -492,6 +494,9 @@ final class AudioPlayerManager: ObservableObject {
     }
     private var loadTask: Task<Void, Never>?
     private var prefetchTask: Task<Void, Never>?
+    private var prefetchPlanner = NextTrackAlignmentPlanner()
+    private var prefetchTracker = PrefetchTargetTracker()
+    private var currentItemUsedPrefetchedDirectURL = false
     private var lyricsTask: Task<Void, Never>?
     private var artworkTask: Task<Void, Never>?
     private var cachedArtwork: MPMediaItemArtwork?
@@ -500,6 +505,7 @@ final class AudioPlayerManager: ObservableObject {
     private var statsClearEpochSeen = 0
 
     private var metadataObservation: AnyCancellable?
+    private var dislikesObservation: AnyCancellable?
     private weak var libraryStore: LibraryStore?
     private weak var downloadStore: DownloadStore?
     private weak var localMusicStore: LocalMusicStore?
@@ -546,6 +552,44 @@ final class AudioPlayerManager: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] mode in self?.handleBackdropModeChange(mode) }
             .store(in: &observations)
+        NetworkPathObserver.shared.$isConnected
+            .combineLatest(NetworkPathObserver.shared.$isOnWifi, NetworkPathObserver.shared.$isCellularOnly)
+            .dropFirst()
+            .removeDuplicates { lhs, rhs in
+                lhs.0 == rhs.0 && lhs.1 == rhs.1 && lhs.2 == rhs.2
+            }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.realignPrefetchIfNeeded(reason: .networkChanged) }
+            .store(in: &observations)
+        ListenTogetherManager.shared.$activeRoomId
+            .map { $0 != nil }
+            .combineLatest(ListenTogetherManager.shared.$enteringRoom)
+            .map { $0 || $1 }
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] active in self?.handleExternalSessionStateChanged(active: active) }
+            .store(in: &observations)
+        LanListenTogetherManager.shared.$phase
+            .map { $0 != .idle }
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] active in self?.handleExternalSessionStateChanged(active: active) }
+            .store(in: &observations)
+        DlnaCastManager.shared.$activeDevice
+            .map { $0 != nil }
+            .combineLatest(DlnaCastManager.shared.$isTransitioning, DlnaCastManager.shared.$stoppingCast)
+            .map { $0 || $1 || $2 }
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] active in self?.handleExternalSessionStateChanged(active: active) }
+            .store(in: &observations)
+        NotificationCenter.default.publisher(for: CacheBehaviorSettings.settingsChangedNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.realignPrefetchIfNeeded(reason: .settingChanged) }
+            .store(in: &observations)
     }
 
     deinit {
@@ -573,6 +617,13 @@ final class AudioPlayerManager: ObservableObject {
         self.libraryStore = store
         metadataObservation = store.$overrides.receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.updateNowPlayingPlaybackState() }
+        dislikesObservation = store.$dislikes
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, EchoPlayerStorageKeys.isSkipDislikedEnabled else { return }
+                self.realignPrefetchIfNeeded(reason: .queueChanged)
+            }
     }
 
     func attachDownloadStore(_ store: DownloadStore) {
@@ -714,11 +765,13 @@ final class AudioPlayerManager: ObservableObject {
     func play(song: Song, in newQueue: [Song]? = nil) {
         if ListenTogetherCoordinator.shared.intercept(.select(song, newQueue)) { return }
         guard ListenTogetherCoordinator.shared.permitLocalAction() else { return }
+        let replacedQueue = newQueue != nil && !(newQueue?.isEmpty ?? true)
         if let newQueue, !newQueue.isEmpty {
             isPrivateFMActive = false
             privateFMFetcher = nil
             pendingFMAdvance = false
             history = ShuffleHistory()
+            prefetchPlanner.invalidateShufflePlan()
             var seen = Set<String>()
             queue = newQueue.filter { seen.insert($0.id).inserted }
             if let idx = queue.firstIndex(where: { $0.id == song.id }) {
@@ -728,18 +781,21 @@ final class AudioPlayerManager: ObservableObject {
                 currentIndex = 0
             }
         } else if let idx = queue.firstIndex(where: { $0.id == song.id }) {
+            prefetchPlanner.invalidateShufflePlan()
             currentIndex = idx
         } else {
+            prefetchPlanner.invalidateShufflePlan()
             queue.append(song)
             currentIndex = queue.count - 1
         }
         store.saveQueue(queue)
+        let trigger: PrefetchTriggerReason = replacedQueue ? .playlistChanged : .manualTrackSwitch
         if DlnaCastManager.shared.isCasting {
             // Resolve without local playback (no double audio), then cast.
-            startCurrentSong(autoplay: false)
+            startCurrentSong(autoplay: false, prefetchTrigger: trigger)
             DlnaCastManager.shared.castResolvedCurrentSong(targetGeneration: generation)
         } else {
-            startCurrentSong()
+            startCurrentSong(prefetchTrigger: trigger)
         }
     }
 
@@ -749,6 +805,7 @@ final class AudioPlayerManager: ObservableObject {
         guard ListenTogetherCoordinator.shared.permitLocalAction() else { return }
         guard let first = initialSongs.first else { return }
         history = ShuffleHistory()
+        prefetchPlanner.invalidateShufflePlan()
         var seen = Set<String>()
         queue = initialSongs.filter { seen.insert($0.id).inserted }
         currentIndex = queue.firstIndex(where: { $0.id == first.id }) ?? 0
@@ -758,10 +815,10 @@ final class AudioPlayerManager: ObservableObject {
         playMode = .sequence
         store.saveQueue(queue)
         if DlnaCastManager.shared.isCasting {
-            startCurrentSong(autoplay: false)
+            startCurrentSong(autoplay: false, prefetchTrigger: .playlistChanged)
             DlnaCastManager.shared.castResolvedCurrentSong(targetGeneration: generation)
         } else {
-            startCurrentSong()
+            startCurrentSong(prefetchTrigger: .playlistChanged)
         }
         if queue.count <= 2 {
             refillPrivateFMIfNeeded(autoplayNext: false)
@@ -792,7 +849,10 @@ final class AudioPlayerManager: ObservableObject {
             self.queue.append(contentsOf: additions)
             self.store.saveQueue(self.queue)
             ListenTogetherCoordinator.shared.publish("SET_QUEUE")
-            guard shouldAdvance else { return }
+            guard shouldAdvance else {
+                self.realignPrefetchIfNeeded(reason: .queueChanged)
+                return
+            }
             // 跳过不喜欢：只在新追加区间内找第一首可播，全部被排除则再续拉一批。
             let excluded = self.excludedDislikedIds
             guard let target = (previousEnd..<self.queue.count).first(where: {
@@ -803,10 +863,10 @@ final class AudioPlayerManager: ObservableObject {
             }
             self.currentIndex = target
             if DlnaCastManager.shared.isCasting {
-                self.startCurrentSong(autoplay: false, userInitiated: false)
+                self.startCurrentSong(autoplay: false, userInitiated: false, prefetchTrigger: .trackAdvanced)
                 DlnaCastManager.shared.castResolvedCurrentSong(targetGeneration: self.generation)
             } else {
-                self.startCurrentSong(userInitiated: false)
+                self.startCurrentSong(userInitiated: false, prefetchTrigger: .trackAdvanced)
             }
         }
     }
@@ -820,6 +880,7 @@ final class AudioPlayerManager: ObservableObject {
         currentIndex = queue.firstIndex { $0.id == id }
         store.saveQueue(queue)
         ListenTogetherCoordinator.shared.publish("SET_QUEUE")
+        realignPrefetchIfNeeded(reason: .queueChanged)
     }
 
     func clearQueueKeepingCurrent() {
@@ -829,8 +890,10 @@ final class AudioPlayerManager: ObservableObject {
         queue = [song]
         currentIndex = 0
         history = ShuffleHistory()
+        prefetchPlanner.invalidateShufflePlan()
         store.saveQueue(queue)
         ListenTogetherCoordinator.shared.publish("SET_QUEUE")
+        realignPrefetchIfNeeded(reason: .queueChanged)
     }
 
     func enqueue(_ song: Song, next: Bool) {
@@ -846,8 +909,12 @@ final class AudioPlayerManager: ObservableObject {
         }
         currentIndex = position
         queue.insert(song, at: next ? position + 1 : queue.count)
+        if next && playMode == .shuffle {
+            prefetchPlanner.pinShuffleNext(songId: song.id)
+        }
         store.saveQueue(queue)
         ListenTogetherCoordinator.shared.publish("SET_QUEUE")
+        realignPrefetchIfNeeded(reason: .queueChanged)
     }
 
     func togglePlayPause() {
@@ -1097,7 +1164,12 @@ final class AudioPlayerManager: ObservableObject {
             refillPrivateFMIfNeeded(autoplayNext: true)
             return true
         }
-        guard let index = playbackSuccessor(in: queue, current: current, mode: playMode, excluding: excluded) else {
+        guard let index = prefetchPlanner.consumeNextIndexForAdvance(
+            in: queue,
+            current: current,
+            mode: playMode,
+            excluding: excluded
+        ) else {
             if isPrivateFMActive {
                 refillPrivateFMIfNeeded(autoplayNext: true)
                 return true
@@ -1107,7 +1179,8 @@ final class AudioPlayerManager: ObservableObject {
         }
         if playMode == .shuffle { history.remember(song.id) }
         currentIndex = index
-        startCurrentSong(autoplay: autoplay, userInitiated: !natural)
+        let trigger: PrefetchTriggerReason = natural ? .trackAdvanced : .manualTrackSwitch
+        startCurrentSong(autoplay: autoplay, userInitiated: !natural, prefetchTrigger: trigger)
         if isPrivateFMActive && index >= queue.count - 2 {
             refillPrivateFMIfNeeded(autoplayNext: false)
         }
@@ -1138,16 +1211,17 @@ final class AudioPlayerManager: ObservableObject {
     private func retreat(autoplay: Bool) -> Bool {
         guard let current = currentIndex, let song = currentSong else { return false }
         let excluded = excludedDislikedIds
+        prefetchPlanner.invalidateShufflePlan()
         if playMode == .shuffle, let index = history.previous(in: queue, current: song.id, excluding: excluded) {
             currentIndex = index
-            startCurrentSong(autoplay: autoplay)
+            startCurrentSong(autoplay: autoplay, prefetchTrigger: .manualTrackSwitch)
             return true
         }
         for distance in 1...queue.count {
             let index = (current + queue.count - distance) % queue.count
             if !excluded.contains(queue[index].id) {
                 currentIndex = index
-                startCurrentSong(autoplay: autoplay)
+                startCurrentSong(autoplay: autoplay, prefetchTrigger: .manualTrackSwitch)
                 return true
             }
         }
@@ -1246,8 +1320,9 @@ final class AudioPlayerManager: ObservableObject {
         if !recorded, let song = currentSong {
             recorded = true
             libraryStore?.recordPlayed(song)
-            prefetchNextSongIfNeeded()
         }
+        // DLNA 投屏期间不预取下一首，取消任何遗留预取任务。
+        cancelActivePrefetch(reason: .trackAdvanced)
         updateNowPlayingPlaybackState()
     }
 
@@ -1387,6 +1462,7 @@ final class AudioPlayerManager: ObservableObject {
         queue.remove(atOffsets: offsets)
         if let newIdx = queue.firstIndex(where: { $0.id == currentId }) {
             currentIndex = newIdx
+            realignPrefetchIfNeeded(reason: .queueChanged)
         } else if queue.isEmpty {
             stop()
         } else {
@@ -1398,12 +1474,13 @@ final class AudioPlayerManager: ObservableObject {
                 return
             }
             replacingTrack = true
+            prefetchPlanner.invalidateShufflePlan()
             currentIndex = index
             if DlnaCastManager.shared.isCasting {
-                startCurrentSong(autoplay: false, userInitiated: false)
+                startCurrentSong(autoplay: false, userInitiated: false, prefetchTrigger: .queueChanged)
                 DlnaCastManager.shared.castResolvedCurrentSong(targetGeneration: generation)
             } else {
-                startCurrentSong(autoplay: wantsPlayback, userInitiated: wantsPlayback)
+                startCurrentSong(autoplay: wantsPlayback, userInitiated: wantsPlayback, prefetchTrigger: .queueChanged)
             }
         }
     }
@@ -1444,8 +1521,8 @@ final class AudioPlayerManager: ObservableObject {
         endBackgroundTime()
         loadTask?.cancel()
         loadTask = nil
-        prefetchTask?.cancel()
-        prefetchTask = nil
+        cancelActivePrefetch(reason: nil)
+        currentItemUsedPrefetchedDirectURL = false
         lyricsTask?.cancel()
         artworkTask?.cancel()
         cachedArtwork = nil
@@ -1475,6 +1552,7 @@ final class AudioPlayerManager: ObservableObject {
         privateFMFetcher = nil
         pendingFMAdvance = false
         history = ShuffleHistory()
+        prefetchPlanner.invalidateShufflePlan()
         failureRun.reset()
         tapCircuit.reset(for: nil)
         skipNoticeTask?.cancel()
@@ -1518,6 +1596,8 @@ final class AudioPlayerManager: ObservableObject {
     func applyRoom(queue songs: [Song], index: Int, mode: PlayMode, links: [URL],
                    restart: Bool, target: Double, playing: Bool) {
         guard songs.indices.contains(index) else { return }
+        cancelActivePrefetch(reason: nil)
+        prefetchPlanner.invalidateShufflePlan()
         let changed = currentSong?.id != songs[index].id
         if playMode != mode { playMode = mode }
         if queue.map(\.id) != songs.map(\.id) {
@@ -1558,7 +1638,8 @@ final class AudioPlayerManager: ObservableObject {
     private func startCurrentSong(autoplay: Bool = true, position: Double = 0, bypassCache: Bool = false,
                                   userInitiated: Bool = true, afterFailure: Bool = false,
                                   preserveLyrics: Bool = false, invalidateAudioCache: Bool = false,
-                                  roomLinks: [URL] = []) {
+                                  roomLinks: [URL] = [],
+                                  prefetchTrigger: PrefetchTriggerReason? = nil) {
         guard !lanManaged, let song = currentSong else { return }
         let previousArtwork = preserveLyrics ? cachedArtwork : nil
         tapCircuit.reset(for: song.id)
@@ -1648,15 +1729,24 @@ final class AudioPlayerManager: ObservableObject {
             // 缓存键不区分音源：固定音源时必须绕过播放缓存；喜马拉雅全关本地缓存与下载。
             useCache: !isXimalaya && Self.shouldUsePlaybackCache(bypassCache: bypassCache, hasManualPin: hasManualPin),
             bypassNegativeCache: bypassCache,
-            invalidateAudioCache: invalidateAudioCache
+            invalidateAudioCache: invalidateAudioCache,
+            logSwitchHit: !preserveLyrics,
+            allowPrefetchedDirectURL: !bypassCache
         )
+        if let prefetchTrigger, autoplay {
+            realignPrefetchIfNeeded(reason: prefetchTrigger)
+        }
     }
 
     private func loadAudio(_ song: Song, download: URL? = nil, local: URL? = nil,
                            useCache: Bool = false, backup: ResolvedAudio? = nil,
                            bypassNegativeCache: Bool = false, bypassLoader: Bool = false,
-                           invalidateAudioCache: Bool = false) {
+                           invalidateAudioCache: Bool = false,
+                           logSwitchHit: Bool = false,
+                           fromPrefetchedDirectURL: Bool = false,
+                           allowPrefetchedDirectURL: Bool = false) {
         let quality = QualitySettings.effectivePlayQuality(isCellularOnly: NetworkPathObserver.shared.isCellularOnly).rawValue
+        let currentFixedSource = FixedAudioSourceStore.source(for: song)
         let token = generation
         let epoch = requestEpoch.current
         let isListenTogether = ListenTogetherCoordinator.shared.isInAnyRoom
@@ -1665,13 +1755,17 @@ final class AudioPlayerManager: ObservableObject {
         itemPlaybackEpoch = epoch
         itemInitialObservedTime = nil
         backgroundMotionReady = false
+        currentItemUsedPrefetchedDirectURL = false
         loadTask?.cancel()
         loadTask = Task { [weak self, resolver, attempts, epochTracker = requestEpoch] in
             do {
                 if invalidateAudioCache {
                     await CacheStore.shared.remove(for: song)
+                    await PrefetchedAudioStore.shared.invalidate(for: song)
                 }
                 let audio: ResolvedAudio
+                var usedPrefetchedDirect = fromPrefetchedDirectURL
+                var switchHitToLog: PrefetchSwitchHitType?
                 if let backup {
                     audio = backup
                 } else if song.platform != .ximalaya, let download {
@@ -1680,19 +1774,80 @@ final class AudioPlayerManager: ObservableObject {
                     audio = ResolvedAudio(url: local, sourceName: "本地音乐")
                 } else if song.platform != .ximalaya, useCache, let cached = await CacheStore.shared.cachedFileURL(for: song) {
                     audio = ResolvedAudio(url: cached, sourceName: "本地缓存")
+                    await PrefetchedAudioStore.shared.invalidate(for: song)
+                    if logSwitchHit {
+                        switchHitToLog = .fullCache
+                    }
                 } else {
-                    audio = try await resolver.resolve(
-                        song,
-                        quality: quality,
-                        excluding: attempts,
-                        mode: .normal,
-                        bypassNegativeCache: bypassNegativeCache,
-                        isListenTogetherActive: isListenTogether,
-                        isEpochCurrent: { epochTracker.isCurrent(epoch) }
-                    )
+                    let canConsumePrefetch = allowPrefetchedDirectURL
+                        && song.platform != .ximalaya
+                        && !isListenTogether
+                        && attempts.candidates.isEmpty
+                        && attempts.urls.isEmpty
+                    var prefetchedAudio: ResolvedAudio?
+                    if canConsumePrefetch {
+                        let lookup = await PrefetchedAudioStore.shared.consume(
+                            for: song,
+                            quality: quality,
+                            fixedSource: currentFixedSource
+                        )
+                        switch lookup {
+                        case .hit(let record, let ageSeconds):
+                            prefetchedAudio = record.audio
+                            usedPrefetchedDirect = true
+                            if logSwitchHit {
+                                switchHitToLog = .directURL(
+                                    sourceName: record.audio.sourceName,
+                                    layer: record.resolvedLayer,
+                                    ageSeconds: max(0, Int(ageSeconds.rounded())),
+                                    host: PrefetchLogFormatter.safeHost(for: record.audio.url)
+                                )
+                            }
+                        case .expired(let record, let ageSeconds):
+                            await CacheStore.shared.discardPartialAudio(for: record.cacheKey, remoteURL: record.audio.url)
+                            if logSwitchHit {
+                                switchHitToLog = .miss(reason: "expired_\(max(0, Int(ageSeconds.rounded())))s")
+                            }
+                        case .qualityChanged(let record):
+                            await CacheStore.shared.discardPartialAudio(for: record.cacheKey, remoteURL: record.audio.url)
+                            if logSwitchHit {
+                                switchHitToLog = .miss(reason: "quality_changed")
+                            }
+                        case .sourceChanged(let record):
+                            await CacheStore.shared.discardPartialAudio(for: record.cacheKey, remoteURL: record.audio.url)
+                            if logSwitchHit {
+                                switchHitToLog = .miss(reason: "source_changed")
+                            }
+                        case .miss:
+                            if logSwitchHit {
+                                switchHitToLog = .miss(reason: "not_prefetched")
+                            }
+                        }
+                    }
+
+                    if let prefetchedAudio {
+                        audio = prefetchedAudio
+                    } else {
+                        audio = try await resolver.resolve(
+                            song,
+                            quality: quality,
+                            excluding: attempts,
+                            mode: .normal,
+                            bypassNegativeCache: bypassNegativeCache,
+                            isListenTogetherActive: isListenTogether,
+                            isEpochCurrent: { epochTracker.isCurrent(epoch) }
+                        )
+                    }
                 }
                 guard !Task.isCancelled, let self, self.generation == token,
                       self.requestEpoch.isCurrent(epoch) else { return }
+                if let switchHitToLog {
+                    LogStore.shared.log(
+                        PrefetchLogFormatter.switchHit(song: song, hit: switchHitToLog),
+                        level: .info,
+                        category: PrefetchLogFormatter.category
+                    )
+                }
                 let key = !bypassLoader && song.platform != .ximalaya && CacheBehaviorSettings.streamCacheEnabled && !audio.url.isFileURL && !audio.url.isAudioPlaylist
                     ? AudioCacheKey.identityKey(for: song) : nil
                 let requireConfirmation = !audio.url.isFileURL && song.platform != .bilibili
@@ -1700,10 +1855,13 @@ final class AudioPlayerManager: ObservableObject {
                     for: audio.url,
                     headers: audio.headers,
                     cacheKey: key,
-                    requireCacheConfirmation: requireConfirmation
+                    requireCacheConfirmation: requireConfirmation,
+                    expectedGeneration: token,
+                    expectedEpoch: epoch
                 ), !Task.isCancelled, self.generation == token, self.requestEpoch.isCurrent(epoch) else { return }
                 self.loadTask = nil
                 self.playingAudio = audio
+                self.currentItemUsedPrefetchedDirectURL = usedPrefetchedDirect
                 ListenTogetherManager.shared.onResolvedAudio()
                 self.resolvedSourceName = audio.sourceName
                 if let pending = self.pendingSourceSwitch,
@@ -1736,45 +1894,443 @@ final class AudioPlayerManager: ObservableObject {
         }
     }
 
-    /// 058 后台预取下一首直链并预下载到缓存
-    private func prefetchNextSongIfNeeded() {
+    private func handleExternalSessionStateChanged(active: Bool) {
+        if active {
+            cancelActivePrefetch(reason: .sessionModeChanged)
+        } else {
+            realignPrefetchIfNeeded(reason: .sessionModeChanged)
+        }
+    }
+
+    private func notifyPrefetchGenerationAdvanced() {
+        let gen = prefetchTracker.generation
+        Task { await PrefetchedAudioStore.shared.markGenerationActive(gen) }
+    }
+
+    private func cancelActivePrefetch(reason: PrefetchTriggerReason?) {
         prefetchTask?.cancel()
         prefetchTask = nil
-        guard CacheBehaviorSettings.prefetchNextEnabled else { return }
-        if CacheBehaviorSettings.prefetchWifiOnly && !NetworkPathObserver.shared.isOnWifi { return }
-        guard let current = currentIndex else { return }
-        let excluded = excludedDislikedIds
-        guard let nextIdx = playbackSuccessor(in: queue, current: current, mode: playMode, excluding: excluded),
-              queue.indices.contains(nextIdx) else { return }
-        let nextSong = queue[nextIdx]
-        guard nextSong.id != currentSong?.id else { return }
-        guard nextSong.platform != .ximalaya else { return }
-        if downloadStore?.localFileURL(for: nextSong.id) != nil { return }
-        if localMusicStore?.localFileURL(for: nextSong) != nil { return }
-        let quality = QualitySettings.effectivePlayQuality(isCellularOnly: NetworkPathObserver.shared.isCellularOnly).rawValue
-        let biliCookie = PlatformCredentialStore.shared.loadCredentialIfEnabled(for: .bilibili)
-        let isListenTogether = ListenTogetherCoordinator.shared.isInAnyRoom
-        prefetchTask = Task.detached(priority: .utility) { [resolver] in
-            try? await Task.sleep(for: .seconds(2))
-            guard !Task.isCancelled else { return }
-            if await CacheStore.shared.cachedFileURL(for: nextSong) != nil { return }
-            guard !Task.isCancelled else { return }
-            if let resolved = try? await resolver.resolve(
-                nextSong,
+        let cancelled = prefetchTracker.cancelAll()
+        notifyPrefetchGenerationAdvanced()
+        if let cancelled, let reason {
+            LogStore.shared.log(
+                PrefetchLogFormatter.cancelled(
+                    songId: cancelled.songId,
+                    songTitle: cancelled.title,
+                    reason: reason
+                ),
+                level: .debug,
+                category: PrefetchLogFormatter.category
+            )
+        }
+    }
+
+    private func isPrefetchEnvironmentAllowed(generation: UInt64, expectedSongId: String) -> Bool {
+        guard prefetchTracker.generation == generation,
+              prefetchTracker.currentTarget?.songId == expectedSongId else {
+            return false
+        }
+        guard wantsPlayback else { return false }
+        let isListenTogether = lanManaged
+            || ListenTogetherCoordinator.shared.isInAnyRoom
+            || ListenTogetherManager.shared.enteringRoom
+        let isDlnaCasting = isCastDisplayActive || DlnaCastManager.shared.occupiesPlayback
+        guard CacheBehaviorSettings.prefetchNextEnabled,
+              NetworkPathObserver.shared.isConnected,
+              !isListenTogether,
+              !isDlnaCasting else {
+            return false
+        }
+        if CacheBehaviorSettings.prefetchWifiOnly {
+            guard NetworkPathObserver.shared.isOnWifi && !NetworkPathObserver.shared.isCellularOnly else {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// 058 后台预取下一首直链并预下载到缓存（支持队列变更重对准、失败完整竞速重试一次、直链保留与安全片段续用）
+    private func realignPrefetchIfNeeded(reason: PrefetchTriggerReason) {
+        let isListenTogether = lanManaged
+            || ListenTogetherCoordinator.shared.isInAnyRoom
+            || ListenTogetherManager.shared.enteringRoom
+        let isDlnaCasting = isCastDisplayActive || DlnaCastManager.shared.occupiesPlayback
+        let candidateNextSong: Song?
+        if let current = currentIndex, queue.indices.contains(current), playMode != .repeatOne {
+            let excluded = excludedDislikedIds
+            if let nextIdx = prefetchPlanner.nextIndexForPrefetch(
+                in: queue,
+                current: current,
+                mode: playMode,
+                excluding: excluded
+            ), queue.indices.contains(nextIdx) {
+                candidateNextSong = queue[nextIdx]
+            } else {
+                candidateNextSong = nil
+            }
+        } else {
+            candidateNextSong = nil
+        }
+
+        let isDownloaded = candidateNextSong.flatMap { downloadStore?.localFileURL(for: $0.id) } != nil
+        let isLocal = candidateNextSong.flatMap { localMusicStore?.localFileURL(for: $0) } != nil
+        let gateInput = PrefetchGateInput(
+            prefetchEnabled: CacheBehaviorSettings.prefetchNextEnabled,
+            wantsPlayback: wantsPlayback,
+            wifiOnly: CacheBehaviorSettings.prefetchWifiOnly,
+            isOnWifi: NetworkPathObserver.shared.isOnWifi,
+            isCellularOnly: NetworkPathObserver.shared.isCellularOnly,
+            isConnected: NetworkPathObserver.shared.isConnected,
+            isListenTogether: isListenTogether,
+            isDlnaCasting: isDlnaCasting,
+            playMode: playMode,
+            currentSongId: currentSong?.id,
+            nextSong: candidateNextSong,
+            isNextSongDownloaded: isDownloaded,
+            isNextSongLocal: isLocal
+        )
+
+        let gateDecision = PrefetchGate.evaluate(gateInput)
+        switch gateDecision {
+        case .skip(let skipReason):
+            let action = prefetchTracker.realign(to: nil, reason: reason)
+            if case .cancelOnly(let prevId, let prevTitle) = action {
+                prefetchTask?.cancel()
+                prefetchTask = nil
+                notifyPrefetchGenerationAdvanced()
+                LogStore.shared.log(
+                    PrefetchLogFormatter.cancelled(songId: prevId, songTitle: prevTitle, reason: reason),
+                    level: .debug,
+                    category: PrefetchLogFormatter.category
+                )
+            }
+            if currentSong != nil {
+                LogStore.shared.log(
+                    PrefetchLogFormatter.skipped(target: candidateNextSong, trigger: reason, reason: skipReason),
+                    level: .debug,
+                    category: PrefetchLogFormatter.category
+                )
+            }
+            return
+
+        case .allow(let nextSong):
+            let quality = QualitySettings.effectivePlayQuality(
+                isCellularOnly: NetworkPathObserver.shared.isCellularOnly
+            ).rawValue
+            let fixedSource = FixedAudioSourceStore.source(for: nextSong)
+            let signature = PrefetchTargetSignature(
+                songId: nextSong.id,
+                songTitle: nextSong.title,
                 quality: quality,
-                mode: .prefetch,
-                isListenTogetherActive: isListenTogether
-            ), !Task.isCancelled {
-                let cacheKey = AudioCacheKey.identityKey(for: nextSong)
-                await CacheStore.shared.cacheRemoteAudio(
-                    songId: cacheKey,
-                    remoteURL: resolved.url,
-                    headers: resolved.headers,
-                    biliCookie: biliCookie,
-                    expectedDuration: nextSong.duration
+                fixedSource: fixedSource
+            )
+            let action = prefetchTracker.realign(to: signature, reason: reason)
+            switch action {
+            case .noop, .keepCurrent:
+                return
+            case .cancelOnly(let prevId, let prevTitle):
+                prefetchTask?.cancel()
+                prefetchTask = nil
+                notifyPrefetchGenerationAdvanced()
+                LogStore.shared.log(
+                    PrefetchLogFormatter.cancelled(songId: prevId, songTitle: prevTitle, reason: reason),
+                    level: .debug,
+                    category: PrefetchLogFormatter.category
+                )
+                return
+            case .start(let targetGeneration, let prevId, let prevTitle):
+                prefetchTask?.cancel()
+                prefetchTask = nil
+                notifyPrefetchGenerationAdvanced()
+                if let prevId, let prevTitle {
+                    LogStore.shared.log(
+                        PrefetchLogFormatter.cancelled(songId: prevId, songTitle: prevTitle, reason: reason),
+                        level: .debug,
+                        category: PrefetchLogFormatter.category
+                    )
+                }
+                startPrefetchTask(
+                    for: nextSong,
+                    trigger: reason,
+                    quality: quality,
+                    fixedSource: fixedSource,
+                    targetGeneration: targetGeneration
                 )
             }
         }
+    }
+
+    private struct PrefetchTaskContext: Sendable {
+        let nextSong: Song
+        let trigger: PrefetchTriggerReason
+        let quality: String
+        let fixedSource: FixedAudioSource
+        let targetGeneration: UInt64
+        let cacheKey: String
+        let biliCookie: String?
+        let taskID: UUID
+        let storeEpoch: UInt64
+    }
+
+    private func startPrefetchTask(
+        for nextSong: Song,
+        trigger: PrefetchTriggerReason,
+        quality: String,
+        fixedSource: FixedAudioSource,
+        targetGeneration: UInt64
+    ) {
+        let biliCookie = PlatformCredentialStore.shared.loadCredentialIfEnabled(for: .bilibili)
+        let cacheKey = AudioCacheKey.identityKey(for: nextSong)
+        let scriptCount = LxScriptStore.shared.scripts.count
+        let taskID = UUID()
+        LogStore.shared.log(
+            PrefetchLogFormatter.started(song: nextSong, trigger: trigger, quality: quality),
+            level: .info,
+            category: PrefetchLogFormatter.category
+        )
+
+        // 按用户要求：预取不降优先级（不使用 utility/background QoS）、不人为延时、不限速。
+        prefetchTask = Task.detached { [weak self, resolver] in
+            await PrefetchedAudioStore.shared.markGenerationActive(targetGeneration)
+            let storeEpoch = await PrefetchedAudioStore.shared.currentEpoch()
+            let context = PrefetchTaskContext(
+                nextSong: nextSong,
+                trigger: trigger,
+                quality: quality,
+                fixedSource: fixedSource,
+                targetGeneration: targetGeneration,
+                cacheKey: cacheKey,
+                biliCookie: biliCookie,
+                taskID: taskID,
+                storeEpoch: storeEpoch
+            )
+            await PlaybackActivityGate.shared.waitUntilIdle()
+
+            let isCurrentAllowed: @Sendable () async -> Bool = { [weak self] in
+                guard !Task.isCancelled, let player = self else { return false }
+                return await MainActor.run {
+                    player.isPrefetchEnvironmentAllowed(
+                        generation: targetGeneration,
+                        expectedSongId: nextSong.id
+                    )
+                }
+            }
+            let currentAllowsCellular: @Sendable () async -> Bool = {
+                await MainActor.run { !CacheBehaviorSettings.prefetchWifiOnly }
+            }
+
+            guard await isCurrentAllowed() else { return }
+
+            if await CacheStore.shared.cachedFileURL(for: nextSong) != nil {
+                await MainActor.run { [weak self] in
+                    self?.finishPrefetchOutcome(
+                        context: context,
+                        pass: nil,
+                        audio: nil,
+                        outcome: .alreadyCached
+                    )
+                }
+                return
+            }
+            guard await isCurrentAllowed() else { return }
+
+            let executionOutcome = await PrefetchRetryRunner.execute(
+                compactResolve: {
+                    try await Self.resolvePrefetchPass(
+                        resolver: resolver,
+                        context: context,
+                        mode: .prefetch,
+                        excluding: PlaybackAttempts(),
+                        bypassNegativeCache: false,
+                        isCurrentAllowed: isCurrentAllowed,
+                        currentAllowsCellular: currentAllowsCellular
+                    )
+                },
+                fullRaceResolve: { excluding in
+                    try await Self.resolvePrefetchPass(
+                        resolver: resolver,
+                        context: context,
+                        mode: .prefetchFull,
+                        excluding: excluding,
+                        bypassNegativeCache: true,
+                        isCurrentAllowed: isCurrentAllowed,
+                        currentAllowsCellular: currentAllowsCellular
+                    )
+                },
+                downloadAndValidate: { resolved, pass in
+                    await Self.storeAndDownloadPrefetchAudio(
+                        resolved: resolved,
+                        pass: pass,
+                        context: context,
+                        isCurrentAllowed: isCurrentAllowed,
+                        currentAllowsCellular: currentAllowsCellular
+                    )
+                },
+                isCurrent: isCurrentAllowed,
+                scriptCount: scriptCount,
+                onCompactFailed: { failedLayer, summary in
+                    await MainActor.run {
+                        LogStore.shared.log(
+                            PrefetchLogFormatter.compactFailedRetrying(
+                                song: nextSong,
+                                trigger: trigger,
+                                failedLayer: failedLayer,
+                                errorSummary: summary
+                            ),
+                            level: .warning,
+                            category: PrefetchLogFormatter.category
+                        )
+                    }
+                }
+            )
+
+            switch executionOutcome {
+            case .cancelled:
+                return
+
+            case .failed(let failedLayer, let errorSummary):
+                await MainActor.run { [weak self] in
+                    guard let self, self.prefetchTracker.generation == targetGeneration else { return }
+                    self.prefetchTracker.markFinished(generation: targetGeneration, succeeded: false)
+                    LogStore.shared.log(
+                        PrefetchLogFormatter.resolveFailed(
+                            song: nextSong,
+                            trigger: trigger,
+                            failedLayer: failedLayer,
+                            errorSummary: errorSummary
+                        ),
+                        level: .warning,
+                        category: PrefetchLogFormatter.category
+                    )
+                }
+
+            case .completed(let resolved, let pass, let downloadOutcome):
+                await MainActor.run { [weak self] in
+                    self?.finishPrefetchOutcome(
+                        context: context,
+                        pass: pass,
+                        audio: resolved,
+                        outcome: downloadOutcome
+                    )
+                }
+            }
+        }
+    }
+
+    private nonisolated static func resolvePrefetchPass(
+        resolver: Resolver,
+        context: PrefetchTaskContext,
+        mode: ResolveMode,
+        excluding: PlaybackAttempts,
+        bypassNegativeCache: Bool,
+        isCurrentAllowed: @Sendable () async -> Bool,
+        currentAllowsCellular: @Sendable () async -> Bool
+    ) async throws -> ResolvedAudio {
+        guard await isCurrentAllowed() else { throw CancellationError() }
+        let allowsCellular = await currentAllowsCellular()
+        return try await PrefetchNetworkPolicy.$allowsCellularAccess.withValue(allowsCellular) {
+            try await resolver.resolve(
+                context.nextSong,
+                quality: context.quality,
+                excluding: excluding,
+                mode: mode,
+                bypassNegativeCache: bypassNegativeCache,
+                isListenTogetherActive: false
+            )
+        }
+    }
+
+    private nonisolated static func storeAndDownloadPrefetchAudio(
+        resolved: ResolvedAudio,
+        pass: PrefetchResolvePass,
+        context: PrefetchTaskContext,
+        isCurrentAllowed: @Sendable () async -> Bool,
+        currentAllowsCellular: @Sendable () async -> Bool
+    ) async -> PrefetchDownloadOutcome {
+        guard await isCurrentAllowed() else { return .cancelled }
+        let resolvedLayer = PrefetchLogFormatter.sourceLayer(for: resolved, platform: context.nextSong.platform)
+        let record = PrefetchedAudioRecord(
+            songId: context.nextSong.id,
+            cacheKey: context.cacheKey,
+            quality: context.quality,
+            fixedSource: context.fixedSource,
+            audio: resolved,
+            resolvedAt: Date(),
+            resolvedPass: pass,
+            resolvedLayer: resolvedLayer,
+            taskID: context.taskID,
+            generation: context.targetGeneration,
+            storeEpoch: context.storeEpoch
+        )
+        let stored = await PrefetchedAudioStore.shared.store(
+            record,
+            expectedEpoch: context.storeEpoch,
+            requireLatestGeneration: true
+        )
+        guard stored else { return .cancelled }
+        await MainActor.run {
+            LogStore.shared.log(
+                PrefetchLogFormatter.resolveSucceeded(
+                    song: context.nextSong,
+                    trigger: context.trigger,
+                    pass: pass,
+                    audio: resolved
+                ),
+                level: .info,
+                category: PrefetchLogFormatter.category
+            )
+        }
+        guard await isCurrentAllowed() else { return .cancelled }
+        let allowsCellular = await currentAllowsCellular()
+        let downloadOutcome = await CacheStore.shared.cacheRemoteAudio(
+            songId: context.cacheKey,
+            remoteURL: resolved.url,
+            headers: resolved.headers,
+            biliCookie: context.biliCookie,
+            expectedDuration: context.nextSong.duration,
+            allowsCellularAccess: allowsCellular
+        )
+        if downloadOutcome.shouldInvalidateDirectURL {
+            await PrefetchedAudioStore.shared.invalidate(taskID: context.taskID, songId: context.nextSong.id)
+        }
+        return downloadOutcome
+    }
+
+    private func finishPrefetchOutcome(
+        context: PrefetchTaskContext,
+        pass: PrefetchResolvePass?,
+        audio: ResolvedAudio?,
+        outcome: PrefetchDownloadOutcome
+    ) {
+        let succeeded: Bool
+        let logLevel: AppLogLevel
+        switch outcome {
+        case .cached, .alreadyCached:
+            succeeded = true
+            logLevel = .info
+        case .partialReusable:
+            succeeded = false
+            logLevel = .info
+        case .cancelled:
+            return
+        case .partialDiscarded, .rejectedPreview, .failed:
+            succeeded = false
+            logLevel = .warning
+        }
+        if prefetchTracker.generation == context.targetGeneration {
+            prefetchTracker.markFinished(generation: context.targetGeneration, succeeded: succeeded)
+        }
+        LogStore.shared.log(
+            PrefetchLogFormatter.cacheOutcome(
+                song: context.nextSong,
+                trigger: context.trigger,
+                pass: pass,
+                audio: audio,
+                outcome: outcome
+            ),
+            level: logLevel,
+            category: PrefetchLogFormatter.category
+        )
     }
 
     private func endBackgroundTime() {
@@ -1787,7 +2343,9 @@ final class AudioPlayerManager: ObservableObject {
         for url: URL,
         headers: [String: String],
         cacheKey: String? = nil,
-        requireCacheConfirmation: Bool = false
+        requireCacheConfirmation: Bool = false,
+        expectedGeneration: UUID? = nil,
+        expectedEpoch: UInt64? = nil
     ) async -> AVPlayerItem? {
         activeResourceLoader?.cancel()
         activeResourceLoader = nil
@@ -1798,14 +2356,24 @@ final class AudioPlayerManager: ObservableObject {
 
         if let cacheKey, !url.isFileURL, let customURL = CachingResourceLoaderDelegate.customURL(from: url) {
             let effectiveHeaders = CacheStore.effectiveDownloadHeaders(for: url, baseHeaders: headers, biliCookie: biliCookie)
-            let partURL = await CacheStore.shared.partFileURL(for: cacheKey + "|" + url.absoluteString)
-            guard !Task.isCancelled else { return nil }
+            guard let leaseBundle = await CacheStore.shared.acquirePlaybackPartLease(for: cacheKey, remoteURL: url) else {
+                return nil
+            }
+            let stillCurrent = !Task.isCancelled
+                && (expectedGeneration == nil || generation == expectedGeneration)
+                && (expectedEpoch.map { requestEpoch.isCurrent($0) } ?? true)
+            guard stillCurrent else {
+                await CacheStore.shared.releasePlaybackLease(leaseBundle.lease, deleteFile: true)
+                return nil
+            }
             let loader = CachingResourceLoaderDelegate(
                 originalURL: url,
                 cacheKey: cacheKey,
                 headers: effectiveHeaders,
-                partFileURL: partURL,
-                requireCacheConfirmation: requireCacheConfirmation
+                partFileURL: leaseBundle.lease.workingURL,
+                requireCacheConfirmation: requireCacheConfirmation,
+                verifiedPartial: leaseBundle.verifiedPartial,
+                partLease: leaseBundle.lease
             )
             let asset = AVURLAsset(url: customURL)
             asset.resourceLoader.setDelegate(loader, queue: DispatchQueue(label: "echo.audio.resourceLoader.cb"))
@@ -1828,11 +2396,23 @@ final class AudioPlayerManager: ObservableObject {
         let retryWithoutTap = audioTap != nil && canMonitorMix && !invalidDuration
             && tapCircuit.tripOnce()
         deferPlayUntilReadyForTap = false
-        if !retryWithoutTap { attempts.record(failed) }
+        let failedPrefetchedDirect = currentItemUsedPrefetchedDirectURL && !itemPlaybackConfirmed
+        if !retryWithoutTap {
+            if failedPrefetchedDirect && !invalidDuration {
+                // 预取直链过期/失败不封禁原音源 candidateID，仅排除失效直链 URL。
+                attempts.recordURLOnly(failed.url)
+            } else {
+                attempts.record(failed)
+            }
+        }
         itemObservations.removeAll()
-        activeResourceLoader?.cancel()
+        if failedPrefetchedDirect {
+            activeResourceLoader?.discardCacheAndCancel()
+        } else {
+            activeResourceLoader?.cancel()
+        }
         activeResourceLoader = nil
-        prefetchTask?.cancel()
+        cancelActivePrefetch(reason: nil)
         if pendingPosition == nil && currentTime > 0 { pendingPosition = currentTime }
         player.pause()
         removeAudioTap()
@@ -1841,8 +2421,49 @@ final class AudioPlayerManager: ObservableObject {
 
         if retryWithoutTap {
             LogStore.shared.log("律动混音后播放异常，本曲熔断关闭律动并重试原音源", level: .warning, category: "Player")
-            loadAudio(song, backup: failed, bypassLoader: true)
+            loadAudio(song, backup: failed, bypassLoader: true, fromPrefetchedDirectURL: failedPrefetchedDirect)
             return
+        }
+        if failedPrefetchedDirect {
+            currentItemUsedPrefetchedDirectURL = false
+            let cacheKey = AudioCacheKey.identityKey(for: song)
+            let failedURL = failed.url
+            Task { await CacheStore.shared.discardPartialAudio(for: cacheKey, remoteURL: failedURL) }
+            if !invalidDuration {
+                let remainingBackups = failed.backupURLs.filter { !attempts.urls.contains($0) }
+                if let nextBackup = remainingBackups.first {
+                    loadAudio(
+                        song,
+                        backup: failed.replacingURL(nextBackup, backups: Array(remainingBackups.dropFirst())),
+                        fromPrefetchedDirectURL: true
+                    )
+                    return
+                }
+            }
+            LogStore.shared.log(
+                PrefetchLogFormatter.directURLPlaybackFallback(
+                    song: song,
+                    audio: failed,
+                    isInvalidDuration: invalidDuration
+                ),
+                level: .warning,
+                category: PrefetchLogFormatter.category
+            )
+            if invalidDuration {
+                if !localOnly && !attempts.exhausted {
+                    loadAudio(song, useCache: false, bypassNegativeCache: true, allowPrefetchedDirectURL: false)
+                    return
+                }
+            } else {
+                // 所有预取主/备直链均失效后，保留已失败 URL 排除集合但不封禁原音源 candidateID，走完整竞速重解析。
+                let failedURLs = attempts.urls
+                attempts = PlaybackAttempts(scriptCount: LxScriptStore.shared.scripts.count)
+                for url in failedURLs {
+                    attempts.recordURLOnly(url)
+                }
+                loadAudio(song, useCache: false, bypassNegativeCache: true, allowPrefetchedDirectURL: false)
+                return
+            }
         }
         let remaining = failed.backupURLs.filter { !attempts.urls.contains($0) }
         if let next = remaining.first {
@@ -2311,7 +2932,9 @@ final class AudioPlayerManager: ObservableObject {
             if !lanManaged, !recorded, let song = currentSong {
                 recorded = true
                 libraryStore?.recordPlayed(song)
-                prefetchNextSongIfNeeded()
+                realignPrefetchIfNeeded(reason: .currentPlaybackStarted)
+            } else if !lanManaged, !wasPlaying {
+                realignPrefetchIfNeeded(reason: .currentPlaybackStarted)
             }
         } else if wasPlaying {
             flushPlaySessionDuration()
@@ -2347,6 +2970,7 @@ final class AudioPlayerManager: ObservableObject {
             if isPlaying, seconds > currentTime, let start = playSessionStartedAt, Date().timeIntervalSince(start) >= 1 {
                 failureRun.reset()
                 probeRetry.reset()
+                currentItemUsedPrefetchedDirectURL = false
             }
             if !itemPlaybackConfirmed,
                isPlaying,
@@ -2657,6 +3281,7 @@ extension AudioPlayerManager {
         privateFMFetcher = nil
         pendingFMAdvance = false
         wantsPlayback = false
+        prefetchPlanner.invalidateShufflePlan()
         resetItem()
         player.automaticallyWaitsToMinimizeStalling = false
         setLANGain(1)

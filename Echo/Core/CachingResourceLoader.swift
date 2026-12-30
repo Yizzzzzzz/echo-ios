@@ -38,6 +38,10 @@ final class CachingResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
     private let cacheKey: String
     private let headers: [String: String]
     private let partFileURL: URL
+    private let verifiedPartial: VerifiedPartialAudio?
+    private let partLease: PartFileLease?
+    private let cacheStore: CacheStore
+    private let sessionConfiguration: URLSessionConfiguration?
     private let queue = DispatchQueue(label: "echo.audio.resourceLoader")
 
     private var session: URLSession?
@@ -50,6 +54,11 @@ final class CachingResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
 
     private var downloadedBytes: Int64 = 0
     private var expectedLength: Int64 = 0
+    private var expectedTotalFromPartial: Int64?
+    private var currentRequestUsedRange = false
+    private var retriedFromZeroAfterRangeFailure = false
+    private var headerValidated = false
+    private var firstChunkBuffer = Data()
     private var contentTypeUTI: String = UTType.mp3.identifier
     private var responseMIMEType: String?
     private var isCompleted = false
@@ -58,18 +67,27 @@ final class CachingResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
     private var cacheConfirmed: Bool
     private var cacheDiscarded = false
     private var cacheCommitted = false
+    private var leaseReleased = false
 
     init(
         originalURL: URL,
         cacheKey: String,
         headers: [String: String],
         partFileURL: URL,
-        requireCacheConfirmation: Bool = false
+        requireCacheConfirmation: Bool = false,
+        verifiedPartial: VerifiedPartialAudio? = nil,
+        partLease: PartFileLease? = nil,
+        cacheStore: CacheStore = .shared,
+        sessionConfiguration: URLSessionConfiguration? = nil
     ) {
         self.originalURL = originalURL
         self.cacheKey = cacheKey
         self.headers = headers
-        self.partFileURL = partFileURL
+        self.partFileURL = partLease?.workingURL ?? partFileURL
+        self.verifiedPartial = verifiedPartial
+        self.partLease = partLease
+        self.cacheStore = cacheStore
+        self.sessionConfiguration = sessionConfiguration
         self.cacheConfirmed = !requireCacheConfirmation
         super.init()
     }
@@ -77,6 +95,10 @@ final class CachingResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
     deinit {
         try? writeHandle?.close()
         try? readHandle?.close()
+        if let lease = partLease, !leaseReleased {
+            let store = cacheStore
+            Task { await store.releasePlaybackLease(lease, deleteFile: true) }
+        }
     }
 
     /// Marks the stream eligible to commit into `CacheStore` (called once player-ready preview check passes).
@@ -93,17 +115,22 @@ final class CachingResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
         queue.async {
             self.cacheDiscarded = true
             self.cacheConfirmed = false
-            self.cancelOnQueue()
-            try? FileManager.default.removeItem(at: self.partFileURL)
+            self.cancelOnQueue(deletePartFile: true)
         }
     }
 
     func cancel() {
-        queue.async { self.cancelOnQueue() }
+        queue.async { self.cancelOnQueue(deletePartFile: false) }
     }
 
-    private func cancelOnQueue() {
-        guard !isCancelled else { return }
+    private func cancelOnQueue(deletePartFile: Bool) {
+        guard !isCancelled else {
+            if deletePartFile {
+                releaseLeaseIfNeededOnQueue(deleteFile: true)
+                try? FileManager.default.removeItem(at: partFileURL)
+            }
+            return
+        }
         isCancelled = true
         dataTask?.cancel()
         dataTask = nil
@@ -113,14 +140,22 @@ final class CachingResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
         writeHandle = nil
         try? readHandle?.close()
         readHandle = nil
-        // A complete but unvalidated file cannot be resumed at EOF (HTTP 416).
-        if isCompleted && !cacheCommitted {
+        let shouldDelete = deletePartFile || !cacheCommitted
+        releaseLeaseIfNeededOnQueue(deleteFile: shouldDelete)
+        if partLease == nil && (deletePartFile || (isCompleted && !cacheCommitted)) {
             try? FileManager.default.removeItem(at: partFileURL)
         }
         for req in pendingRequests where !req.isFinished {
             req.finishLoading(with: URLError(.cancelled))
         }
         pendingRequests.removeAll()
+    }
+
+    private func releaseLeaseIfNeededOnQueue(deleteFile: Bool) {
+        guard let lease = partLease, !leaseReleased else { return }
+        leaseReleased = true
+        let store = cacheStore
+        Task { await store.releasePlaybackLease(lease, deleteFile: deleteFile) }
     }
 
     // MARK: - AVAssetResourceLoaderDelegate
@@ -164,33 +199,70 @@ final class CachingResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
         let dir = partFileURL.deletingLastPathComponent()
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
 
-        if fm.fileExists(atPath: partFileURL.path),
+        var ifRangeHeader: String?
+        if let partial = verifiedPartial,
+           fm.fileExists(atPath: partFileURL.path),
            let attrs = try? fm.attributesOfItem(atPath: partFileURL.path),
            let size = (attrs[.size] as? NSNumber)?.int64Value,
-           size > 0 {
+           PartialAudioResumePolicy.isSafeToResume(
+               partial: partial,
+               actualFileSize: size,
+               requestedURL: originalURL,
+               requestedCacheKey: cacheKey
+           ) {
             downloadedBytes = size
+            expectedTotalFromPartial = partial.expectedLength
+            headerValidated = true
+            ifRangeHeader = partial.ifRangeValue
         } else {
+            // 未经安全校验的部分文件绝不续传，防止拼出损坏音频。
             _ = fm.createFile(atPath: partFileURL.path, contents: nil)
             downloadedBytes = 0
-        }
-
-        var request = URLRequest(url: originalURL, timeoutInterval: 30)
-        for (key, value) in headers {
-            request.setValue(value, forHTTPHeaderField: key)
-        }
-        if downloadedBytes > 0 {
-            request.setValue("bytes=\(downloadedBytes)-", forHTTPHeaderField: "Range")
+            expectedTotalFromPartial = nil
+            headerValidated = false
         }
 
         let delegateQueue = OperationQueue()
         delegateQueue.underlyingQueue = queue
         delegateQueue.maxConcurrentOperationCount = 1
-        let config = URLSessionConfiguration.default
+        let config = (sessionConfiguration?.copy() as? URLSessionConfiguration) ?? URLSessionConfiguration.default
         let urlSession = URLSession(configuration: config, delegate: self, delegateQueue: delegateQueue)
         self.session = urlSession
+        startDataTaskOnQueue(useRange: downloadedBytes > 0, ifRangeHeader: ifRangeHeader)
+    }
+
+    private func startDataTaskOnQueue(useRange: Bool, ifRangeHeader: String?) {
+        guard !isCancelled, let urlSession = session else { return }
+        var request = URLRequest(url: originalURL, timeoutInterval: 30)
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        currentRequestUsedRange = useRange && downloadedBytes > 0
+        if currentRequestUsedRange {
+            request.setValue("bytes=\(downloadedBytes)-", forHTTPHeaderField: "Range")
+            if let ifRangeHeader {
+                request.setValue(ifRangeHeader, forHTTPHeaderField: "If-Range")
+            }
+        }
         let task = urlSession.dataTask(with: request)
         self.dataTask = task
         task.resume()
+    }
+
+    private func retryFromZeroOnQueue() {
+        retriedFromZeroAfterRangeFailure = true
+        try? writeHandle?.close()
+        writeHandle = nil
+        try? readHandle?.close()
+        readHandle = nil
+        downloadedBytes = 0
+        expectedLength = 0
+        expectedTotalFromPartial = nil
+        headerValidated = false
+        firstChunkBuffer = Data()
+        try? FileManager.default.removeItem(at: partFileURL)
+        _ = FileManager.default.createFile(atPath: partFileURL.path, contents: nil)
+        startDataTaskOnQueue(useRange: false, ifRangeHeader: nil)
     }
 
     // MARK: - URLSessionDataDelegate
@@ -201,12 +273,17 @@ final class CachingResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
         didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
-        guard !isCancelled else {
+        guard !isCancelled, dataTask === self.dataTask else {
             completionHandler(.cancel)
             return
         }
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             let status = http.statusCode
+            if status == 416 && currentRequestUsedRange && !retriedFromZeroAfterRangeFailure {
+                retryFromZeroOnQueue()
+                completionHandler(.cancel)
+                return
+            }
             if status == 416 { try? FileManager.default.removeItem(at: partFileURL) }
             let host = originalURL.host ?? "unknown"
             Task { @MainActor in
@@ -224,26 +301,46 @@ final class CachingResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
         responseMIMEType = response.mimeType
         contentTypeUTI = Self.resolveUTI(url: originalURL, mimeType: response.mimeType)
 
-        if let http = response as? HTTPURLResponse, http.statusCode == 206 {
-            if let contentRange = http.value(forHTTPHeaderField: "Content-Range"),
-               let totalPart = contentRange.split(separator: "/").last,
-               let total = Int64(totalPart), total > 0 {
-                expectedLength = total
-            } else if response.expectedContentLength > 0 {
-                guard let total = Self.combinedLength(offset: downloadedBytes, count: response.expectedContentLength) else {
-                    failAllRequests(with: URLError(.badServerResponse))
+        if let http = response as? HTTPURLResponse {
+            let resumeDecision = PartialAudioResumePolicy.validateResumeResponse(
+                httpResponse: http,
+                expectedOffset: currentRequestUsedRange ? downloadedBytes : 0,
+                expectedPartial: currentRequestUsedRange ? verifiedPartial : nil
+            )
+            switch resumeDecision {
+            case .rejectAndDiscard:
+                if currentRequestUsedRange && !retriedFromZeroAfterRangeFailure
+                    && !PartialAudioResumePolicy.isErrorMIMEType(response.mimeType) {
+                    retryFromZeroOnQueue()
                     completionHandler(.cancel)
                     return
                 }
-                expectedLength = total
-            }
-            if let handle = try? FileHandle(forWritingTo: partFileURL) {
-                _ = try? handle.seekToEnd()
-                writeHandle = handle
+                try? FileManager.default.removeItem(at: partFileURL)
+                failAllRequests(with: URLError(.badServerResponse))
+                completionHandler(.cancel)
+                return
+            case .append(let totalLength):
+                expectedLength = totalLength
+                if let handle = try? FileHandle(forWritingTo: partFileURL) {
+                    _ = try? handle.seekToEnd()
+                    writeHandle = handle
+                }
+            case .restartFromZero:
+                // Server returned 200 OK (full content); reset partial file from byte 0.
+                downloadedBytes = 0
+                expectedTotalFromPartial = nil
+                headerValidated = false
+                firstChunkBuffer = Data()
+                expectedLength = max(0, response.expectedContentLength)
+                _ = FileManager.default.createFile(atPath: partFileURL.path, contents: nil)
+                writeHandle = try? FileHandle(forWritingTo: partFileURL)
             }
         } else {
-            // Server returned 200 OK (full content); reset partial file from byte 0.
+            // Non-HTTP response fallback; reset partial file from byte 0.
             downloadedBytes = 0
+            expectedTotalFromPartial = nil
+            headerValidated = false
+            firstChunkBuffer = Data()
             expectedLength = max(0, response.expectedContentLength)
             _ = FileManager.default.createFile(atPath: partFileURL.path, contents: nil)
             writeHandle = try? FileHandle(forWritingTo: partFileURL)
@@ -260,7 +357,25 @@ final class CachingResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard !isCancelled, terminalError == nil, !data.isEmpty else { return }
+        guard !isCancelled, dataTask === self.dataTask, terminalError == nil, !data.isEmpty else { return }
+        if !headerValidated {
+            let needed = max(0, 256 - firstChunkBuffer.count)
+            if needed > 0 {
+                firstChunkBuffer.append(data.prefix(needed))
+            }
+            if PartialAudioResumePolicy.looksLikeErrorPayload(firstChunkBuffer, mimeType: responseMIMEType) {
+                try? writeHandle?.close()
+                writeHandle = nil
+                try? readHandle?.close()
+                readHandle = nil
+                try? FileManager.default.removeItem(at: partFileURL)
+                failAllRequests(with: URLError(.cannotDecodeContentData))
+                return
+            }
+            if firstChunkBuffer.count >= 64 {
+                headerValidated = true
+            }
+        }
         do {
             guard let total = Self.combinedLength(offset: downloadedBytes, count: Int64(data.count)) else {
                 throw URLError(.badServerResponse)
@@ -269,9 +384,11 @@ final class CachingResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
             downloadedBytes = total
             processPendingRequests()
         } catch {
+            let host = originalURL.host ?? "unknown"
+            let summary = LogSanitizer.errorSummary(error)
             Task { @MainActor in
                 LogStore.shared.log(
-                    "边播边存写入失败: \(error.localizedDescription)",
+                    "边播边存写入失败 [host=\(host)]: \(summary)",
                     level: .warning,
                     category: "Cache"
                 )
@@ -281,6 +398,7 @@ final class CachingResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard task === self.dataTask else { return }
         try? writeHandle?.close()
         writeHandle = nil
         self.session?.finishTasksAndInvalidate()
@@ -290,14 +408,21 @@ final class CachingResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
         guard !isCancelled, terminalError == nil else { return }
         if let error {
             let host = originalURL.host ?? "unknown"
+            let summary = LogSanitizer.errorSummary(error)
             Task { @MainActor in
                 LogStore.shared.log(
-                    "边播边存下载中断 [host=\(host)]: \(error.localizedDescription)",
+                    "边播边存下载中断 [host=\(host)]: \(summary)",
                     level: .warning,
                     category: "Cache"
                 )
             }
             failAllRequests(with: error)
+            return
+        }
+
+        if !headerValidated, PartialAudioResumePolicy.looksLikeErrorPayload(firstChunkBuffer, mimeType: responseMIMEType) {
+            try? FileManager.default.removeItem(at: partFileURL)
+            failAllRequests(with: URLError(.cannotDecodeContentData))
             return
         }
 
@@ -321,14 +446,25 @@ final class CachingResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
         let ext = CacheStore.fileExtension(for: originalURL, mimeType: responseMIMEType)
         let key = cacheKey
         let source = partFileURL
+        let lease = partLease
+        let store = cacheStore
+        let host = originalURL.host ?? "unknown"
+        if lease != nil {
+            leaseReleased = true
+        }
         Task.detached(priority: .utility) {
             do {
-                let filename = CacheStore.safeFilename(songId: key, ext: ext)
-                try await CacheStore.shared.storeFile(from: source, songId: key, filename: filename)
+                if let lease {
+                    _ = try await store.commitPlaybackLease(lease, ext: ext)
+                } else {
+                    let filename = CacheStore.safeFilename(songId: key, ext: ext)
+                    try await store.storeFile(from: source, songId: key, filename: filename)
+                }
             } catch {
+                let summary = LogSanitizer.errorSummary(error)
                 await MainActor.run {
                     LogStore.shared.log(
-                        "边播边存落盘失败: \(error.localizedDescription)",
+                        "边播边存落盘失败 [host=\(host)]: \(summary)",
                         level: .warning,
                         category: "Cache"
                     )
@@ -395,6 +531,14 @@ final class CachingResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
     private func failAllRequests(with error: Error) {
         terminalError = error
         dataTask?.cancel()
+        dataTask = nil
+        session?.invalidateAndCancel()
+        session = nil
+        try? writeHandle?.close()
+        writeHandle = nil
+        try? readHandle?.close()
+        readHandle = nil
+        releaseLeaseIfNeededOnQueue(deleteFile: !cacheCommitted)
         for req in pendingRequests where !req.isFinished {
             req.finishLoading(with: error)
         }

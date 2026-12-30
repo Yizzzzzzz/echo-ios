@@ -45,11 +45,20 @@ actor GdMusic {
     private var enabled: Bool { Self.isEnabled }
     private var times = [TimeInterval]()
     private var session = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
+    private var wifiOnlySession = GdMusic.makeWifiOnlySession()
+
+    private static func makeWifiOnlySession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.allowsCellularAccess = false
+        return URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
+    }
 
     private func cancelDisabledRequests() {
         if !enabled {
             session.invalidateAndCancel()
             session = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
+            wifiOnlySession.invalidateAndCancel()
+            wifiOnlySession = Self.makeWifiOnlySession()
         }
     }
 
@@ -62,7 +71,11 @@ actor GdMusic {
             throw URLError(.resourceUnavailable)
         }
         times.append(now)
-        let (data, response) = try await session.data(for: URLRequest(url: url, timeoutInterval: 6))
+        let allowsCellular = PrefetchNetworkPolicy.allowsCellularAccess
+        var urlRequest = URLRequest(url: url, timeoutInterval: 6)
+        urlRequest.allowsCellularAccess = allowsCellular
+        let activeSession = allowsCellular ? session : wifiOnlySession
+        let (data, response) = try await activeSession.data(for: urlRequest)
         guard enabled, let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
             throw URLError(.badServerResponse)
         }

@@ -1041,7 +1041,7 @@ struct LxScriptEngine: Sendable {
             lxLog("跳过仍在阻塞中的 LX 脚本 [\(script.name)]", level: .warning)
             return nil
         }
-        let runtime = ScriptRuntime()
+        let runtime = ScriptRuntime(allowsCellularAccess: PrefetchNetworkPolicy.allowsCellularAccess)
         let value = await withTaskCancellationHandler {
             await withCheckedContinuation { runtime.start(script, song, quality, $0) }
         } onCancel: { runtime.finish("") }
@@ -1146,12 +1146,14 @@ private final class ScriptRuntime: @unchecked Sendable {
     private var session: URLSession?
 
     private let probing: Bool
+    private let allowsCellularAccess: Bool
     private let executionGuard: ScriptExecutionGuard
     private var reportingException = false  // 只在 JS 队列访问
     private var probeValue: String?  // 只在 JS 队列访问
 
-    init(probing: Bool = false) {
+    init(probing: Bool = false, allowsCellularAccess: Bool = true) {
         self.probing = probing
+        self.allowsCellularAccess = allowsCellularAccess
         executionGuard = probing ? .probes : .shared
     }
 
@@ -1297,6 +1299,7 @@ private final class ScriptRuntime: @unchecked Sendable {
         let options = input.object("options")
         let timeout = Double(options.string("timeout")) ?? 5000
         var request = URLRequest(url: url, timeoutInterval: timeout > 0 ? min(5,timeout/1000) : 5)
+        request.allowsCellularAccess = allowsCellularAccess
         request.setValue("Mozilla/5.0 (Linux; Android 13; Mobile)", forHTTPHeaderField: "User-Agent")
         for (key, value) in options.object("headers") { request.setValue(String(describing: value), forHTTPHeaderField: key) }
         let method = options.string("method").uppercased()
@@ -1337,8 +1340,15 @@ private final class ScriptRuntime: @unchecked Sendable {
         // and submit atomically with respect to detaching the session in finish().
         lock.withLock {
             guard !stopped else { return }
-            let active = session ?? URLSession(configuration: .ephemeral)
-            session = active
+            let active: URLSession
+            if let existing = session {
+                active = existing
+            } else {
+                let config = URLSessionConfiguration.ephemeral
+                config.allowsCellularAccess = allowsCellularAccess
+                active = URLSession(configuration: config)
+                session = active
+            }
             active.dataTask(with: request, completionHandler: completion).resume()
         }
     }
