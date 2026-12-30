@@ -987,7 +987,8 @@ final class Batch106PreloadTests: XCTestCase {
             sessionConfiguration: config
         )
         XCTAssertEqual(etagOutcome, .cached)
-        let cachedB = try XCTUnwrap(await store.cachedFileURL(for: "song:etag-change"))
+        let cachedBOpt = await store.cachedFileURL(for: "song:etag-change")
+        let cachedB = try XCTUnwrap(cachedBOpt)
         XCTAssertEqual(try Data(contentsOf: cachedB), audioB, "ETag 变化时绝不可将 A 的前段与 B 的后段拼接")
 
         // 2) Range 请求返回 416 -> 自动回退一次无 Range 完整下载并成功落盘
@@ -1033,7 +1034,8 @@ final class Batch106PreloadTests: XCTestCase {
             sessionConfiguration: config
         )
         XCTAssertEqual(outcome416, .cached)
-        let cached416 = try XCTUnwrap(await store.cachedFileURL(for: "song:range-416"))
+        let cached416Opt = await store.cachedFileURL(for: "song:range-416")
+        let cached416 = try XCTUnwrap(cached416Opt)
         XCTAssertEqual(try Data(contentsOf: cached416), audioA)
 
         // 3) 强 ETag 匹配 + 合法 206 -> 真正续传拼接并得到完整字节
@@ -1079,7 +1081,8 @@ final class Batch106PreloadTests: XCTestCase {
             sessionConfiguration: config
         )
         XCTAssertEqual(resumeOutcome, .cached)
-        let cachedResume = try XCTUnwrap(await store.cachedFileURL(for: "song:resume-ok"))
+        let cachedResumeOpt = await store.cachedFileURL(for: "song:resume-ok")
+        let cachedResume = try XCTUnwrap(cachedResumeOpt)
         XCTAssertEqual(try Data(contentsOf: cachedResume), fullBytes)
     }
 
@@ -1094,7 +1097,8 @@ final class Batch106PreloadTests: XCTestCase {
         let url = try XCTUnwrap(URL(string: "https://cdn.example.com/shared.mp3"))
         let cacheKey = "song:shared|artist"
 
-        let acquired = try XCTUnwrap(await store.acquirePlaybackPartLease(for: cacheKey, remoteURL: url))
+        let acquiredOpt = await store.acquirePlaybackPartLease(for: cacheKey, remoteURL: url)
+        let acquired = try XCTUnwrap(acquiredOpt)
         let writerCount = await store.activeWriterCount(for: cacheKey)
         XCTAssertEqual(writerCount, 1)
 
@@ -1114,7 +1118,8 @@ final class Batch106PreloadTests: XCTestCase {
         XCTAssertEqual(writerCountAfterStale, 0)
 
         // 正常新代次租约提交应原子落盘并释放租约
-        let fresh = try XCTUnwrap(await store.acquirePlaybackPartLease(for: cacheKey, remoteURL: url))
+        let freshOpt = await store.acquirePlaybackPartLease(for: cacheKey, remoteURL: url)
+        let fresh = try XCTUnwrap(freshOpt)
         try Data(repeating: 0x77, count: 2048).write(to: fresh.lease.workingURL)
         let committed = try await store.commitPlaybackLease(fresh.lease, ext: "mp3")
         XCTAssertTrue(committed)
@@ -1354,7 +1359,8 @@ final class Batch106PreloadTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: file3.path))
 
         // 活跃播放租约与未过期片段不被 sweepOrphans 误删，但真正孤儿文件被清理
-        let activeLease = try XCTUnwrap(await store.acquirePlaybackPartLease(for: "active-key", remoteURL: url1, now: t0.addingTimeInterval(120)))
+        let activeLeaseOpt = await store.acquirePlaybackPartLease(for: "active-key", remoteURL: url1, now: t0.addingTimeInterval(120))
+        let activeLease = try XCTUnwrap(activeLeaseOpt)
         try Data(repeating: 0x09, count: 512).write(to: activeLease.lease.workingURL)
         let orphanFile = dir.appendingPathComponent("orphan-leftover.part")
         try Data(repeating: 0xFF, count: 256).write(to: orphanFile)
