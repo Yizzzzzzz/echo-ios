@@ -1,6 +1,13 @@
 import SwiftUI
+import UIKit
 
-private struct SettingsEntrySpec: Identifiable {
+struct SettingsEntrySpec: Identifiable, Equatable {
+    static let autoSkipKeywords = ["自动跳过", "播放失败时自动跳过", "播放时自动跳过不喜欢"]
+    static let playerPage = SettingsEntrySpec(
+        "播放页", icon: "play.square",
+        keywords: ["常亮", "工具栏", "按钮大小", "模糊封面", "模糊强度", "压暗程度", "动态背景", "音频律动"] + autoSkipKeywords
+    )
+
     let id: String
     let title: String
     let icon: String
@@ -21,12 +28,12 @@ private struct SettingsEntrySpec: Identifiable {
     }
 }
 
-private struct SettingsSectionSpec: Identifiable {
+struct SettingsSectionSpec: Identifiable, Equatable {
     let id: String
-    let title: String?
+    let title: String
     let items: [SettingsEntrySpec]
 
-    init(id: String, title: String? = nil, items: [SettingsEntrySpec]) {
+    init(id: String, title: String, items: [SettingsEntrySpec]) {
         self.id = id
         self.title = title
         self.items = items
@@ -35,45 +42,46 @@ private struct SettingsSectionSpec: Identifiable {
 
 @MainActor
 struct SettingsView: View {
+    @Environment(\.compactSidebar) private var compactSidebar
     @EnvironmentObject private var theme: ThemeManager
     @AppStorage(CrashAndSafeModeManager.developerModeKey) private var developerMode = false
     @State private var query = ""
 
-    private var sections: [SettingsSectionSpec] {
+    nonisolated static func sections(developerMode: Bool) -> [SettingsSectionSpec] {
         var list: [SettingsSectionSpec] = [
-            SettingsSectionSpec(id: "accounts", items: [
+            SettingsSectionSpec(id: "accounts", title: "账号与音源", items: [
                 SettingsEntrySpec("第三方平台登录", icon: "person.crop.circle", keywords: ["账号", "网易云", "QQ", "酷狗", "B站", "登录", "Cookie"]),
                 SettingsEntrySpec("自定义音源", icon: "waveform", keywords: ["脚本", "LX", "音源", "GD"])
             ]),
-            SettingsSectionSpec(id: "general", items: [
-                SettingsEntrySpec("通用", icon: "gearshape", keywords: ["搜索历史", "快捷入口", "开发模式", "安全模式"])
+            SettingsSectionSpec(id: "general", title: "常规", items: [
+                SettingsEntrySpec("通用", icon: "gearshape", keywords: ["搜索历史", "快捷入口", "开发模式", "安全模式", "密度", "紧凑", "舒适", "触觉", "震动", "反馈", "旋转", "横屏", "竖屏", "屏幕方向"])
             ]),
             SettingsSectionSpec(id: "playback", title: "播放", items: [
                 SettingsEntrySpec("音质设置", icon: "hifispeaker", keywords: ["无损", "FLAC", "320k", "128k", "试听", "下载音质"]),
                 SettingsEntrySpec("倍速设置", icon: "gauge.with.dots.needle.67percent", keywords: ["倍速", "播放速度"]),
-                SettingsEntrySpec("播放页", icon: "play.square", keywords: ["常亮", "工具栏", "按钮大小"]),
-                SettingsEntrySpec("歌词", icon: "text.quote", keywords: ["逐字", "翻译", "字号", "歌词"])
+                .playerPage,
+                SettingsEntrySpec("歌词", icon: "text.quote", keywords: ["逐字", "翻译", "字号", "歌词", "NLA", "本地对齐", "模型", "逐字歌词本地对齐"])
             ]),
-            SettingsSectionSpec(id: "appearance", items: [
+            SettingsSectionSpec(id: "appearance", title: "外观", items: [
                 SettingsEntrySpec("主题设置", icon: "paintpalette", keywords: ["外观", "深色", "浅色", "种子色", "颜色", "封面取色", "配色"]),
-                SettingsEntrySpec("背景", icon: "photo", keywords: ["壁纸", "背景图", "模糊", "封面背景", "动态背景"]),
+                SettingsEntrySpec("背景", icon: "photo", keywords: ["壁纸", "背景图", "模糊", "封面背景"]),
                 SettingsEntrySpec("首页与启动", icon: "house", keywords: ["启动页", "首页分组", "引导"])
             ]),
-            SettingsSectionSpec(id: "storage", items: [
+            SettingsSectionSpec(id: "storage", title: "存储与数据", items: [
                 SettingsEntrySpec("下载管理", icon: "arrow.down.to.line", keywords: ["下载", "队列", "命名模板"]),
-                SettingsEntrySpec("存储与缓存", icon: "internaldrive", keywords: ["缓存", "清理", "LRU", "空间"])
+                SettingsEntrySpec("存储与缓存", icon: "internaldrive", keywords: ["缓存", "清理", "LRU", "空间"]),
+                SettingsEntrySpec("备份与恢复", icon: "arrow.triangle.2.circlepath", keywords: ["同步", "GitHub", "WebDAV", "加密", "密码", "echo-config", "封面映射"])
             ]),
-            SettingsSectionSpec(id: "sync", items: [
-                SettingsEntrySpec("备份与恢复", icon: "arrow.triangle.2.circlepath", keywords: ["同步", "GitHub", "WebDAV", "加密", "密码", "echo-config", "封面映射"]),
+            SettingsSectionSpec(id: "social", title: "互动", items: [
                 SettingsEntrySpec("一起听", icon: "cloud", keywords: ["房间", "邀请", "同步播放"])
             ]),
-            SettingsSectionSpec(id: "update", items: [
+            SettingsSectionSpec(id: "about", title: "关于", items: [
                 SettingsEntrySpec("软件更新", icon: "arrow.down.circle", keywords: ["版本", "更新日志", "检查更新"])
             ])
         ]
 
         if developerMode {
-            list.append(SettingsSectionSpec(id: "developer", items: [
+            list.append(SettingsSectionSpec(id: "developer", title: "开发与诊断", items: [
                 SettingsEntrySpec("应用日志", icon: "doc.text.magnifyingglass", keywords: ["日志", "Logger", "诊断"]),
                 SettingsEntrySpec("崩溃记录", icon: "exclamationmark.octagon", keywords: ["崩溃", "Crash", "异常"]),
                 SettingsEntrySpec("安全模式", icon: "shield.lefthalf.filled", keywords: ["安全模式", "故障", "重置", "诊断包"])
@@ -82,22 +90,34 @@ struct SettingsView: View {
         return list
     }
 
+    nonisolated static func filteredSections(
+        query: String,
+        developerMode: Bool
+    ) -> [(section: SettingsSectionSpec, items: [SettingsEntrySpec])] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let all = sections(developerMode: developerMode)
+        guard !trimmed.isEmpty else {
+            return all.map { ($0, $0.items) }
+        }
+        return all.compactMap { section in
+            if section.title.localizedCaseInsensitiveContains(trimmed) {
+                return (section, section.items)
+            }
+            let visible = section.items.filter { $0.matches(trimmed) }
+            return visible.isEmpty ? nil : (section, visible)
+        }
+    }
+
     var body: some View {
+        let filtered = Self.filteredSections(query: query, developerMode: developerMode)
         List {
-            ForEach(sections) { section in
-                let visible = section.items.filter { $0.matches(query) }
-                if !visible.isEmpty {
-                    if let title = section.title {
-                        Section(title) {
-                            ForEach(visible) { item in
-                                entry(item)
-                            }
-                        }
-                    } else {
-                        Section {
-                            ForEach(visible) { item in
-                                entry(item)
-                            }
+            if filtered.isEmpty {
+                ContentUnavailableView.search(text: query)
+            } else {
+                ForEach(filtered, id: \.section.id) { section, visible in
+                    Section(section.title) {
+                        ForEach(visible) { item in
+                            entry(item)
                         }
                     }
                 }
@@ -105,8 +125,12 @@ struct SettingsView: View {
         }
         .listStyle(.insetGrouped)
         .navigationTitle("设置")
-        .navigationBarTitleDisplayMode(.large)
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索设置或关键词")
+        .navigationBarTitleDisplayMode(compactSidebar ? .inline : .large)
+        .searchable(
+            text: $query,
+            placement: .navigationBarDrawer(displayMode: compactSidebar ? .automatic : .always),
+            prompt: "搜索设置或关键词"
+        )
     }
 
     @ViewBuilder
@@ -124,7 +148,14 @@ struct SettingsView: View {
         case "主题设置":
             NavigationLink { ThemeSettings() } label: { label }
         case "播放页":
-            NavigationLink { PlayerPageSettingsView() } label: { label }
+            NavigationLink { PlayerPageSettingsView() } label: {
+                let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !term.isEmpty && SettingsEntrySpec.autoSkipKeywords.contains(where: { $0.localizedCaseInsensitiveContains(term) }) {
+                    Label("播放页 · 自动跳过", systemImage: item.icon)
+                } else {
+                    label
+                }
+            }
         case "背景":
             NavigationLink { BackgroundSettingsView() } label: { label }
         case "首页与启动":
@@ -191,17 +222,42 @@ private struct PlaybackRateSettingsView: View {
 @MainActor
 private struct GeneralSettingsView: View {
     @AppStorage(EchoAppStorageKeys.recordSearchHistory) private var recordSearchHistory = true
+    @AppStorage(EchoAppStorageKeys.listDensity) private var listDensityRaw = EchoListDensity.comfortable.rawValue
+    @AppStorage(EchoAppStorageKeys.hapticsEnabled) private var hapticsEnabled = true
+    @AppStorage(EchoAppStorageKeys.allowLandscapeRotation) private var allowLandscapeRotation = true
     @AppStorage(CrashAndSafeModeManager.developerModeKey) private var developerMode = false
 
     var body: some View {
         List {
+            Section {
+                Picker("列表密度", selection: $listDensityRaw) {
+                    ForEach(EchoListDensity.allCases) { item in
+                        Text(item.displayName).tag(item.rawValue)
+                    }
+                }
+                .pickerStyle(.segmented)
+                Toggle("触觉反馈", isOn: $hapticsEnabled)
+            } header: {
+                Text("界面与交互")
+            } footer: {
+                Text("列表密度影响歌曲行高与间距；开启触觉反馈后，播放、暂停、切歌与收藏等关键操作将触发轻触震动。")
+            }
+            if UIDevice.current.userInterfaceIdiom == .phone {
+                Section {
+                    Toggle("允许横屏旋转", isOn: $allowLandscapeRotation)
+                        .onChange(of: allowLandscapeRotation) { _, _ in
+                            EchoOrientationController.applyCurrentPreference()
+                        }
+                } header: {
+                    Text("屏幕方向")
+                } footer: {
+                    Text("关闭后应用将锁定竖屏；开启后跟随设备方向，不会改变系统控制中心的屏幕旋转锁定。")
+                }
+            }
             Section("搜索") {
                 Toggle("记录搜索历史", isOn: $recordSearchHistory)
             }
             Section("我的页面") {
-                NavigationLink("置顶快捷入口") {
-                    PinnedShortcutsSettingsView()
-                }
                 NavigationLink("分类标签顺序") {
                     MineCategoryOrderSettingsView()
                 }
@@ -358,6 +414,66 @@ private struct MineCategoryOrderSettingsView: View {
     }
 }
 
+enum ThemePresetSelection {
+    static func isCoverColorSelected(coverColorEnabled: Bool) -> Bool {
+        coverColorEnabled
+    }
+
+    static func isPlatformThemeSelected(
+        _ theme: EchoTheme,
+        current: EchoTheme,
+        useCustomSeedColor: Bool,
+        coverColorEnabled: Bool
+    ) -> Bool {
+        !coverColorEnabled && !useCustomSeedColor && current == theme
+    }
+
+    static func isSeedPresetSelected(
+        _ hex: String,
+        seedColorHex: String,
+        useCustomSeedColor: Bool,
+        coverColorEnabled: Bool
+    ) -> Bool {
+        !coverColorEnabled
+            && useCustomSeedColor
+            && seedColorHex.caseInsensitiveCompare(hex) == .orderedSame
+    }
+
+    @MainActor
+    static func selectCoverColor(
+        theme: ThemeManager,
+        coverColor: CoverColorStore
+    ) {
+        theme.useCustomSeedColor = false
+        coverColor.isEnabled = true
+        theme.coverPalette = coverColor.palette
+    }
+
+    @MainActor
+    static func selectPlatformTheme(
+        _ item: EchoTheme,
+        theme: ThemeManager,
+        coverColor: CoverColorStore
+    ) {
+        theme.current = item
+        theme.useCustomSeedColor = false
+        coverColor.isEnabled = false
+        theme.coverPalette = nil
+    }
+
+    @MainActor
+    static func selectSeedColor(
+        hex: String,
+        theme: ThemeManager,
+        coverColor: CoverColorStore
+    ) {
+        theme.seedColorHex = hex
+        theme.useCustomSeedColor = true
+        coverColor.isEnabled = false
+        theme.coverPalette = nil
+    }
+}
+
 @MainActor
 private struct ThemeSettings: View {
     @EnvironmentObject private var theme: ThemeManager
@@ -367,8 +483,11 @@ private struct ThemeSettings: View {
         Binding(
             get: { ThemeColorHelper.color(fromHex: theme.seedColorHex) ?? theme.current.accentColor },
             set: { newColor in
-                theme.seedColorHex = ThemeColorHelper.hexString(from: newColor)
-                theme.useCustomSeedColor = true
+                ThemePresetSelection.selectSeedColor(
+                    hex: ThemeColorHelper.hexString(from: newColor),
+                    theme: theme,
+                    coverColor: coverColor
+                )
             }
         )
     }
@@ -390,9 +509,18 @@ private struct ThemeSettings: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 12) {
                             ForEach(ThemeManager.seedPresets, id: \.hex) { preset in
-                                let selected = theme.seedColorHex.caseInsensitiveCompare(preset.hex) == .orderedSame
+                                let selected = ThemePresetSelection.isSeedPresetSelected(
+                                    preset.hex,
+                                    seedColorHex: theme.seedColorHex,
+                                    useCustomSeedColor: theme.useCustomSeedColor,
+                                    coverColorEnabled: coverColor.isEnabled
+                                )
                                 Button {
-                                    theme.seedColorHex = preset.hex
+                                    ThemePresetSelection.selectSeedColor(
+                                        hex: preset.hex,
+                                        theme: theme,
+                                        coverColor: coverColor
+                                    )
                                 } label: {
                                     VStack(spacing: 4) {
                                         Circle()
@@ -420,26 +548,38 @@ private struct ThemeSettings: View {
             } header: {
                 Text("种子色")
             } footer: {
-                Text("开启后将基于所选种子色派生强调色与容器色；关闭时恢复使用下方平台主题配色。")
+                Text("开启后仅改变强调色与选中态，不改变页面背景；关闭时恢复使用下方平台主题预设。")
             }
 
-            Section("平台主题预设") {
+            Section {
                 ForEach(EchoTheme.allCases) { item in
                     Button {
-                        theme.current = item
-                        theme.useCustomSeedColor = false
+                        ThemePresetSelection.selectPlatformTheme(
+                            item,
+                            theme: theme,
+                            coverColor: coverColor
+                        )
                     } label: {
                         HStack(spacing: 12) {
                             Circle().fill(item.accentColor).frame(width: 24, height: 24)
                             Text(item.displayName).foregroundStyle(.primary)
                             Spacer()
-                            if !theme.useCustomSeedColor && theme.current == item {
+                            if ThemePresetSelection.isPlatformThemeSelected(
+                                item,
+                                current: theme.current,
+                                useCustomSeedColor: theme.useCustomSeedColor,
+                                coverColorEnabled: coverColor.isEnabled
+                            ) {
                                 Image(systemName: "checkmark").foregroundStyle(.tint)
                             }
                         }
                     }
                     .buttonStyle(.plain)
                 }
+            } header: {
+                Text("平台主题预设")
+            } footer: {
+                Text("仅改变强调色与选中态，不改变页面背景。")
             }
 
             Section {
@@ -464,7 +604,7 @@ private struct ThemeSettings: View {
             } header: {
                 Text("封面取色")
             } footer: {
-                Text("开启后，播放页背景渐变与强调色将自动跟随当前歌曲封面主色；关闭或无封面时回退至平台主题配色。")
+                Text("开启后仅随当前歌曲封面主色改变强调色与选中态，不改变页面背景；关闭或无封面时回退至上方主题设置。")
             }
         }
         .listStyle(.insetGrouped)

@@ -10,6 +10,19 @@ struct CoverColorRGB: Equatable, Sendable {
     var color: Color {
         Color(red: r, green: g, blue: b)
     }
+
+    func clampedBrightness(min minB: CGFloat, max maxB: CGFloat) -> Color {
+        let uiColor = UIColor(red: r, green: g, blue: b, alpha: 1)
+        var h: CGFloat = 0
+        var s: CGFloat = 0
+        var v: CGFloat = 0
+        var a: CGFloat = 0
+        guard uiColor.getHue(&h, saturation: &s, brightness: &v, alpha: &a) else {
+            return color
+        }
+        let clampedV = Swift.min(maxB, Swift.max(minB, v))
+        return Color(uiColor: UIColor(hue: h, saturation: s, brightness: clampedV, alpha: a))
+    }
 }
 
 /// 148 封面取色调色板
@@ -148,20 +161,22 @@ enum CoverColorExtractor {
 
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-        guard let context = CGContext(
-            data: &buffer,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: bytesPerRow,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo
-        ) else {
-            return nil
+        // CGContext 持有调用方的像素指针，创建和绘制必须在同一次借用期间完成。
+        let drawn = buffer.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) -> Bool in
+            guard let pixels = bytes.baseAddress, let context = CGContext(
+                data: pixels,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo
+            ) else { return false }
+            context.interpolationQuality = .low
+            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
         }
-
-        context.interpolationQuality = .low
-        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+        guard drawn else { return nil }
         return extractPalette(from: buffer)
     }
 
@@ -262,18 +277,23 @@ final class CoverColorStore: ObservableObject {
         }
     }
 
+    func cachedPalette(for url: URL?) -> CoverColorPalette? {
+        guard let url else { return nil }
+        return cache[url]
+    }
+
     func update(coverURL: URL?) {
         latestURL = coverURL
         activeTask?.cancel()
         activeTask = nil
 
-        guard isEnabled, let url = coverURL else {
+        guard let url = coverURL else {
             palette = nil
             return
         }
 
         if let cached = cache[url] {
-            palette = cached
+            palette = isEnabled ? cached : nil
             return
         }
 
@@ -282,7 +302,7 @@ final class CoverColorStore: ObservableObject {
             guard !Task.isCancelled, let self, self.latestURL == url else { return }
             if let extracted {
                 self.storeInCache(extracted, for: url)
-                self.palette = extracted
+                self.palette = self.isEnabled ? extracted : nil
             } else {
                 self.palette = nil
             }
@@ -301,18 +321,7 @@ final class CoverColorStore: ObservableObject {
     }
 
     private nonisolated static func loadAndExtract(url: URL) async -> CoverColorPalette? {
-        do {
-            let data: Data
-            if url.isFileURL {
-                data = try Data(contentsOf: url)
-            } else {
-                let (fetched, _) = try await URLSession.shared.data(from: url)
-                data = fetched
-            }
-            guard !Task.isCancelled, let image = UIImage(data: data) else { return nil }
-            return CoverColorExtractor.extractPalette(from: image)
-        } catch {
-            return nil
-        }
+        guard let image = await CoverImageCache.shared.image(for: url), !Task.isCancelled else { return nil }
+        return CoverColorExtractor.extractPalette(from: image)
     }
 }

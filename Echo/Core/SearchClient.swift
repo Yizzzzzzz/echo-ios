@@ -2,7 +2,6 @@ import Foundation
 // Immutable scaffold value types. Swift 5.9 requires unchecked conformance outside their defining file.
 extension Platform: @unchecked Sendable {}
 extension Song: @unchecked Sendable {}
-extension ResolvedAudio: @unchecked Sendable {}
 
 typealias JSONObject = [String: Any]
 
@@ -67,9 +66,11 @@ struct SearchClient: Sendable {
         return req.object("data")
     }
 
-    func bili(_ path: String, params: [String: String]) async throws -> JSONObject {
+    func bili(_ path: String, params: [String: String], subtitleCookie: String? = nil) async throws -> JSONObject {
         let base = "https://api.bilibili.com/x/"
-        let nav = try await get(base + "web-interface/nav", headers: Self.biliHeaders)
+        var headers = Self.biliHeaders
+        if path == "player/wbi/v2" { headers["Cookie"] = subtitleCookie }
+        let nav = try await get(base + "web-interface/nav", headers: headers)
         let images = nav.object("data").object("wbi_img")
         let key = Array(["img_url", "sub_url"].compactMap {
             URL(string: images.string($0))?.deletingPathExtension().lastPathComponent
@@ -80,7 +81,7 @@ struct SearchClient: Sendable {
         values["wts"] = String(Int(Date().timeIntervalSince1970))
         let args = query(values)
         let signature = lxMD5(args + String(indices.map { key[$0] }))
-        let root = try await get(base + path + "?" + args + "&w_rid=" + signature, headers: Self.biliHeaders)
+        let root = try await get(base + path + "?" + args + "&w_rid=" + signature, headers: headers)
         guard root.string("code") == "0" else { throw URLError(.badServerResponse) }
         return root.object("data")
     }
@@ -116,6 +117,16 @@ struct SearchClient: Sendable {
                 guard legacy.string("code") == "0" else { throw URLError(.badServerResponse) }
                 return try Self.parse(platform, legacy.object("data").object("song")["list"])
             }
+        case .ximalaya:
+            let cookie = await MainActor.run {
+                PlatformCredentialStore.shared.loadCredentialIfEnabled(for: .ximalaya)
+            }
+            return try await XimalayaClient(session: session).searchTracks(
+                keyword: keyword,
+                page: p,
+                pageSize: n,
+                cookie: cookie
+            )
         }
         let root = try await get(path, headers: ["Referer":"https://music.163.com/"])
         let songs: [Song]
@@ -129,7 +140,7 @@ struct SearchClient: Sendable {
             let groups = root.object("songResultData")["resultList"]
             songs = try Self.parse(platform, (groups as? [[JSONObject]])?.flatMap { $0 } ?? groups)
         case .kugou: songs = try Self.parse(platform, root.object("data")["info"])
-        default: throw URLError(.unsupportedURL)
+        case .bilibili, .qq, .ximalaya: throw URLError(.unsupportedURL)
         }
         guard includeCovers, platform == .kugou else { return songs }
         let ids = Set(songs.compactMap { $0.raw["albumId"] }).subtracting(["","0"])
@@ -148,7 +159,7 @@ struct SearchClient: Sendable {
         try Task.checkCancellation()
         return songs.map { song in
             Song(platform: platform, platformId: song.platformId, title: song.title, artist: song.artist,
-                 album: song.album, coverURL: covers[song.raw["albumId"] ?? ""], duration: song.duration, raw: song.raw)
+                 album: song.album, coverURL: covers[song.raw["albumId"] ?? ""], duration: song.duration, raw: song.raw, artistId: song.artistId)
         }
     }
 
@@ -159,6 +170,11 @@ struct SearchClient: Sendable {
 
     static func parse(_ platform: Platform, _ input: Any?) throws -> [Song] {
         guard let rows = input as? [JSONObject] else { throw URLError(.cannotParseResponse) }
+        if platform == .ximalaya {
+            let songs = try XimalayaClient.parseSearchTracks(["tracks": rows])
+            if songs.isEmpty && !rows.isEmpty { throw URLError(.cannotParseResponse) }
+            return songs
+        }
         let songs = rows.compactMap { row -> Song? in
             func clean(_ text: String) -> String {
                 text.replacingOccurrences(of: "&nbsp;", with: " ").replacingOccurrences(of: "&amp;", with: "&")
@@ -167,12 +183,15 @@ struct SearchClient: Sendable {
             func names(_ key: String) -> String { row.rows(key).map { $0.string("name") }.joined(separator: "、") }
             let s = row.string
             var id = s("id"), title = s("name"), artist = "", album = "", albumID = "", image = ""
+            var artistID: String? = nil
             var duration = Double(s("duration"))
             var raw = Dictionary(uniqueKeysWithValues: row.keys.map { ($0, s($0)) })
             switch platform {
             case .netease:
                 let al = row.object("al")
                 artist = names("ar"); album = al.string("name"); albumID = al.string("id")
+                let firstArId = row.rows("ar").first?.string("id") ?? ""
+                if !firstArId.isEmpty { artistID = firstArId }
                 image = al.string("picUrl")
                 if !image.isEmpty && !image.contains("?") { image += "?param=300y300" }
                 duration = Double(s("dt")).map { $0 / 1000 }
@@ -195,19 +214,27 @@ struct SearchClient: Sendable {
                 raw["formats"] = row.rows("rateFormats").map { $0.string("formatType") }.joined(separator: ",")
             case .bilibili:
                 id = s("bvid"); title = s("title"); artist = s("author"); image = s("pic")
+                // Video search returns the first page, sometimes with its CID.
+                if s("p").isEmpty, s("page").isEmpty, s("subAudioId").isEmpty { raw["p"] = "1" }
+                let mid = s("mid")
+                if !mid.isEmpty { artistID = mid }
                 duration = s("duration").split(separator: ":").compactMap { Double($0) }.reduce(0) { $0 * 60 + $1 }
             case .qq:
                 id = s("mid").isEmpty ? s("songmid") : s("mid")
                 title = s("title").isEmpty ? (title.isEmpty ? s("songname") : title) : s("title")
                 artist = names("singer"); duration = Double(s("interval"))
+                let firstSingerMid = row.rows("singer").first?.string("mid") ?? ""
+                if !firstSingerMid.isEmpty { artistID = firstSingerMid }
                 album = row.object("album").string("name"); albumID = row.object("album").string("mid")
                 if albumID.isEmpty { albumID = s("albummid"); album = s("albumname") }
                 if !albumID.isEmpty { image = "https://y.qq.com/music/photo_new/T002R800x800M000" + albumID + ".jpg" }
+            case .ximalaya:
+                return nil
             }
             raw["albumId"] = albumID
             guard !id.isEmpty, !clean(title).isEmpty else { return nil }
             return Song(platform: platform, platformId: id, title: clean(title), artist: clean(artist),
-                        album: clean(album), coverURL: cover(image), duration: duration, raw: raw)
+                        album: clean(album), coverURL: cover(image), duration: duration, raw: raw, artistId: artistID)
         }
         if songs.isEmpty && !rows.isEmpty { throw URLError(.cannotParseResponse) }
         return songs

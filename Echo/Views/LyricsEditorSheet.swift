@@ -6,32 +6,39 @@ struct LyricsEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var library: LibraryStore
+    @EnvironmentObject private var theme: ThemeManager
 
     @State private var lrcText = ""
+    @State private var originalText = ""
+    @State private var song: Song?
     @State private var searchKeyword = ""
     @State private var candidates: [LyricCandidate] = []
     @State private var isSearching = false
     @State private var statusMessage: String?
+    @State private var restoreConfirmation = DestructiveConfirmationState<String>()
 
     private let client = LyricsClient()
-
-    private var song: Song? { player.currentSong }
 
     var body: some View {
         NavigationStack {
             List {
-                if let song {
-                    Section("偏移微调") {
-                        Stepper(
-                            value: Binding(
-                                get: { player.lyricOffsetSteps },
-                                set: { player.setLyricOffset($0) }
-                            ),
-                            in: -600...600
-                        ) {
-                            Text(String(format: "歌词延迟 %+.1f 秒", player.lyricOffset))
-                                .monospacedDigit()
+                if let song, song.platform == .ximalaya {
+                    ContentUnavailableView(
+                        "不支持歌词编辑",
+                        systemImage: "doc.text",
+                        description: Text("喜马拉雅有声内容仅展示声音文稿，不支持手动歌词编辑或跨平台歌词匹配。")
+                    )
+                } else if let song {
+                    if song.id == player.currentSong?.id {
+                        Section {
+                            LyricOffsetControlView()
+                        } header: {
+                            Text("偏移微调")
+                        } footer: {
+                            Text("正值延后歌词显示，负值提前歌词显示（每次 ±0.5 秒），与当前来源默认偏移叠加生效。")
                         }
+                    } else {
+                        Text("正在编辑《\(library.displaySong(song).title)》，保存只会修改这首歌。")
                     }
 
                     Section {
@@ -48,10 +55,19 @@ struct LyricsEditorSheet: View {
                         HStack {
                             TextField("搜索候选歌词关键词", text: $searchKeyword)
                                 .textFieldStyle(.roundedBorder)
-                            Button("搜索") {
+                            Button {
                                 Task { await searchCandidates() }
+                            } label: {
+                                Text("搜索")
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
+                                    .foregroundStyle(theme.onAccentColor)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .background(theme.accentColor, in: Capsule(style: .continuous))
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.plain)
+                            .opacity((isSearching || searchKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ? 0.45 : 1)
                             .disabled(isSearching || searchKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
 
@@ -85,9 +101,7 @@ struct LyricsEditorSheet: View {
                     if LyricsOverrideStore.hasOverride(for: song.id) {
                         Section {
                             Button("恢复原版歌词", role: .destructive) {
-                                LyricsOverrideStore.removeOverride(for: song.id)
-                                player.reloadLyrics()
-                                dismiss()
+                                restoreConfirmation.request(song.id)
                             }
                         }
                     }
@@ -115,32 +129,56 @@ struct LyricsEditorSheet: View {
                         saveOverride()
                     }
                     .fontWeight(.semibold)
-                    .disabled(song == nil)
+                    .disabled(song == nil || song?.platform == .ximalaya)
                 }
             }
-            .onAppear {
-                if let song {
+            .onChange(of: player.currentSong?.id, initial: true) { _, _ in
+                // 切歌时保留草稿和原编辑目标，避免误写下一首。
+                if self.song == nil, let song = player.currentSong {
+                    self.song = song
                     let display = library.displaySong(song)
                     searchKeyword = "\(display.title) \(display.artist)"
                     if let saved = LyricsOverrideStore.overrideText(for: song.id) {
                         lrcText = saved
                     } else {
-                        lrcText = LyricsClient.formatLRC(player.lyrics)
+                        lrcText = LyricsClient.formatLRC(player.originalLyrics, preserveWords: true)
                     }
+                    originalText = lrcText
                 }
             }
+            .echoDestructiveConfirmation($restoreConfirmation) { _ in
+                DestructiveConfirmationSpec(
+                    title: "恢复原版歌词？",
+                    message: "将删除这首歌曲的自定义歌词覆盖并恢复为在线/原版歌词，已编辑的内容无法恢复。",
+                    confirmTitle: "恢复原版歌词"
+                )
+            } onConfirm: { songId in
+                LyricsOverrideStore.removeOverride(for: songId)
+                if player.currentSong?.id == songId { player.reloadLyrics() }
+                dismiss()
+            }
         }
+        .echoPresentedSemanticReset()
     }
 
     private func saveOverride() {
-        guard let song else { return }
+        // 微调已即时保存。未编辑的 LRC 再写成自定义歌词会丢掉逐字时间和来源偏移。
+        guard let song, lrcText != originalText else {
+            dismiss()
+            return
+        }
         let trimmed = lrcText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
+        if trimmed.isEmpty && !song.isBiliSubtitleEligible {
+            // 清空保存等同恢复原版：已有自定义歌词时走二次确认，不可绕过。
+            if LyricsOverrideStore.hasOverride(for: song.id) {
+                restoreConfirmation.request(song.id)
+                return
+            }
             LyricsOverrideStore.removeOverride(for: song.id)
         } else {
-            LyricsOverrideStore.saveOverride(lrcText, for: song.id)
+            LyricsOverrideStore.saveOverride(trimmed.isEmpty ? "" : lrcText, for: song.id)
         }
-        player.reloadLyrics()
+        if player.currentSong?.id == song.id { player.reloadLyrics() }
         dismiss()
     }
 
@@ -152,7 +190,7 @@ struct LyricsEditorSheet: View {
         do {
             candidates = try await client.searchCandidates(
                 keyword: searchKeyword,
-                duration: player.duration > 0 ? player.duration : song.duration,
+                duration: player.currentSong?.id == song.id && player.duration > 0 ? player.duration : song.duration,
                 hash: song.raw["hash"] ?? ""
             )
             if candidates.isEmpty {
@@ -168,7 +206,7 @@ struct LyricsEditorSheet: View {
         statusMessage = nil
         defer { isSearching = false }
         do {
-            let downloaded = try await client.downloadCandidate(candidate)
+            let downloaded = try await client.downloadCandidate(candidate, preferWords: player.preferWordLyrics)
             if downloaded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 statusMessage = "该候选歌词为空，请尝试其他条目。"
             } else {

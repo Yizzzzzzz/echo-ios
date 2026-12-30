@@ -3,17 +3,32 @@ options:
   bundleIdPrefix: com.kangkang
   deploymentTarget:
     iOS: "17.0"
+packages:
+  ExecuTorch:
+    url: https://github.com/pytorch/executorch.git
+    # 上游无 swiftpm-1.5.1 分支（v1.5.1 标签的 Package.swift 需本地 CMake 构建），
+    # 预构建 XCFramework 最新为 swiftpm-1.5.0；模型 1.5.1 导出与 1.5.0 运行时兼容性待真机验证。
+    branch: swiftpm-1.5.0
 targets:
   Echo:
     type: application
     platform: iOS
     sources: [Echo]
+    dependencies:
+      - sdk: MediaToolbox.framework
+      - package: ExecuTorch
+        # iOS 的通用 CPU 产品包含 portable 回退，供 expand_copy 和 split_with_sizes_copy 使用。
+        products: [executorch, backend_xnnpack, kernels_optimized]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.kangkang.echo
-        MARKETING_VERSION: "0.1.0"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "1.0.5"
+        CURRENT_PROJECT_VERSION: "20261232"
+        # ExecuTorch 后端和算子核依赖静态注册。
+        OTHER_LDFLAGS: "$(inherited) -all_load"
         SWIFT_VERSION: "5.0"
+        CLANG_ENABLE_OBJC_ARC: YES
+        SWIFT_OBJC_BRIDGING_HEADER: Echo/Player/EchoAudioTap.h
         TARGETED_DEVICE_FAMILY: "1,2"
         INFOPLIST_FILE: Echo/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -26,4 +41,5 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.kangkang.echo.tests
+        CLANG_ENABLE_OBJC_ARC: YES
         GENERATE_INFOPLIST_FILE: YES

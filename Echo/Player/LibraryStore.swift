@@ -13,13 +13,23 @@ private struct PersistedLibrary: Codable {
     var overrides: [String: TrackOverride]?
     var playedAt: [String: Date]?
     var history: [UUID: [PlaylistSnapshot]]?
+    var favoriteXimalayaAlbums: [FavoriteXimalayaAlbum]?
 }
 
 @MainActor
 final class LibraryStore: ObservableObject {
+    static let defaultSnapshotLimit = 20
+    static let largePlaylistSongThreshold = 200
+    static let largePlaylistSnapshotLimit = 3
+
+    static func snapshotLimit(forSongCount count: Int) -> Int {
+        count > largePlaylistSongThreshold ? largePlaylistSnapshotLimit : defaultSnapshotLimit
+    }
+
     @Published private(set) var favorites: [Song] = []
     @Published private(set) var recentlyPlayed: [Song] = []
     @Published private(set) var playlists: [UserPlaylist] = []
+    @Published private(set) var favoriteXimalayaAlbums: [FavoriteXimalayaAlbum] = []
     @Published private(set) var searchHistory: [String] = []
     @Published private(set) var playCounts: [String: Int] = [:]
     @Published private(set) var dislikes: [Song] = []
@@ -29,10 +39,12 @@ final class LibraryStore: ObservableObject {
     private var loadFailure: Error?
     private var playedAt: [String: Date] = [:]
     private let maxSearchHistoryCount = 20
+    private static let writes = DispatchQueue(label: "echo.library.writes", qos: .utility)
     private let fileURL: URL
     private let covers: URL
 
     init(directory: URL? = nil) {
+        Self.writes.sync {}
         let manager = FileManager.default
         let documents = manager.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let support = manager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? documents
@@ -61,7 +73,8 @@ final class LibraryStore: ObservableObject {
                 album: base.album,
                 coverURL: mappedCover,
                 duration: base.duration,
-                raw: base.raw
+                raw: base.raw,
+                artistId: base.artistId
             )
         }
         return base
@@ -78,22 +91,130 @@ final class LibraryStore: ObservableObject {
 
     func restore(_ song: Song) {
         overrides[song.id] = nil
+        CoverUrlMappingStore.shared.remove(for: song.id)
+        LyricsOverrideStore.removeOverride(for: song.id)
         save()
     }
 
     func isFavorite(_ song: Song) -> Bool { favorites.contains { $0.id == song.id } }
 
     func toggleFavorite(_ song: Song) {
-        if isFavorite(song) { favorites.removeAll { $0.id == song.id } }
-        else { favorites.insert(song, at: 0) }
-        save()
+        let sanitized = song.strippingXimalayaIntro()
+        var updated = favorites
+        if isFavorite(sanitized) { updated.removeAll { $0.id == sanitized.id } }
+        else { updated.insert(sanitized, at: 0) }
+        if commitFavorites(updated) { EchoHaptics.impact(.medium) }
+    }
+
+    // MARK: - Favorite Ximalaya Albums (轻量元数据指针，零曲目数组)
+
+    func isFavoriteXimalayaAlbum(_ albumId: String) -> Bool {
+        let cleanId = albumId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return false }
+        return favoriteXimalayaAlbums.contains { $0.albumId == cleanId }
+    }
+
+    func favoriteXimalayaAlbum(for albumId: String) -> FavoriteXimalayaAlbum? {
+        let cleanId = albumId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return nil }
+        return favoriteXimalayaAlbums.first { $0.albumId == cleanId }
+    }
+
+    @discardableResult
+    func toggleFavoriteXimalayaAlbum(_ album: FavoriteXimalayaAlbum) -> Bool {
+        let cleanId = album.albumId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return false }
+        var updated = favoriteXimalayaAlbums
+        let nowFavorited: Bool
+        if let idx = updated.firstIndex(where: { $0.albumId == cleanId }) {
+            updated.remove(at: idx)
+            nowFavorited = false
+        } else {
+            let normalized = FavoriteXimalayaAlbum(
+                albumId: cleanId,
+                title: album.title.isEmpty ? "喜马拉雅专辑" : album.title,
+                coverURL: album.coverURL,
+                anchorName: album.anchorName,
+                trackCount: album.trackCount,
+                addedAt: album.addedAt
+            )
+            updated.insert(normalized, at: 0)
+            nowFavorited = true
+        }
+        var next = payload
+        next.favoriteXimalayaAlbums = updated
+        do {
+            try write(next)
+            favoriteXimalayaAlbums = updated
+            EchoHaptics.impact(.medium)
+            return nowFavorited
+        } catch {
+            saveError = error.localizedDescription
+            return isFavoriteXimalayaAlbum(cleanId)
+        }
+    }
+
+    func removeFavoriteXimalayaAlbum(_ albumId: String) {
+        let cleanId = albumId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return }
+        let updated = favoriteXimalayaAlbums.filter { $0.albumId != cleanId }
+        guard updated != favoriteXimalayaAlbums else { return }
+        var next = payload
+        next.favoriteXimalayaAlbums = updated
+        do {
+            try write(next)
+            favoriteXimalayaAlbums = updated
+        } catch {
+            saveError = error.localizedDescription
+        }
+    }
+
+    // 与批量添加走同一归档和串行写入路径。保存成功后才通知界面和同步订阅者。
+    @discardableResult
+    private func commitFavorites(_ updated: [Song]) -> Bool {
+        guard updated != favorites else { return false }
+        var next = payload
+        next.favorites = updated
+        do {
+            try write(next)
+            favorites = updated
+            return true
+        } catch {
+            saveError = error.localizedDescription
+            return false
+        }
+    }
+
+    func removeFavorites(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        commitFavorites(favorites.filter { !ids.contains($0.id) })
+    }
+
+    func reorderFavorites(from offsets: IndexSet, to destination: Int) {
+        guard validSongListEdit(count: favorites.count, offsets: offsets, destination: destination) else { return }
+        var updated = favorites
+        updated.move(fromOffsets: offsets, toOffset: destination)
+        commitFavorites(updated)
+    }
+
+    /// 将「我喜欢」中的多首歌曲加入目标自建歌单（原子落盘）。
+    func copyFavorites(_ ids: Set<String>, to targetPlaylistId: UUID) {
+        guard !ids.isEmpty else { return }
+        let items = favorites.filter { ids.contains($0.id) }
+        guard !items.isEmpty else { return }
+        do {
+            _ = try addSongs(items, to: .playlist(targetPlaylistId))
+        } catch {
+            saveError = error.localizedDescription
+        }
     }
 
     func isDisliked(_ song: Song) -> Bool { dislikes.contains { $0.id == song.id } }
 
     func toggleDislike(_ song: Song) {
-        if isDisliked(song) { dislikes.removeAll { $0.id == song.id } }
-        else { dislikes.insert(song, at: 0) }
+        let sanitized = song.strippingXimalayaIntro()
+        if isDisliked(sanitized) { dislikes.removeAll { $0.id == sanitized.id } }
+        else { dislikes.insert(sanitized, at: 0) }
         save()
     }
 
@@ -113,15 +234,23 @@ final class LibraryStore: ObservableObject {
     }
 
     func recordPlayed(_ song: Song) {
-        playCounts[song.id, default: 0] += 1
-        PlayEventStore.shared.record(song: song)
+        let sanitized = song.strippingXimalayaIntro()
+        playCounts[sanitized.id, default: 0] += 1
+        PlayEventStore.shared.record(song: sanitized)
         // A clock change or future-dated import must not hide a new local play.
         let now = Date()
-        let previous = recents.filter { $0.song.id != song.id }.map {
+        let previous = recents.filter { $0.song.id != sanitized.id }.map {
             RecentPlay(song: $0.song, playedAt: min(now, $0.playedAt))
         }
-        setRecents(RecentPlay.merged([RecentPlay(song: song, playedAt: now)] + previous))
-        save()
+        setRecents(RecentPlay.merged([RecentPlay(song: sanitized, playedAt: now)] + previous))
+        guard loadFailure == nil else { return }
+        Self.writes.async { [weak self, payload, fileURL] in
+            do { try JSONEncoder().encode(payload).write(to: fileURL, options: .atomic) }
+            catch {
+                let message = error.localizedDescription
+                Task { @MainActor [weak self] in self?.saveError = message }
+            }
+        }
     }
 
     func clearRecents() {
@@ -130,6 +259,56 @@ final class LibraryStore: ObservableObject {
     }
 
     // MARK: - Playlists
+
+    enum BatchTarget {
+        case liked
+        case playlist(UUID)
+        case create(name: String, source: String?)
+    }
+
+    // 先在副本中完成去重、喜马拉雅 intro 剥离和历史快照，原子写入成功后才发布变更。
+    func addSongs(_ tracks: [Song], to target: BatchTarget, coverURL: URL? = nil) throws -> Int {
+        guard !tracks.isEmpty else { return 0 }
+        let sanitizedTracks = tracks.map { $0.strippingXimalayaIntro() }
+        var next = payload
+        let count: Int
+        switch target {
+        case .liked:
+            var seen = Set(favorites.map(\.id))
+            let additions = sanitizedTracks.filter { seen.insert($0.id).inserted }
+            count = additions.count
+            next.favorites.insert(contentsOf: additions, at: 0)
+        case .playlist(let id):
+            guard let index = playlists.firstIndex(where: { $0.id == id }) else {
+                throw CocoaError(.fileNoSuchFile)
+            }
+            let original = playlists[index]
+            next.playlists[index].prepend(sanitizedTracks, at: Date())
+            count = next.playlists[index].songs.count - original.songs.count
+            guard count > 0 else { return 0 }
+            var snapshots = history
+            Self.snapshot(original, "添加 \(count) 首歌曲", in: &snapshots)
+            next.history = snapshots
+        case .create(let name, let source):
+            if let source, playlists.contains(where: { $0.favoriteSource == source }) { return 0 }
+            var list = UserPlaylist(name: name)
+            list.favoriteSource = source
+            list.coverURL = coverURL
+            list.prepend(sanitizedTracks, at: Date())
+            count = list.songs.count
+            next.playlists.insert(list, at: 0)
+        }
+        guard count > 0 else { return 0 }
+        try write(next)
+        switch target {
+        case .liked:
+            favorites = next.favorites
+        case .playlist, .create:
+            history = next.history ?? [:]
+            playlists = next.playlists
+        }
+        return count
+    }
 
     func createPlaylist(name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -142,7 +321,9 @@ final class LibraryStore: ObservableObject {
                                  in history: inout [UUID: [PlaylistSnapshot]]) {
         var entries = history[list.id] ?? []
         entries.insert(PlaylistSnapshot(summary: summary, playlist: list), at: 0)
-        history[list.id] = Array(entries.prefix(20))
+        let peakSongCount = max(list.songs.count, entries.map(\.playlist.songs.count).max() ?? 0)
+        let limit = snapshotLimit(forSongCount: peakSongCount)
+        history[list.id] = Array(entries.prefix(limit))
     }
 
     @discardableResult
@@ -208,8 +389,33 @@ final class LibraryStore: ObservableObject {
         try write(payload)
     }
 
+    func insertionIndex(for playlistId: UUID, position: PlaylistInsertPosition, currentPlayingSongId: String? = nil) -> Int {
+        guard let list = playlists.first(where: { $0.id == playlistId }) else { return 0 }
+        switch position {
+        case .beginning:
+            return 0
+        case .end:
+            return list.songs.count
+        case .afterCurrentPlaying:
+            if let currentId = currentPlayingSongId,
+               let idx = list.songs.firstIndex(where: { $0.id == currentId }) {
+                return idx + 1
+            }
+            return list.songs.count
+        }
+    }
+
     func addSong(_ song: Song, to playlistId: UUID) {
-        if change(playlistId, "添加歌曲", { $0.prepend([song], at: Date()) }) {
+        let sanitized = song.strippingXimalayaIntro()
+        if change(playlistId, "添加歌曲", { $0.prepend([sanitized], at: Date()) }) {
+            save()
+        }
+    }
+
+    func addSong(_ song: Song, to playlistId: UUID, at position: PlaylistInsertPosition, currentPlayingSongId: String? = nil) {
+        let sanitized = song.strippingXimalayaIntro()
+        let targetIndex = insertionIndex(for: playlistId, position: position, currentPlayingSongId: currentPlayingSongId)
+        if change(playlistId, "添加歌曲", { $0.insert(sanitized, at: targetIndex, time: Date()) }) {
             save()
         }
     }
@@ -234,6 +440,8 @@ final class LibraryStore: ObservableObject {
     }
 
     func reorder(_ id: UUID, from offsets: IndexSet, to destination: Int) {
+        guard let list = playlists.first(where: { $0.id == id }),
+              validSongListEdit(count: list.songs.count, offsets: offsets, destination: destination) else { return }
         change(id, "调整顺序") { $0.songs.move(fromOffsets: offsets, toOffset: destination) }
         save()
     }
@@ -261,17 +469,24 @@ final class LibraryStore: ObservableObject {
         save()
     }
 
+    func clearPlayCounts() {
+        playCounts.removeAll()
+        save()
+    }
+
     // MARK: - Persistence
 
     private var payload: PersistedLibrary {
         PersistedLibrary(favorites: favorites, recentlyPlayed: recentlyPlayed, playlists: playlists,
                          playCounts: playCounts, searchHistory: searchHistory, dislikes: dislikes,
-                         overrides: overrides, playedAt: playedAt, history: history)
+                         overrides: overrides, playedAt: playedAt, history: history,
+                         favoriteXimalayaAlbums: favoriteXimalayaAlbums.isEmpty ? nil : favoriteXimalayaAlbums)
     }
 
     private func apply(_ value: PersistedLibrary) {
         favorites = value.favorites
         playlists = value.playlists
+        favoriteXimalayaAlbums = value.favoriteXimalayaAlbums ?? []
         playCounts = value.playCounts ?? [:]
         searchHistory = value.searchHistory
         dislikes = value.dislikes ?? []
@@ -284,7 +499,9 @@ final class LibraryStore: ObservableObject {
 
     private func write(_ value: PersistedLibrary) throws {
         if let loadFailure { throw loadFailure }
-        try JSONEncoder().encode(value).write(to: fileURL, options: .atomic)
+        try Self.writes.sync {
+            try JSONEncoder().encode(value).write(to: fileURL, options: .atomic)
+        }
     }
 
     private func save() {
@@ -293,8 +510,14 @@ final class LibraryStore: ObservableObject {
     }
 
     private var archive: LibraryArchive {
-        LibraryArchive(favorites: favorites, playlists: playlists, dislikes: dislikes,
-                       overrides: overrides, recents: recents)
+        LibraryArchive(
+            favorites: favorites,
+            playlists: playlists,
+            dislikes: dislikes,
+            overrides: overrides,
+            recents: recents,
+            favoriteXimalayaAlbums: favoriteXimalayaAlbums.isEmpty ? nil : favoriteXimalayaAlbums
+        )
     }
 
     func exportData() throws -> Data {
@@ -330,20 +553,28 @@ final class LibraryStore: ObservableObject {
             }
         }
         next.history = snapshots
-        next.favorites = merged.favorites
-        next.playlists = merged.playlists
-        next.dislikes = merged.dislikes
+        next.favorites = merged.favorites.map { $0.strippingXimalayaIntro() }
+        next.playlists = merged.playlists.map { list in
+            var copy = list
+            copy.songs = list.songs.map { $0.strippingXimalayaIntro() }
+            return copy
+        }
+        next.dislikes = merged.dislikes.map { $0.strippingXimalayaIntro() }
         next.overrides = merged.overrides
-        next.recentlyPlayed = merged.recents.map(\.song)
+        next.recentlyPlayed = merged.recents.map { $0.song.strippingXimalayaIntro() }
         next.playedAt = Dictionary(uniqueKeysWithValues: merged.recents.map { ($0.song.id, $0.playedAt) })
+        let mergedXmAlbums = merged.favoriteXimalayaAlbums ?? []
+        next.favoriteXimalayaAlbums = mergedXmAlbums.isEmpty ? nil : mergedXmAlbums
         try write(next)
         if let mergedMappings = merged.coverUrlMappings, !mergedMappings.isEmpty {
             CoverUrlMappingStore.shared.merge(mergedMappings)
         }
         let addedSongs = merged.playlists.reduce(0) { $0 + $1.songs.count }
             - playlists.reduce(0) { $0 + $1.songs.count }
+        let addedXmAlbums = mergedXmAlbums.count - favoriteXimalayaAlbums.count
         let edits = merged.overrides.filter { overrides[$0.key] != $0.value }.count
-        let report = "新增收藏 \(merged.favorites.count - favorites.count)，不喜欢 \(merged.dislikes.count - dislikes.count)，歌单 \(merged.playlists.count - playlists.count)。更新歌单 \(changed)，歌单新增歌曲 \(addedSongs)。更新歌曲信息 \(edits) 条。合并后共 \(merged.recents.count) 条最近播放。"
+        let xmAlbumNote = addedXmAlbums > 0 ? "，喜马拉雅收藏专辑 \(addedXmAlbums)" : ""
+        let report = "新增收藏 \(merged.favorites.count - favorites.count)，不喜欢 \(merged.dislikes.count - dislikes.count)，歌单 \(merged.playlists.count - playlists.count)\(xmAlbumNote)。更新歌单 \(changed)，歌单新增歌曲 \(addedSongs)。更新歌曲信息 \(edits) 条。合并后共 \(merged.recents.count) 条最近播放。"
         apply(next)
         return report
     }

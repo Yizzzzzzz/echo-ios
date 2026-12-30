@@ -24,6 +24,9 @@ struct BackupView: View {
     @State private var exporting = false
     @State private var importing = false
     @State private var message = ""
+    @State private var pendingImportData: Data?
+    @State private var pendingImportSummary = ""
+    @State private var showImportConfirm = false
 
     var body: some View {
         Form {
@@ -36,7 +39,7 @@ struct BackupView: View {
                 }
                 Button("导入并合并备份") { importing = true }
             } footer: {
-                Text("包含收藏、歌单及封面、不喜欢、歌曲编辑与最近播放。导入会保留本地顺序，合并相同编号或同名歌单，并使用较新的歌曲编辑。")
+                Text("包含收藏、歌单及封面、不喜欢、歌曲编辑与最近播放。合并语义：歌单按 ID/名称合并，保留本地顺序，删除操作不会自动传播。")
             }
             if !message.isEmpty { Text(message) }
         }
@@ -53,8 +56,39 @@ struct BackupView: View {
                 let url = try result.get()
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                message = try library.importData(Data(contentsOf: url))
+                let data = try Data(contentsOf: url)
+                pendingImportData = data
+                pendingImportSummary = Self.previewSummary(for: data, filename: url.lastPathComponent)
+                showImportConfirm = true
             } catch { message = error.localizedDescription }
         }
+        .alert("确认导入备份", isPresented: $showImportConfirm) {
+            Button("确认导入并合并") {
+                if let data = pendingImportData {
+                    do {
+                        message = try library.importData(data)
+                    } catch {
+                        message = error.localizedDescription
+                    }
+                }
+                pendingImportData = nil
+            }
+            Button("取消", role: .cancel) {
+                pendingImportData = nil
+            }
+        } message: {
+            Text(pendingImportSummary)
+        }
+    }
+
+    private static func previewSummary(for data: Data, filename: String) -> String {
+        let sizeText = ByteCountFormatter.string(fromByteCount: Int64(data.count), countStyle: .file)
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let favCount = (json["favorites"] as? [Any])?.count ?? 0
+            let playlistCount = (json["playlists"] as? [Any])?.count ?? 0
+            let recentCount = ((json["recents"] as? [Any]) ?? (json["recentlyPlayed"] as? [Any]))?.count ?? 0
+            return "文件：\(filename)（\(sizeText)）\n包含收藏 \(favCount) 首、歌单 \(playlistCount) 个、最近播放 \(recentCount) 条。\n\n合并规则：歌单按 ID 合并，删除不会自动传播。"
+        }
+        return "文件：\(filename)（\(sizeText)）\n\n合并规则：歌单按 ID 合并，删除不会自动传播。"
     }
 }

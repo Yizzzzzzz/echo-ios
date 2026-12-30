@@ -2,12 +2,13 @@ import Combine
 import Foundation
 import WebKit
 
-/// 024 第三方平台凭据管理（网易云 / B站 / QQ / 酷狗）
+/// 024 第三方平台凭据管理（网易云 / B站 / QQ / 酷狗 / 喜马拉雅）
 enum CredentialPlatform: String, CaseIterable, Identifiable, Codable {
     case netease
     case bilibili
     case qq
     case kugou
+    case ximalaya
 
     var id: String { rawValue }
 
@@ -17,6 +18,7 @@ enum CredentialPlatform: String, CaseIterable, Identifiable, Codable {
         case .bilibili: return "哔哩哔哩"
         case .qq: return "QQ 音乐"
         case .kugou: return "酷狗音乐"
+        case .ximalaya: return "喜马拉雅"
         }
     }
 
@@ -26,6 +28,7 @@ enum CredentialPlatform: String, CaseIterable, Identifiable, Codable {
         case .bilibili: return "play.tv"
         case .qq: return "music.quarternote.3"
         case .kugou: return "waveform.circle"
+        case .ximalaya: return "headphones"
         }
     }
 
@@ -35,6 +38,7 @@ enum CredentialPlatform: String, CaseIterable, Identifiable, Codable {
         case .bilibili: return ["bilibili.com", "bilivideo.com"]
         case .qq: return ["qq.com", "y.qq.com"]
         case .kugou: return ["kugou.com"]
+        case .ximalaya: return ["ximalaya.com", "xmcdn.com"]
         }
     }
 
@@ -78,6 +82,7 @@ final class PlatformCredentialStore: ObservableObject {
             length: trimmed.count
         )
         persistMetadata()
+        if platform == .bilibili { BiliSubtitleLoader.shared.credentialsChanged() }
         return true
     }
 
@@ -87,6 +92,7 @@ final class PlatformCredentialStore: ObservableObject {
         current.enabled = enabled
         metadata[platform] = current
         persistMetadata()
+        if platform == .bilibili { BiliSubtitleLoader.shared.credentialsChanged() }
     }
 
     func loadCredentialIfEnabled(for platform: CredentialPlatform) -> String? {
@@ -100,6 +106,7 @@ final class PlatformCredentialStore: ObservableObject {
         KeychainStore.delete(account: platform.keychainAccount)
         metadata[platform] = PlatformCredentialMeta(enabled: false, savedAt: nil, length: 0)
         persistMetadata()
+        if platform == .bilibili { BiliSubtitleLoader.shared.credentialsChanged() }
         await clearWebData(for: platform.cookieDomains)
     }
 

@@ -71,6 +71,159 @@ final class Batch2Tests: XCTestCase {
         XCTAssertFalse(sparseReport.hasEnoughData)
     }
 
+    func testPlayStatsRhythmWeekdayAndHourly() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        // 2026-12-21 is Monday (weekday=2 -> index 0), 2026-12-27 is Sunday (weekday=1 -> index 6)
+        let mondayMorning = calendar.date(from: DateComponents(year: 2026, month: 12, day: 21, hour: 9, minute: 15))!
+        let mondayNight = calendar.date(from: DateComponents(year: 2026, month: 12, day: 21, hour: 23, minute: 30))!
+        let sundayMidnight = calendar.date(from: DateComponents(year: 2026, month: 12, day: 27, hour: 0, minute: 5))!
+
+        let events = [
+            PlayEvent(songId: "s1", title: "A", artist: "Art", playedAt: mondayMorning, estimatedDuration: 180),
+            PlayEvent(songId: "s2", title: "B", artist: "Art", playedAt: mondayNight, estimatedDuration: 240),
+            PlayEvent(songId: "s3", title: "C", artist: "Art", playedAt: sundayMidnight, estimatedDuration: 300)
+        ]
+
+        let weekday = PlayStatsAggregator.weekdayRhythm(events: events, calendar: calendar)
+        XCTAssertEqual(weekday.count, 7)
+        XCTAssertEqual(weekday[0].index, 0)
+        XCTAssertEqual(weekday[0].count, 2)
+        XCTAssertEqual(weekday[0].estimatedSeconds, 420, accuracy: 0.001)
+        XCTAssertEqual(weekday[6].index, 6)
+        XCTAssertEqual(weekday[6].count, 1)
+        XCTAssertEqual(weekday[6].estimatedSeconds, 300, accuracy: 0.001)
+        for idx in 1...5 {
+            XCTAssertEqual(weekday[idx].count, 0)
+            XCTAssertEqual(weekday[idx].estimatedSeconds, 0, accuracy: 0.001)
+        }
+
+        let hourly = PlayStatsAggregator.hourlyRhythm(events: events, calendar: calendar)
+        XCTAssertEqual(hourly.count, 24)
+        XCTAssertEqual(hourly[0].estimatedSeconds, 300, accuracy: 0.001)
+        XCTAssertEqual(hourly[0].count, 1)
+        XCTAssertEqual(hourly[9].estimatedSeconds, 180, accuracy: 0.001)
+        XCTAssertEqual(hourly[23].estimatedSeconds, 240, accuracy: 0.001)
+        XCTAssertEqual(hourly.reduce(0.0) { $0 + $1.estimatedSeconds }, 720, accuracy: 0.001)
+
+        // Empty events -> all zeros
+        let emptyWeekday = PlayStatsAggregator.weekdayRhythm(events: [], calendar: calendar)
+        XCTAssertEqual(emptyWeekday.count, 7)
+        XCTAssertTrue(emptyWeekday.allSatisfy { $0.count == 0 && $0.estimatedSeconds == 0 })
+
+        let emptyHourly = PlayStatsAggregator.hourlyRhythm(events: [], calendar: calendar)
+        XCTAssertEqual(emptyHourly.count, 24)
+        XCTAssertTrue(emptyHourly.allSatisfy { $0.count == 0 && $0.estimatedSeconds == 0 })
+    }
+
+    func testPlayStatsPlayCountRankingAndLegacyFallback() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let t1 = calendar.date(from: DateComponents(year: 2026, month: 12, day: 10, hour: 10))!
+        let t2 = calendar.date(from: DateComponents(year: 2026, month: 12, day: 15, hour: 10))!
+        let t3 = calendar.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 10))!
+
+        let s1 = makeSong(id: "1", title: "Song One", artist: "Artist A")
+        let s2 = makeSong(id: "2", title: "Song Two", artist: "Artist B")
+        let sLegacy = makeSong(id: "3", title: "Legacy Song", artist: "Artist C")
+        let known = [s1.id: s1, s2.id: s2, sLegacy.id: sLegacy]
+
+        // s1: 2 events (t2, t3), total 200s; s2: 1 event (t1), total 500s; sLegacy: 0 events, legacy count 10
+        let events = [
+            PlayEvent(songId: s2.id, title: s2.title, artist: s2.artist, playedAt: t1, estimatedDuration: 500),
+            PlayEvent(songId: s1.id, title: s1.title, artist: s1.artist, playedAt: t2, estimatedDuration: 100),
+            PlayEvent(songId: s1.id, title: s1.title, artist: s1.artist, playedAt: t3, estimatedDuration: 100)
+        ]
+        let legacy = [sLegacy.id: 10]
+
+        let songs = PlayStatsAggregator.topSongs(events: events, legacyPlayCounts: legacy, knownSongs: known)
+        XCTAssertEqual(songs.map(\.songId), [sLegacy.id, s1.id, s2.id])
+        XCTAssertEqual(songs.map(\.count), [10, 2, 1])
+        XCTAssertEqual(songs.first?.estimatedSeconds, 0)
+        XCTAssertNil(songs.first?.lastPlayedAt)
+        XCTAssertNil(songs.first?.firstPlayedAt)
+        let s1Stat = songs.first { $0.songId == s1.id }
+        XCTAssertEqual(s1Stat?.estimatedSeconds, 200)
+        XCTAssertEqual(s1Stat?.firstPlayedAt, t2)
+        XCTAssertEqual(s1Stat?.lastPlayedAt, t3)
+        let s2Stat = songs.first { $0.songId == s2.id }
+        XCTAssertEqual(s2Stat?.estimatedSeconds, 500)
+        XCTAssertEqual(s2Stat?.firstPlayedAt, t1)
+        XCTAssertEqual(s2Stat?.lastPlayedAt, t1)
+
+        let artists = PlayStatsAggregator.topArtists(events: events, legacyPlayCounts: legacy, knownSongs: known)
+        XCTAssertEqual(artists.map(\.artist), ["Artist C", "Artist A", "Artist B"])
+        XCTAssertEqual(artists.map(\.count), [10, 2, 1])
+        XCTAssertEqual(artists.first?.estimatedSeconds, 0)
+        XCTAssertNil(artists.first?.lastPlayedAt)
+        XCTAssertNil(artists.first?.firstPlayedAt)
+        let artistAStat = artists.first { $0.artist == "Artist A" }
+        XCTAssertEqual(artistAStat?.estimatedSeconds, 200)
+        XCTAssertEqual(artistAStat?.firstPlayedAt, t2)
+        XCTAssertEqual(artistAStat?.lastPlayedAt, t3)
+        let artistBStat = artists.first { $0.artist == "Artist B" }
+        XCTAssertEqual(artistBStat?.estimatedSeconds, 500)
+        XCTAssertEqual(artistBStat?.firstPlayedAt, t1)
+        XCTAssertEqual(artistBStat?.lastPlayedAt, t1)
+    }
+
+    @MainActor
+    func testPlayEventStoreClearAllResetsEventsAndActualSeconds() {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("EchoPlayStats-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = PlayEventStore(directory: dir)
+        let song = makeSong(id: "42", title: "Clear Me", artist: "Tester", duration: 200)
+        store.record(song: song)
+        store.addListeningSeconds(125, for: song.id)
+        XCTAssertEqual(store.events.count, 1)
+        XCTAssertGreaterThanOrEqual(store.totalActualListeningSeconds, 125)
+
+        store.clearAll()
+        XCTAssertTrue(store.events.isEmpty)
+        XCTAssertEqual(store.totalActualListeningSeconds, 0)
+
+        let reloaded = PlayEventStore(directory: dir)
+        XCTAssertTrue(reloaded.events.isEmpty)
+        XCTAssertEqual(reloaded.totalActualListeningSeconds, 0)
+    }
+
+    func testMoodChorusStoreRemoveAllOnlyDeletesPrefixedKeys() throws {
+        let suiteName = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(Data("a".utf8), forKey: "echo.moodChorus.a")
+        defaults.set(Data("b".utf8), forKey: "echo.moodChorus.b")
+        defaults.set("keep", forKey: "echo.other")
+
+        MoodChorusStore.removeAll(defaults: defaults)
+
+        XCTAssertNil(defaults.object(forKey: "echo.moodChorus.a"))
+        XCTAssertNil(defaults.object(forKey: "echo.moodChorus.b"))
+        XCTAssertEqual(defaults.string(forKey: "echo.other"), "keep")
+    }
+
+    @MainActor
+    func testPlayEventStoreClearAllIncrementsEpochAndClearsMoodChorus() {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("EchoPlayStats-\(UUID().uuidString)", isDirectory: true)
+        let moodKey = "echo.moodChorus.clear-test-\(UUID().uuidString)"
+        defer {
+            try? FileManager.default.removeItem(at: dir)
+            UserDefaults.standard.removeObject(forKey: moodKey)
+        }
+
+        let store = PlayEventStore(directory: dir)
+        let epochBefore = store.clearEpoch
+        UserDefaults.standard.set(Data("mood".utf8), forKey: moodKey)
+        XCTAssertNotNil(UserDefaults.standard.object(forKey: moodKey))
+
+        store.clearAll()
+
+        XCTAssertNil(UserDefaults.standard.object(forKey: moodKey))
+        XCTAssertEqual(store.clearEpoch, epochBefore + 1)
+    }
+
     // MARK: - 140 Config Encryption Round-Trip
 
     func testConfigEncryptionRoundTripAndErrorHandling() throws {
@@ -102,11 +255,16 @@ final class Batch2Tests: XCTestCase {
     // MARK: - 155 Log Sanitization
 
     func testLogSanitizerRedactsCredentials() {
-        let raw = "Authorization: Bearer ghp_secretToken12345; password=myPass123; token:abcDEF"
+        let raw = "Authorization: Bearer ghp_secretToken12345; password=myPass123; token:abcDEF; MUSIC_U=neSecret; SESSDATA=biliSecret; bili_jct=jctVal; p_skey=qqSkey; qrsig=qrSigVal"
         let sanitized = LogSanitizer.sanitize(raw)
         XCTAssertFalse(sanitized.contains("ghp_secretToken12345"))
         XCTAssertFalse(sanitized.contains("myPass123"))
         XCTAssertFalse(sanitized.contains("abcDEF"))
+        XCTAssertFalse(sanitized.contains("neSecret"))
+        XCTAssertFalse(sanitized.contains("biliSecret"))
+        XCTAssertFalse(sanitized.contains("jctVal"))
+        XCTAssertFalse(sanitized.contains("qqSkey"))
+        XCTAssertFalse(sanitized.contains("qrSigVal"))
         XCTAssertTrue(sanitized.contains("[REDACTED]"))
     }
 

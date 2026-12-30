@@ -34,7 +34,7 @@ enum LogSanitizer {
         let patterns: [(String, String)] = [
             ("(?i)(bearer\\s+)[A-Za-z0-9._~+/=-]+", "$1[REDACTED]"),
             ("(?i)(basic\\s+)[A-Za-z0-9+/=]+", "$1[REDACTED]"),
-            ("(?i)(token|password|passwd|secret|cookie|pat)\\s*[:=]\\s*[^\\s,;\"']+", "$1=[REDACTED]")
+            ("(?i)(token|password|passwd|secret|cookie|pat|music_u|sessdata|bili_jct|p_skey|skey|qrsig|qqmusic_key|qm_keyst|musickey|authst)\\s*[:=]\\s*[^\\s,;\"']+", "$1=[REDACTED]")
         ]
         for (pattern, replacement) in patterns {
             if let regex = try? NSRegularExpression(pattern: pattern) {
@@ -94,9 +94,18 @@ final class LogStore: ObservableObject {
         entries = Array(decoded.suffix(Self.maxEntries))
     }
 
+    private let writes = DispatchQueue(label: "echo.entries", qos: .utility)
+    private var pendingSave: Task<Void, Never>?
+
     private func save() {
-        guard let data = try? JSONEncoder().encode(entries) else { return }
-        try? data.write(to: fileURL, options: .atomic)
+        pendingSave?.cancel()
+        pendingSave = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            guard let self else { return }
+            self.writes.async { [snapshot = self.entries, url = self.fileURL] in
+                try? JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
+            }
+        }
     }
 }
 
@@ -173,7 +182,7 @@ final class CrashAndSafeModeManager: ObservableObject {
     }
 
     func buildDiagnosticBundleText() -> String {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? AppVersionInfo.fallbackVersion
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
         let system = "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"
 
@@ -203,10 +212,34 @@ final class CrashAndSafeModeManager: ObservableObject {
         return lines.joined(separator: "\n")
     }
 
+    /// 通用设置重置白名单：仅删除启动/首页/播放/外观等通用偏好。
+    /// 用户内容与策略一律保留：自定义歌词与逐歌偏移、凭据启用状态、平台资料、
+    /// 音源脚本/墓碑/手动关闭记录、同步与服务器配置、关注/固定源/统计等。
+    static func isGeneralSettingsKey(_ key: String) -> Bool {
+        // 歌词偏好可重置，但自定义覆盖、逐歌偏移、CC 缓存属于用户内容。
+        if key.hasPrefix("echo.lyrics.") {
+            return !key.hasPrefix("echo.lyrics.override.")
+                && !key.hasPrefix("echo.lyrics.defaultOffset.")
+                && !key.hasPrefix("echo.lyrics.cc.")
+        }
+        let prefixes = [
+            "echo.bg.", "echo.floatingLyrics.", "echo.home.", "echo.mine.",
+            "echo.player.", "echo.quality.", "echo.ui.", "echo.theme.",
+            "echo.coverColor.", "echo.liquidGlass.", "echo.download.",
+            "echo.search.", "echo.nav.", "echo.nla.", "echo.cache."
+        ]
+        if prefixes.contains(where: { key.hasPrefix($0) }) { return true }
+        let exact: Set<String> = [
+            "echo.selectedTheme", "echo.colorScheme", "echo.startTab", "echo.lastTab",
+            "echo.gd.enabled", "echo.update.autoCheck", "echo.dlna.proxy",
+            "echo.lan.nudge", "echo.lan.permissions"
+        ]
+        return exact.contains(key)
+    }
+
     func resetGeneralSettings() {
         let defaults = UserDefaults.standard
-        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix("echo.") {
-            if key == Self.developerModeKey { continue }
+        for key in defaults.dictionaryRepresentation().keys where Self.isGeneralSettingsKey(key) {
             defaults.removeObject(forKey: key)
         }
         LogStore.shared.log("已通过安全模式重置应用设置", level: .info, category: "SafeMode")

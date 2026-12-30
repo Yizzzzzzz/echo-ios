@@ -33,9 +33,13 @@ enum DownloadNamingSettings {
     static func renderBaseFilename(template: String = filenameTemplate, song: Song) -> String {
         let raw = template
             .replacingOccurrences(of: "{title}", with: song.title)
+            .replacingOccurrences(of: "{标题}", with: song.title)
             .replacingOccurrences(of: "{artist}", with: song.artist)
+            .replacingOccurrences(of: "{歌手}", with: song.artist)
             .replacingOccurrences(of: "{album}", with: song.album ?? "")
+            .replacingOccurrences(of: "{专辑}", with: song.album ?? "")
             .replacingOccurrences(of: "{platform}", with: song.platform.displayName)
+            .replacingOccurrences(of: "{平台}", with: song.platform.displayName)
         let sanitized = sanitize(raw)
         return sanitized.isEmpty ? CacheStore.safeFilename(songId: song.id, ext: "") : sanitized
     }

@@ -191,9 +191,9 @@ enum EchoColorSchemePreference: String, CaseIterable, Identifiable, Codable {
         }
     }
 
-    var preferredColorScheme: ColorScheme? {
+    var uiUserInterfaceStyle: UIUserInterfaceStyle {
         switch self {
-        case .system: return nil
+        case .system: return .unspecified
         case .light: return .light
         case .dark: return .dark
         }
@@ -233,23 +233,255 @@ enum ThemeColorHelper {
         )
     }
 
+    /// Opaque selected-capsule container for derived palettes: the seed blended
+    /// at 22% over the card surface (white in light, #1C1C1E in dark). Unlike a
+    /// translucent `seed.opacity(0.22)`, the result does not depend on whatever
+    /// is behind the capsule, so the fallback `onPrimaryContainer` foreground
+    /// keeps its contrast and Reduce Transparency is honored.
+    static func opaquePrimaryContainer(seed: Color) -> Color {
+        Color(uiColor: UIColor { traits in
+            let base: UIColor = traits.userInterfaceStyle == .dark
+                ? UIColor(red: 28.0 / 255.0, green: 28.0 / 255.0, blue: 30.0 / 255.0, alpha: 1)
+                : .white
+            let resolved = UIColor(seed).resolvedColor(with: traits)
+            var sr: CGFloat = 0
+            var sg: CGFloat = 0
+            var sb: CGFloat = 0
+            var br: CGFloat = 0
+            var bg: CGFloat = 0
+            var bb: CGFloat = 0
+            guard resolved.getRed(&sr, green: &sg, blue: &sb, alpha: nil),
+                  base.getRed(&br, green: &bg, blue: &bb, alpha: nil) else {
+                return base
+            }
+            let t: CGFloat = 0.22
+            return UIColor(
+                red: sr * t + br * (1 - t),
+                green: sg * t + bg * (1 - t),
+                blue: sb * t + bb * (1 - t),
+                alpha: 1
+            )
+        })
+    }
+
+    static func relativeLuminance(r: Double, g: Double, b: Double) -> Double {
+        func linear(_ c: Double) -> Double {
+            let clamped = max(0, min(1, c))
+            return clamped <= 0.03928 ? clamped / 12.92 : pow((clamped + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    }
+
+    static func contrastRatio(l1: Double, l2: Double) -> Double {
+        let hi = max(l1, l2)
+        let lo = min(l1, l2)
+        return (hi + 0.05) / (lo + 0.05)
+    }
+
+    /// 语义 onAccent 前景色：按解析后的背景亮度自动选深色墨字或纯白，避免白底白字/浅底白字。
+    static func contrastingOnAccent(for background: Color) -> Color {
+        Color(uiColor: UIColor { traits in
+            let resolved = UIColor(background).resolvedColor(with: traits)
+            var r: CGFloat = 0
+            var g: CGFloat = 0
+            var b: CGFloat = 0
+            var a: CGFloat = 0
+            guard resolved.getRed(&r, green: &g, blue: &b, alpha: &a) else {
+                return .white
+            }
+            let lum = relativeLuminance(r: Double(r), g: Double(g), b: Double(b))
+            let whiteContrast = contrastRatio(l1: 1.0, l2: lum)
+            let darkInk = UIColor(red: 0.08, green: 0.09, blue: 0.11, alpha: 1)
+            let darkLum = relativeLuminance(r: 0.08, g: 0.09, b: 0.11)
+            let darkContrast = contrastRatio(l1: lum, l2: darkLum)
+            return whiteContrast >= 4.5 || whiteContrast >= darkContrast ? .white : darkInk
+        })
+    }
+
+    /// 浅色/深色弹窗通用安全强调色：若原色相对弹窗表面（浅色取 0.85 亮度，深色取 0.026 亮度）
+    /// 对比度不足 4.5:1，则沿原色相自动压暗（浅色模式）或提亮降饱和（深色模式）至 >= 4.5:1。
+    static func safeTintColor(for baseColor: Color, minimumContrast: Double = 4.5) -> Color {
+        Color(uiColor: UIColor { traits in
+            let resolved = UIColor(baseColor).resolvedColor(with: traits)
+            return adjustedTintUIColor(
+                from: resolved,
+                isDark: traits.userInterfaceStyle == .dark,
+                minimumContrast: minimumContrast
+            )
+        })
+    }
+
+    static func adjustedTintUIColor(
+        from resolved: UIColor,
+        isDark: Bool,
+        minimumContrast: Double = 4.5
+    ) -> UIColor {
+        // 浅色玻璃弹窗底偏灰白（~0.85），深色浮层玻璃底偏深灰（~0.026）；满足此基准则白底/黑底亦达标。
+        let referenceLuminance: Double = isDark ? 0.026 : 0.85
+
+        func luminance(of color: UIColor) -> Double? {
+            var r: CGFloat = 0
+            var g: CGFloat = 0
+            var b: CGFloat = 0
+            var a: CGFloat = 0
+            guard color.getRed(&r, green: &g, blue: &b, alpha: &a) else { return nil }
+            return relativeLuminance(r: Double(r), g: Double(g), b: Double(b))
+        }
+
+        guard let initialLum = luminance(of: resolved) else {
+            return isDark
+                ? UIColor(red: 0.90, green: 0.92, blue: 0.96, alpha: 1)
+                : UIColor(red: 0.10, green: 0.12, blue: 0.16, alpha: 1)
+        }
+        if contrastRatio(l1: referenceLuminance, l2: initialLum) >= minimumContrast {
+            return resolved
+        }
+
+        var h: CGFloat = 0
+        var s: CGFloat = 0
+        var v: CGFloat = 0
+        var a: CGFloat = 1
+        guard resolved.getHue(&h, saturation: &s, brightness: &v, alpha: &a) else {
+            return isDark ? .white : UIColor(red: 0.10, green: 0.12, blue: 0.16, alpha: 1)
+        }
+
+        if !isDark {
+            // 浅色模式：保持色相、按需压暗亮度至 >= minimumContrast。
+            let targetS: CGFloat = s < 0.10 ? s : min(0.90, max(s, 0.35))
+            var lo: CGFloat = 0
+            var hi: CGFloat = max(0, min(1, v))
+            var best = UIColor(hue: h, saturation: targetS, brightness: 0, alpha: 1)
+            for _ in 0..<18 {
+                let mid = (lo + hi) * 0.5
+                let candidate = UIColor(hue: h, saturation: targetS, brightness: mid, alpha: 1)
+                if let lum = luminance(of: candidate),
+                   contrastRatio(l1: referenceLuminance, l2: lum) >= minimumContrast {
+                    best = candidate
+                    lo = mid
+                } else {
+                    hi = mid
+                }
+            }
+            return best
+        } else {
+            // 深色模式：优先提高亮度至 1.0；若高饱和蓝/紫仍不足 4.5:1，再适度降低饱和度向浅色相靠拢。
+            let fullBright = UIColor(hue: h, saturation: s, brightness: 1.0, alpha: 1)
+            if let fullLum = luminance(of: fullBright),
+               contrastRatio(l1: fullLum, l2: referenceLuminance) >= minimumContrast {
+                var lo: CGFloat = max(0, min(1, v))
+                var hi: CGFloat = 1.0
+                var best = fullBright
+                for _ in 0..<18 {
+                    let mid = (lo + hi) * 0.5
+                    let candidate = UIColor(hue: h, saturation: s, brightness: mid, alpha: 1)
+                    if let lum = luminance(of: candidate),
+                       contrastRatio(l1: lum, l2: referenceLuminance) >= minimumContrast {
+                        best = candidate
+                        hi = mid
+                    } else {
+                        lo = mid
+                    }
+                }
+                return best
+            } else {
+                var lo: CGFloat = 0
+                var hi: CGFloat = max(0, min(1, s))
+                var best = UIColor(hue: h, saturation: 0, brightness: 1.0, alpha: 1)
+                for _ in 0..<18 {
+                    let mid = (lo + hi) * 0.5
+                    let candidate = UIColor(hue: h, saturation: mid, brightness: 1.0, alpha: 1)
+                    if let lum = luminance(of: candidate),
+                       contrastRatio(l1: lum, l2: referenceLuminance) >= minimumContrast {
+                        best = candidate
+                        lo = mid
+                    } else {
+                        hi = mid
+                    }
+                }
+                return best
+            }
+        }
+    }
+
+    /// 播放全部按钮显式深底色：保持主题色相倾向但严格压低亮度，保证纯白图标与白字在浅色/深色/各主题/封面取色下均高对比可读。
+    static func darkPlayAllBackground(accent: Color) -> Color {
+        Color(uiColor: UIColor { traits in
+            let isDark = traits.userInterfaceStyle == .dark
+            let resolved = UIColor(accent).resolvedColor(with: traits)
+            var h: CGFloat = 0
+            var s: CGFloat = 0
+            var v: CGFloat = 0
+            var a: CGFloat = 0
+            guard resolved.getHue(&h, saturation: &s, brightness: &v, alpha: &a) else {
+                return isDark
+                    ? UIColor(red: 0.18, green: 0.20, blue: 0.24, alpha: 1)
+                    : UIColor(red: 0.12, green: 0.14, blue: 0.17, alpha: 1)
+            }
+            // 近无彩色主题（如深邃黑深色态 #E8EAED 或灰阶封面）使用显式深炭底，避免变成浅灰/近白。
+            if s < 0.14 {
+                return isDark
+                    ? UIColor(red: 0.19, green: 0.21, blue: 0.25, alpha: 1)
+                    : UIColor(red: 0.13, green: 0.15, blue: 0.18, alpha: 1)
+            }
+            let clampedS = min(0.82, max(0.42, s))
+            var candidateV = min(0.46, max(isDark ? 0.34 : 0.28, v * 0.65))
+            // 若亮度仍过高（如高明度黄/青绿），逐步压暗直至相对白字对比度 >= 5.5:1。
+            for _ in 0..<8 {
+                let color = UIColor(hue: h, saturation: clampedS, brightness: candidateV, alpha: 1)
+                var r: CGFloat = 0
+                var g: CGFloat = 0
+                var b: CGFloat = 0
+                if color.getRed(&r, green: &g, blue: &b, alpha: nil) {
+                    let lum = relativeLuminance(r: Double(r), g: Double(g), b: Double(b))
+                    if contrastRatio(l1: 1.0, l2: lum) >= 5.5 {
+                        return color
+                    }
+                }
+                candidateV = max(0.18, candidateV * 0.82)
+            }
+            return UIColor(hue: h, saturation: clampedS, brightness: candidateV, alpha: 1)
+        })
+    }
+
     static func derivedPalette(fromHex hex: String, fallback: PlatformPalette) -> PlatformPalette {
         guard let rgb = parseHexRGB(hex) else { return fallback }
         let seed = Color(red: rgb.r, green: rgb.g, blue: rgb.b)
         return PlatformPalette(
             primary: seed,
-            onPrimary: .white,
+            onPrimary: contrastingOnAccent(for: seed),
             background: fallback.background,
             onSurface: fallback.onSurface,
             onSurfaceVariant: fallback.onSurfaceVariant,
             surfaceContainerLow: fallback.surfaceContainerLow,
-            primaryContainer: seed.opacity(0.22),
+            primaryContainer: opaquePrimaryContainer(seed: seed),
             onPrimaryContainer: fallback.onPrimaryContainer,
             surfaceContainerHigh: fallback.surfaceContainerHigh,
             secondaryContainer: seed.opacity(0.16),
             onSecondaryContainer: fallback.onSecondaryContainer,
             container: seed.opacity(0.28),
             containerEnd: fallback.background,
+            onContainer: fallback.onContainer,
+            onContainerVariant: fallback.onContainerVariant
+        )
+    }
+
+    static func derivedPalette(from cover: CoverColorPalette, fallback: PlatformPalette) -> PlatformPalette {
+        let primary = cover.primary
+        let secondary = cover.secondary
+        return PlatformPalette(
+            primary: primary,
+            onPrimary: contrastingOnAccent(for: primary),
+            background: fallback.background,
+            onSurface: fallback.onSurface,
+            onSurfaceVariant: fallback.onSurfaceVariant,
+            surfaceContainerLow: fallback.surfaceContainerLow,
+            primaryContainer: opaquePrimaryContainer(seed: primary),
+            onPrimaryContainer: fallback.onPrimaryContainer,
+            surfaceContainerHigh: fallback.surfaceContainerHigh,
+            secondaryContainer: secondary.opacity(0.18),
+            onSecondaryContainer: fallback.onSecondaryContainer,
+            container: primary.opacity(0.26),
+            containerEnd: secondary.opacity(0.10),
             onContainer: fallback.onContainer,
             onContainerVariant: fallback.onContainerVariant
         )
@@ -283,6 +515,7 @@ final class ThemeManager: ObservableObject {
     @Published var colorSchemePreference: EchoColorSchemePreference {
         didSet {
             UserDefaults.standard.set(colorSchemePreference.rawValue, forKey: Self.schemeKey)
+            applyColorSchemePreference()
         }
     }
 
@@ -298,14 +531,32 @@ final class ThemeManager: ObservableObject {
         }
     }
 
+    @Published var coverPalette: CoverColorPalette?
+
     var accentColor: Color {
+        if let cover = coverPalette {
+            return cover.primary
+        }
         if useCustomSeedColor, let custom = ThemeColorHelper.color(fromHex: seedColorHex) {
             return custom
         }
         return current.accentColor
     }
 
+    /// 强调色主 CTA 上的安全前景色（深浅色/全主题/封面取色下均满足对比度）。
+    var onAccentColor: Color {
+        ThemeColorHelper.contrastingOnAccent(for: accentColor)
+    }
+
+    /// 弹窗与导航控件使用的安全强调色（浅色自动压暗、深色自动提亮至 >= 4.5:1 对比度）。
+    var safeTintColor: Color {
+        ThemeColorHelper.safeTintColor(for: accentColor)
+    }
+
     var activePalette: PlatformPalette {
+        if let cover = coverPalette {
+            return ThemeColorHelper.derivedPalette(from: cover, fallback: current.palette)
+        }
         if useCustomSeedColor {
             return ThemeColorHelper.derivedPalette(fromHex: seedColorHex, fallback: current.palette)
         }
@@ -328,6 +579,23 @@ final class ThemeManager: ObservableObject {
         }
         self.useCustomSeedColor = defaults.bool(forKey: Self.useSeedKey)
         self.seedColorHex = defaults.string(forKey: Self.seedHexKey) ?? "#146B41"
+        applyColorSchemePreference()
+    }
+
+    /// 遍历窗口及已呈现的控制器链统一覆盖深浅色，避免 SwiftUI preferredColorScheme 与 sheet 冲突。
+    func applyColorSchemePreference() {
+        let style = colorSchemePreference.uiUserInterfaceStyle
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                window.overrideUserInterfaceStyle = style
+                var presented = window.rootViewController?.presentedViewController
+                while let controller = presented {
+                    controller.overrideUserInterfaceStyle = style
+                    presented = controller.presentedViewController
+                }
+            }
+        }
     }
 
     func resetToDefault() {
@@ -335,5 +603,55 @@ final class ThemeManager: ObservableObject {
         colorSchemePreference = .system
         useCustomSeedColor = false
         seedColorHex = "#146B41"
+    }
+}
+
+/// Centralized surface hierarchy tokens: separates surfaces by color difference instead of gray borders.
+enum EchoSurfaceTokens {
+    /// Page background: light #F2F3F5; dark keeps the system grouped background
+    /// (including its elevated-sheet variant) so dark mode is unchanged.
+    static let level0: Color = Color(uiColor: UIColor { traits in
+        if traits.userInterfaceStyle == .dark {
+            return UIColor.systemGroupedBackground.resolvedColor(with: traits)
+        }
+        return UIColor(red: 0xF2 / 255.0, green: 0xF3 / 255.0, blue: 0xF5 / 255.0, alpha: 1)
+    })
+
+    /// Elevated cards and unselected capsules: white in light mode, #1C1C1E in dark mode.
+    static let level1: Color = Color(.secondarySystemGroupedBackground)
+
+    /// Nested surfaces and segment tracks.
+    static let level2: Color = Color(.tertiarySystemFill)
+
+    static func selectedBackground(palette: PlatformPalette) -> Color {
+        palette.primaryContainer
+    }
+
+    static func selectedForeground(palette: PlatformPalette) -> Color {
+        palette.onPrimaryContainer
+    }
+
+    /// Card fill: always opaque level1. Cover color never tints page background
+    /// or card translucency, so Reduce Transparency is automatically satisfied.
+    static func card(coverActive: Bool, reduceTransparency: Bool) -> Color {
+        level1
+    }
+
+    /// Unselected capsule / chip fill: always opaque level1, matching card surface hierarchy.
+    static func unselectedCapsule(coverActive: Bool, reduceTransparency: Bool) -> Color {
+        card(coverActive: coverActive, reduceTransparency: reduceTransparency)
+    }
+}
+
+/// Accessibility-only border tokens. Normal mode uses 0pt stroke (surfaces separated by color difference).
+enum EchoBorderTokens {
+    static let strokeColor: Color = Color.primary.opacity(0.35)
+    static let darkGlassHighlightColor: Color = Color.primary.opacity(0.08)
+
+    static func strokeWidth(contrast: ColorSchemeContrast, reduceTransparency: Bool) -> CGFloat {
+        if reduceTransparency {
+            return 0
+        }
+        return contrast == .increased ? 1.0 : 0
     }
 }

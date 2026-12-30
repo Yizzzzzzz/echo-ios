@@ -7,6 +7,22 @@ final class LibraryTests: XCTestCase {
              artist: "Artist \(number)", album: nil, coverURL: nil, duration: 60, raw: ["key": "value"])
     }
 
+    func testSelectAllOnlyAffectsVisibleResults() {
+        let hidden = song(3)
+        let visible = [song(1), song(2)]
+        var selection = Set([hidden.id, visible[0].id])
+        let partial = VisibleSongSelection(songs: visible, selection: selection)
+        XCTAssertFalse(partial.all)
+        XCTAssertEqual(partial.selected, [visible[0].id])
+        partial.toggle(&selection)
+        let full = VisibleSongSelection(songs: visible, selection: selection)
+        XCTAssertTrue(full.all)
+        XCTAssertFalse(full.selected.contains(hidden.id))
+        full.toggle(&selection)
+        XCTAssertEqual(selection, [hidden.id])
+        XCTAssertFalse(VisibleSongSelection(songs: [], selection: selection).all)
+    }
+
     func testMergeUsesIDBeforeNameAndPreservesManualOrder() throws {
         let a = song(1), b = song(2), c = song(1, platform: .kuwo)
         let first = UserPlaylist(name: "Mix", songs: [a])
@@ -66,6 +82,24 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(nextPlayableIndex(queue: [a,b], after: 0, excluding: [b.id]), 0)
         XCTAssertNil(nextPlayableIndex(queue: [a,b], after: 0, excluding: [a.id,b.id]))
         XCTAssertNil(nextPlayableIndex(queue: [], after: nil, excluding: []))
+    }
+
+    @MainActor
+    func testPlaylistPreviewMatchesInsertionAndRejectsDuplicates() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = LibraryStore(directory: dir)
+        store.createPlaylist(name: "Target")
+        let id = try XCTUnwrap(store.playlists.first?.id)
+        let first = song(1), middle = song(2), last = song(3)
+        store.addSong(last, to: id, at: .end)
+        store.addSong(first, to: id, at: .beginning)
+        XCTAssertEqual(store.insertionIndex(for: id, position: .afterCurrentPlaying, currentPlayingSongId: first.id), 1)
+        XCTAssertEqual(store.insertionIndex(for: id, position: .afterCurrentPlaying, currentPlayingSongId: middle.id), 2)
+        store.addSong(middle, to: id, at: .afterCurrentPlaying, currentPlayingSongId: first.id)
+        store.addSong(middle, to: id, at: .beginning)
+        XCTAssertEqual(store.playlists.first?.songs, [first, middle, last])
+        XCTAssertEqual(LibraryStore(directory: dir).playlists.first?.songs, [first, middle, last])
     }
 
     @MainActor
@@ -157,5 +191,41 @@ final class LibraryTests: XCTestCase {
         let loaded = LibraryStore(directory: dir)
         XCTAssertEqual(loaded.favorites, [a])
         XCTAssertEqual(loaded.recentlyPlayed, [a, b])
+    }
+}
+
+extension LibraryTests {
+    @MainActor
+    func testBatchPlaylistIdentityOrderAndPersistence() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = LibraryStore(directory: dir)
+        let a = song(1), b = song(1, platform: .netease), c = song(2)
+        let source = LibraryStore.BatchTarget.create(name: "歌单", source: "qq:42")
+        XCTAssertEqual(try store.addSongs([a, a, b], to: source), 2)
+        let id = try XCTUnwrap(store.playlists.first?.id)
+        XCTAssertEqual(try store.addSongs([c, b, c], to: .playlist(id)), 1)
+        XCTAssertEqual(try store.addSongs([a, c], to: .playlist(id)), 0)
+        XCTAssertEqual(try store.addSongs([a, a, b], to: .liked), 2)
+        XCTAssertEqual(try store.addSongs([a, b], to: .liked), 0)
+
+        let loaded = LibraryStore(directory: dir)
+        XCTAssertEqual(try loaded.addSongs([c], to: source), 0)
+        XCTAssertEqual(loaded.playlists.count, 1)
+        XCTAssertEqual(loaded.playlists.first?.songs, [c, a, b])
+        XCTAssertEqual(loaded.history[id]?.count, 1)
+        XCTAssertEqual(loaded.history[id]?.first?.playlist.songs, [a, b])
+        XCTAssertEqual(loaded.favorites, [a, b])
+    }
+
+    @MainActor
+    func testBatchWriteFailureDoesNotPublishChanges() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = LibraryStore(directory: dir)
+        try FileManager.default.removeItem(at: dir)
+        XCTAssertThrowsError(try store.addSongs([song(1)], to: .liked))
+        XCTAssertThrowsError(try store.addSongs([song(1)], to: .create(name: "歌单", source: nil)))
+        XCTAssertTrue(store.favorites.isEmpty)
+        XCTAssertTrue(store.playlists.isEmpty)
     }
 }

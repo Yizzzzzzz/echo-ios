@@ -9,6 +9,7 @@ struct MarqueeText: View {
     let text: String
     let font: Font
     var alignment: Alignment = .leading
+    var isActive: Bool = true
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var textWidth: CGFloat = 0
@@ -19,7 +20,7 @@ struct MarqueeText: View {
     private let spacing: CGFloat = 40
 
     private var shouldScroll: Bool {
-        !reduceMotion && textWidth > containerWidth + 2 && containerWidth > 0
+        isActive && !reduceMotion && textWidth > containerWidth + 2 && containerWidth > 0
     }
 
     var body: some View {
@@ -48,6 +49,9 @@ struct MarqueeText: View {
                 restartAnimation()
             }
             .onChange(of: text) { _, _ in
+                restartAnimation()
+            }
+            .onChange(of: isActive) { _, _ in
                 restartAnimation()
             }
         }
@@ -95,41 +99,64 @@ struct MarqueeText: View {
     }
 }
 
-// MARK: - 135 + 043 + 165 Mood Wave Progress Bar with Lyric Preview & Haptics
+// MARK: - 135 + 043 + 165 Mood Swell & Thin Progress Bar with Elapsed/-Remaining, Lyric Preview & Haptics
 
-struct MoodWaveProgressBar: View {
+/// 封面和歌词页共用播放器发布的快照，进度更新只刷新叶视图。
+@MainActor
+struct PlayerProgressBarLeaf: View {
+    let isActive: Bool
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var progress: PlaybackProgress
+    @EnvironmentObject private var theme: ThemeManager
+
+    var body: some View {
+        let songId = player.currentSong?.id
+        MoodWaveProgressBar(
+            currentTime: progress.currentTime,
+            duration: progress.duration,
+            canSeek: player.canSeek,
+            songId: songId,
+            moodChorusData: player.moodChorusData,
+            lyrics: player.lyrics,
+            lyricOffset: player.lyricOffset,
+            isPlaying: isActive && player.isPlaying,
+            harmonizeColor: theme.accentColor,
+            onSeek: { time in
+                guard player.currentSong?.id == songId else { return }
+                player.seek(to: time)
+            }
+        )
+        .id(songId)
+    }
+}
+
+@MainActor
+private struct MoodWaveProgressBar: View {
     let currentTime: TimeInterval
     let duration: TimeInterval
     let canSeek: Bool
-    let accentColor: Color
     let songId: String?
+    let moodChorusData: MoodChorusData?
     let lyrics: [LyricLine]
     let lyricOffset: Double
+    let isPlaying: Bool
+    let harmonizeColor: Color
     let onSeek: (TimeInterval) -> Void
 
     @AppStorage(EchoPlayerStorageKeys.moodWaveEnabled) private var moodWaveEnabled = true
     @AppStorage(EchoPlayerStorageKeys.lyricsHapticsEnabled) private var hapticsEnabled = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.displayScale) private var displayScale
 
     @State private var isDragging = false
     @State private var dragTime: TimeInterval = 0
     @State private var lastPreviewLineId: Int?
+    @State private var renderCache = MoodProgressBarRenderCache()
 
     private var safeDuration: TimeInterval { max(duration, 1) }
     private var displayTime: TimeInterval { isDragging ? dragTime : currentTime }
     private var fraction: Double { max(0, min(1, displayTime / safeDuration)) }
-
-    private var storedMoodData: MoodChorusData? {
-        guard let songId else { return nil }
-        return MoodChorusStore.load(for: songId)
-    }
-
-    private var unplayedColor: Color {
-        if let data = storedMoodData, let first = data.segments.first {
-            return MoodChorusStore.moodColor(for: first.mood, fallback: accentColor)
-        }
-        return MoodChorusStore.estimatedMoodColor(from: lyrics, fallback: accentColor)
-    }
+    private var remainingTime: TimeInterval { max(0, duration - displayTime) }
 
     private var previewLyricText: String? {
         guard !lyrics.isEmpty else { return nil }
@@ -140,30 +167,54 @@ struct MoodWaveProgressBar: View {
         return nil
     }
 
+    private static func wavePhase(at date: Date) -> Double {
+        let cycleSeconds = 2.0
+        let raw = date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: cycleSeconds)
+        let positive = raw < 0 ? raw + cycleSeconds : raw
+        return (positive / cycleSeconds) * 2.0 * .pi
+    }
+
     var body: some View {
-        VStack(spacing: 4) {
+        let harmonizeRGBA = MoodRGBA(swiftUIColor: harmonizeColor, userInterfaceStyle: .dark)
+        let resolved = renderCache.resolveModel(
+            songId: songId,
+            data: moodChorusData,
+            duration: duration,
+            harmonize: harmonizeRGBA,
+            isDragging: isDragging,
+            enabled: moodWaveEnabled
+        )
+        let rippleActive = moodWaveEnabled
+            && isPlaying
+            && !isDragging
+            && !reduceMotion
+            && resolved.track != nil
+            && resolved.ink != nil
+            && !(resolved.track?.swell.isStillAt(fraction) ?? true)
+
+        VStack(spacing: 6) {
             ZStack(alignment: .top) {
                 GeometryReader { geo in
                     let width = max(1, geo.size.width)
-                    let height = geo.size.height
-                    let midY = height * 0.56
+                    let trackHeight: CGFloat = isDragging ? 7 : 4
 
-                    ZStack(alignment: .leading) {
-                        Canvas { context, size in
-                            drawTrack(in: &context, size: size, midY: midY)
-                        }
-
-                        let thumbSize: CGFloat = isDragging ? 16 : 12
-                        Circle()
-                            .fill(accentColor)
-                            .shadow(color: accentColor.opacity(0.35), radius: 4, y: 1)
-                            .frame(width: thumbSize, height: thumbSize)
-                            .position(
-                                x: max(thumbSize / 2, min(width - thumbSize / 2, width * fraction)),
-                                y: midY - chorusLift(at: fraction)
-                            )
-                            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isDragging)
+                    TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !rippleActive)) { timeline in
+                        let phase = rippleActive ? Self.wavePhase(at: timeline.date) : 0
+                        MoodProgressCanvasView(
+                            trackThickness: trackHeight,
+                            fraction: fraction,
+                            displayScale: displayScale,
+                            moodWaveEnabled: moodWaveEnabled,
+                            isDragging: isDragging,
+                            rippleActive: rippleActive,
+                            phase: phase,
+                            swellTrack: resolved.track,
+                            progressInk: resolved.ink,
+                            cache: renderCache
+                        )
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isDragging)
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                     .contentShape(Rectangle())
                     .gesture(
                         DragGesture(minimumDistance: 0)
@@ -183,7 +234,7 @@ struct MoodWaveProgressBar: View {
                             }
                     )
                 }
-                .frame(height: 36)
+                .frame(height: 24)
                 .accessibilityElement()
                 .accessibilityLabel("播放进度")
                 .accessibilityValue(formatTime(displayTime))
@@ -197,18 +248,18 @@ struct MoodWaveProgressBar: View {
                     VStack(spacing: 2) {
                         Text(formatTime(dragTime))
                             .font(.caption.monospacedDigit().weight(.semibold))
-                            .foregroundStyle(accentColor)
+                            .foregroundStyle(.white)
                         if let line = previewLyricText, !line.isEmpty {
                             Text(line)
                                 .font(.caption)
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(Color.white.opacity(0.85))
                                 .lineLimit(1)
                         }
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
-                    .echoGlass(cornerRadius: 12)
-                    .offset(y: -46)
+                    .playerDarkLiquidGlass(cornerRadius: 12)
+                    .offset(y: -44)
                     .transition(.opacity)
                 }
             }
@@ -216,73 +267,11 @@ struct MoodWaveProgressBar: View {
             HStack {
                 Text(formatTime(displayTime))
                 Spacer()
-                Text(formatTime(duration))
+                Text("-\(formatTime(remainingTime))")
             }
-            .font(.caption.monospacedDigit())
-            .foregroundStyle(.secondary)
+            .font(.caption2.monospacedDigit().weight(.medium))
+            .foregroundStyle(Color.white.opacity(0.68))
         }
-    }
-
-    private func drawTrack(in context: inout GraphicsContext, size: CGSize, midY: CGFloat) {
-        let samples = 72
-        let playedX = size.width * fraction
-        let lineWidth: CGFloat = moodWaveEnabled ? 4.5 : 4.0
-
-        var fullPath = Path()
-        for i in 0...samples {
-            let t = Double(i) / Double(samples)
-            let x = size.width * t
-            let y = midY - chorusLift(at: t)
-            if i == 0 {
-                fullPath.move(to: CGPoint(x: x, y: y))
-            } else {
-                fullPath.addLine(to: CGPoint(x: x, y: y))
-            }
-        }
-
-        // 未播段：带色（真实管线情绪色或本地歌词启发式低饱和色）
-        context.stroke(
-            fullPath,
-            with: .color(moodWaveEnabled ? unplayedColor : Color.secondary.opacity(0.24)),
-            style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round)
-        )
-
-        // 已播段：主题渐变
-        var playedPath = Path()
-        for i in 0...samples {
-            let t = Double(i) / Double(samples)
-            let clampedT = min(t, fraction)
-            let x = size.width * clampedT
-            let y = midY - chorusLift(at: clampedT)
-            if i == 0 {
-                playedPath.move(to: CGPoint(x: x, y: y))
-            } else {
-                playedPath.addLine(to: CGPoint(x: x, y: y))
-            }
-            if t >= fraction { break }
-        }
-
-        let gradient = Gradient(colors: [accentColor.opacity(0.6), accentColor])
-        context.stroke(
-            playedPath,
-            with: .linearGradient(gradient, startPoint: CGPoint(x: 0, y: midY), endPoint: CGPoint(x: max(1, playedX), y: midY)),
-            style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round)
-        )
-    }
-
-    /// 仅当存在真实存储的高潮区间数据时隆起；无数据时返回 0（退化为带色普通进度条，不造假）。
-    private func chorusLift(at t: Double) -> CGFloat {
-        guard moodWaveEnabled, let ranges = storedMoodData?.chorusRanges, !ranges.isEmpty else {
-            return 0
-        }
-        var lift: Double = 0
-        for range in ranges where t >= range.start && t <= range.end && range.end > range.start {
-            let local = (t - range.start) / (range.end - range.start)
-            let bell = sin(local * .pi)
-            let amplitude = max(0.2, min(1.0, range.intensity)) * 9.0
-            lift = max(lift, bell * amplitude)
-        }
-        return CGFloat(lift)
     }
 
     private func triggerHapticIfCrossedLine(at time: TimeInterval) {
@@ -296,9 +285,201 @@ struct MoodWaveProgressBar: View {
     }
 
     private func formatTime(_ seconds: TimeInterval) -> String {
-        guard seconds.isFinite && seconds >= 0 else { return "00:00" }
-        let total = Int(seconds)
-        return String(format: "%02d:%02d", total / 60, total % 60)
+        guard seconds >= 0, let total = Int(exactly: seconds.rounded(.down)) else { return "0:00" }
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+}
+
+private struct MoodProgressCanvasView: View, Animatable {
+    var trackThickness: CGFloat
+    let fraction: Double
+    let displayScale: CGFloat
+    let moodWaveEnabled: Bool
+    let isDragging: Bool
+    let rippleActive: Bool
+    let phase: Double
+    let swellTrack: SwellTrack?
+    let progressInk: ProgressInk?
+    let cache: MoodProgressBarRenderCache
+
+    var animatableData: CGFloat {
+        get { trackThickness }
+        set { trackThickness = newValue }
+    }
+
+    var body: some View {
+        Canvas { context, size in
+            let width = max(1, size.width)
+            let centerY = size.height / 2
+            let clampedFraction = fraction.isFinite ? min(1, max(0, fraction)) : 0
+            let half = max(1, trackThickness / 2)
+            let baseActiveColor = Color.white.opacity(isDragging ? 1.0 : 0.92)
+            let baseInactiveColor = Color.white.opacity(0.24)
+
+            guard moodWaveEnabled, let swellTrack else {
+                // 开关关闭或无副歌数据时绘制普通圆角细条
+                let fullRect = CGRect(x: 0, y: centerY - half, width: width, height: trackThickness)
+                let fullPath = Path(roundedRect: fullRect, cornerRadius: half, style: .continuous)
+                context.fill(fullPath, with: .color(baseInactiveColor))
+
+                let activeWidth = min(width, max(trackThickness, width * CGFloat(clampedFraction)))
+                let activeRect = CGRect(x: 0, y: centerY - half, width: activeWidth, height: trackThickness)
+                let activePath = Path(roundedRect: activeRect, cornerRadius: half, style: .continuous)
+                context.fill(activePath, with: .color(baseActiveColor))
+                return
+            }
+
+            let contourPath = cache.contourPath(
+                track: swellTrack,
+                width: width,
+                y: centerY,
+                half: half,
+                lift: SwellTrack.flatSwellHalfHeight,
+                progress: clampedFraction,
+                phase: phase,
+                rippleActive: rippleActive
+            )
+
+            let scale = max(1, displayScale)
+            let rawProgressX = width * CGFloat(clampedFraction)
+            let splitX = min(width, max(0, (rawProgressX * scale).rounded() / scale))
+
+            let playedShading: GraphicsContext.Shading
+            let unplayedShading: GraphicsContext.Shading
+            if let progressInk {
+                let stops = cache.gradientStops(
+                    ink: progressInk,
+                    width: width,
+                    shoulderWidth: ProgressInk.chorusShoulder
+                )
+                if stops.played.count >= 2 {
+                    playedShading = .linearGradient(
+                        Gradient(stops: stops.played),
+                        startPoint: CGPoint(x: 0, y: centerY),
+                        endPoint: CGPoint(x: width, y: centerY)
+                    )
+                } else {
+                    playedShading = .color(baseActiveColor)
+                }
+                if stops.unplayed.count >= 2 {
+                    unplayedShading = .linearGradient(
+                        Gradient(stops: stops.unplayed),
+                        startPoint: CGPoint(x: 0, y: centerY),
+                        endPoint: CGPoint(x: width, y: centerY)
+                    )
+                } else {
+                    unplayedShading = .color(baseInactiveColor)
+                }
+            } else {
+                playedShading = .color(baseActiveColor)
+                unplayedShading = .color(baseInactiveColor)
+            }
+
+            if splitX > 0 {
+                var leftContext = context
+                leftContext.clip(to: Path(CGRect(x: 0, y: 0, width: splitX, height: size.height)))
+                leftContext.fill(contourPath, with: playedShading)
+            }
+
+            if splitX < width {
+                var rightContext = context
+                rightContext.clip(to: Path(CGRect(x: splitX, y: 0, width: width - splitX, height: size.height)))
+                rightContext.fill(contourPath, with: unplayedShading)
+            }
+        }
+    }
+}
+
+// MARK: - Player Dark Translucent Liquid Glass Surfaces
+
+private struct PlayerDarkLiquidGlassModifier: ViewModifier {
+    let cornerRadius: CGFloat
+    let isCapsule: Bool
+    let isInteractive: Bool
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if !reduceTransparency {
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *) {
+                if isCapsule {
+                    if isInteractive {
+                        content
+                            .glassEffect(.regular.tint(Color.black.opacity(0.32)).interactive(), in: .capsule)
+                            .shadow(color: .black.opacity(0.26), radius: 16, y: 8)
+                    } else {
+                        content
+                            .glassEffect(.regular.tint(Color.black.opacity(0.32)), in: .capsule)
+                            .shadow(color: .black.opacity(0.26), radius: 16, y: 8)
+                    }
+                } else {
+                    if isInteractive {
+                        content
+                            .glassEffect(.regular.tint(Color.black.opacity(0.38)).interactive(), in: .rect(cornerRadius: cornerRadius))
+                            .shadow(color: .black.opacity(0.28), radius: 12, y: 5)
+                    } else {
+                        content
+                            .glassEffect(.regular.tint(Color.black.opacity(0.38)), in: .rect(cornerRadius: cornerRadius))
+                            .shadow(color: .black.opacity(0.28), radius: 12, y: 5)
+                    }
+                }
+            } else {
+                blurFallback(content)
+            }
+            #else
+            blurFallback(content)
+            #endif
+        } else {
+            solidFallback(content)
+        }
+    }
+
+    @ViewBuilder
+    private func blurFallback(_ content: Content) -> some View {
+        if isCapsule {
+            content
+                .background(
+                    ZStack {
+                        Capsule(style: .continuous).fill(.ultraThinMaterial)
+                        Capsule(style: .continuous).fill(Color.black.opacity(0.36))
+                    }
+                )
+                .shadow(color: .black.opacity(0.26), radius: 16, y: 8)
+        } else {
+            content
+                .background(
+                    ZStack {
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).fill(.ultraThinMaterial)
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).fill(Color.black.opacity(0.42))
+                    }
+                )
+                .shadow(color: .black.opacity(0.28), radius: 12, y: 5)
+        }
+    }
+
+    @ViewBuilder
+    private func solidFallback(_ content: Content) -> some View {
+        if isCapsule {
+            content
+                .background(Color.black.opacity(0.68), in: Capsule(style: .continuous))
+                .shadow(color: .black.opacity(0.26), radius: 16, y: 8)
+        } else {
+            content
+                .background(Color.black.opacity(0.74), in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .shadow(color: .black.opacity(0.28), radius: 12, y: 5)
+        }
+    }
+}
+
+extension View {
+    func playerDarkLiquidGlassCapsule(interactive: Bool = true) -> some View {
+        modifier(PlayerDarkLiquidGlassModifier(cornerRadius: 0, isCapsule: true, isInteractive: interactive))
+    }
+
+    func playerDarkLiquidGlass(cornerRadius: CGFloat = 14, interactive: Bool = false) -> some View {
+        modifier(PlayerDarkLiquidGlassModifier(cornerRadius: cornerRadius, isCapsule: false, isInteractive: interactive))
     }
 }
 
@@ -362,6 +543,7 @@ struct QualityQuickSheet: View {
                 }
             }
         }
+        .echoPresentedSemanticReset()
         .presentationDetents([.medium, .large])
     }
 }
@@ -479,16 +661,10 @@ struct ArtworkPreviewSheet: View {
 
     private func loadArtwork() async {
         guard let url else { return }
-        if url.isFileURL {
-            loadedImage = UIImage(contentsOfFile: url.path)
-            return
-        }
         isLoading = true
         defer { isLoading = false }
-        if let (data, _) = try? await URLSession.shared.data(from: url),
-           let image = UIImage(data: data) {
-            loadedImage = image
-        }
+        let image = await CoverImageCache.shared.image(for: url)
+        if !Task.isCancelled { loadedImage = image }
     }
 
     private func saveToPhotos(_ image: UIImage) async {
@@ -521,6 +697,7 @@ struct ArtworkPreviewSheet: View {
 @MainActor
 struct FloatingLyricsOverlay: View {
     @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var progress: PlaybackProgress
     @EnvironmentObject private var theme: ThemeManager
 
     @AppStorage(EchoPlayerStorageKeys.floatingLyricsEnabled) private var enabled = false
@@ -531,7 +708,7 @@ struct FloatingLyricsOverlay: View {
 
     private var activeText: String? {
         guard enabled, player.currentSong != nil else { return nil }
-        if let idx = player.currentLyricIndex, player.lyrics.indices.contains(idx) {
+        if let idx = progress.currentLyricIndex, player.lyrics.indices.contains(idx) {
             return player.lyrics[idx].text
         }
         return nil
@@ -545,7 +722,7 @@ struct FloatingLyricsOverlay: View {
                 if position == .middle || position == .bottom { Spacer() }
                 Text(text)
                     .font(.system(size: fontSize, weight: .semibold))
-                    .foregroundStyle(preset.resolvedColor(accent: theme.current.accentColor))
+                    .foregroundStyle(preset.resolvedColor(accent: theme.accentColor))
                     .lineLimit(2)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 14)
@@ -553,10 +730,6 @@ struct FloatingLyricsOverlay: View {
                     .background(
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .fill(Color(.systemBackground).opacity(bgOpacity))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
                     )
                     .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
                     .padding(.horizontal, 20)

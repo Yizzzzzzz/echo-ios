@@ -8,12 +8,28 @@ struct TrackOverride: Codable, Equatable {
 
     func applying(to song: Song) -> Song {
         Song(platform: song.platform, platformId: song.platformId, title: title,
-             artist: artist, album: album, coverURL: song.coverURL, duration: song.duration, raw: song.raw)
+             artist: artist, album: album, coverURL: song.coverURL, duration: song.duration, raw: song.raw, artistId: song.artistId)
     }
 }
 
 enum PlaylistSort: String, CaseIterable {
     case manual = "手动排序", title = "歌曲名", artist = "歌手", added = "最近添加"
+}
+
+enum PlaylistInsertPosition: String, CaseIterable, Identifiable {
+    case beginning
+    case end
+    case afterCurrentPlaying
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .beginning: return "开头（第 1 首）"
+        case .end: return "末尾"
+        case .afterCurrentPlaying: return "当前播放之后"
+        }
+    }
 }
 
 struct UserPlaylist: Identifiable, Codable, Equatable {
@@ -24,8 +40,27 @@ struct UserPlaylist: Identifiable, Codable, Equatable {
     var addedAt: [String: Date]?
     var coverURL: URL?
     var photoID: UUID?
+    var favoriteSource: String?
 
     func visibleSongs(sort: PlaylistSort, query: String, overrides: [String: TrackOverride]) -> [Song] {
+        Self.visibleSongs(
+            from: songs,
+            sort: sort,
+            query: query,
+            overrides: overrides,
+            addedAt: addedAt,
+            createdAt: createdAt
+        )
+    }
+
+    static func visibleSongs(
+        from songs: [Song],
+        sort: PlaylistSort,
+        query: String,
+        overrides: [String: TrackOverride],
+        addedAt: [String: Date]? = nil,
+        createdAt: Date = .distantPast
+    ) -> [Song] {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         func display(_ song: Song) -> Song { overrides[song.id]?.applying(to: song) ?? song }
         // Return originals so playback, persistence and restore never consume edited metadata.
@@ -38,6 +73,7 @@ struct UserPlaylist: Identifiable, Codable, Equatable {
         switch sort {
         case .manual: return matches
         case .added:
+            guard addedAt != nil else { return matches }
             return matches.sorted { (addedAt?[$0.id] ?? createdAt) > (addedAt?[$1.id] ?? createdAt) }
         case .title, .artist:
             return matches.sorted {
@@ -62,6 +98,14 @@ struct UserPlaylist: Identifiable, Codable, Equatable {
         for song in additions { addedAt?[song.id] = time }
         songs.insert(contentsOf: additions, at: 0)
     }
+
+    mutating func insert(_ song: Song, at index: Int, time: Date) {
+        guard !songs.contains(where: { $0.id == song.id }) else { return }
+        let clamped = max(0, min(index, songs.count))
+        if addedAt == nil { addedAt = [:] }
+        addedAt?[song.id] = time
+        songs.insert(song, at: clamped)
+    }
 }
 
 struct PlaylistSnapshot: Identifiable, Codable, Equatable {
@@ -84,6 +128,43 @@ struct RecentPlay: Codable, Equatable {
     }
 }
 
+struct FavoriteXimalayaAlbum: Identifiable, Codable, Equatable, Hashable, Sendable {
+    let albumId: String
+    var title: String
+    var coverURL: URL?
+    var anchorName: String
+    var trackCount: Int
+    var addedAt: Date
+
+    var id: String { albumId }
+
+    init(
+        albumId: String,
+        title: String,
+        coverURL: URL? = nil,
+        anchorName: String = "",
+        trackCount: Int = 0,
+        addedAt: Date = Date()
+    ) {
+        self.albumId = albumId.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.coverURL = coverURL
+        self.anchorName = anchorName.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.trackCount = max(0, trackCount)
+        self.addedAt = addedAt
+    }
+
+    var asAlbumSummary: XimalayaAlbumSummary {
+        XimalayaAlbumSummary(
+            id: albumId,
+            title: title,
+            coverURL: coverURL,
+            trackCount: trackCount,
+            anchorName: anchorName
+        )
+    }
+}
+
 struct LibraryArchive: Codable, Equatable {
     static let version = 1
     var schemaVersion = LibraryArchive.version
@@ -94,6 +175,7 @@ struct LibraryArchive: Codable, Equatable {
     var recents: [RecentPlay] = []
     var photos: [String: Data] = [:]
     var coverUrlMappings: [String: String]? = nil
+    var favoriteXimalayaAlbums: [FavoriteXimalayaAlbum]? = nil
 
     enum ImportError: LocalizedError {
         case version, invalid
@@ -162,6 +244,32 @@ struct LibraryArchive: Codable, Equatable {
                 mergedMappings[k] = v
             }
             result.coverUrlMappings = mergedMappings
+        }
+        if let incomingAlbums = incoming.favoriteXimalayaAlbums {
+            var mergedAlbums = result.favoriteXimalayaAlbums ?? []
+            var indexById = Dictionary(mergedAlbums.enumerated().map { ($0.element.albumId.trimmingCharacters(in: .whitespacesAndNewlines), $0.offset) }, uniquingKeysWith: { first, _ in first })
+            for rawAlbum in incomingAlbums {
+                let cleanId = rawAlbum.albumId.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleanTitle = rawAlbum.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cleanId.isEmpty, !cleanTitle.isEmpty else { throw ImportError.invalid }
+                let normalized = FavoriteXimalayaAlbum(
+                    albumId: cleanId,
+                    title: cleanTitle,
+                    coverURL: rawAlbum.coverURL,
+                    anchorName: rawAlbum.anchorName,
+                    trackCount: rawAlbum.trackCount,
+                    addedAt: rawAlbum.addedAt
+                )
+                if let existingIdx = indexById[cleanId] {
+                    if normalized.addedAt > mergedAlbums[existingIdx].addedAt {
+                        mergedAlbums[existingIdx] = normalized
+                    }
+                } else {
+                    indexById[cleanId] = mergedAlbums.count
+                    mergedAlbums.append(normalized)
+                }
+            }
+            result.favoriteXimalayaAlbums = mergedAlbums
         }
         return result
     }

@@ -2,11 +2,24 @@ import SwiftUI
 
 @MainActor
 struct DiscoverView: View {
+    @Environment(\.compactSidebar) private var compactSidebar
     @EnvironmentObject private var library: LibraryStore
+    @Environment(\.playSelection) private var playSelection
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var theme: ThemeManager
+    @ObservedObject private var credentials = PlatformCredentialStore.shared
     @AppStorage(EchoAppStorageKeys.homeSections) private var sectionsJSON = ""
     @State private var rank = "热门榜"
     @State private var refresh = 0
     @State private var tone = ["", "～", "！"].randomElement() ?? ""
+    @State private var showLoginAlert = false
+    @State private var navigateToAccounts = false
+    @State private var navigateToDaily = false
+    @State private var navigateToRadar = false
+    @State private var navigateToNewSongs = false
+    @State private var navigateToToplist = false
+    @State private var isLoadingFM = false
+    @State private var fmError: String?
 
     private var visibleSections: [HomeSectionConfig] {
         HomeSectionConfig.decode(from: sectionsJSON).filter(\.isVisible)
@@ -17,6 +30,7 @@ struct DiscoverView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 20) {
                     greetingHeader
+                    quickEntriesRow
                     if visibleSections.isEmpty {
                         ContentUnavailableView(
                             "首页模块已全部隐藏",
@@ -33,12 +47,42 @@ struct DiscoverView: View {
                 .padding(.vertical, 12)
                 .id(refresh)
             }
-            .background(Color(.systemGroupedBackground))
+            .echoPageBackground()
+            .echoTabNavigationBarBackground()
             .refreshable {
                 refresh += 1
             }
             .navigationTitle("首页")
-            .navigationBarTitleDisplayMode(.large)
+            .navigationBarTitleDisplayMode(compactSidebar ? .inline : .large)
+            .navigationDestination(isPresented: $navigateToAccounts) {
+                PlatformAccountsView()
+            }
+            .navigationDestination(isPresented: $navigateToDaily) {
+                NeteaseDailyRecommendView()
+            }
+            .navigationDestination(isPresented: $navigateToRadar) {
+                RemotePlaylistSongsView(title: "私人雷达", playlistId: "3136952023")
+            }
+            .navigationDestination(isPresented: $navigateToNewSongs) {
+                RemotePlaylistSongsView(title: "推荐新歌", playlistId: "new")
+            }
+            .navigationDestination(isPresented: $navigateToToplist) {
+                NeteaseToplistView()
+            }
+            .alert("登录网易云后可用", isPresented: $showLoginAlert) {
+                Button("前往登录") { navigateToAccounts = true }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("每日推荐与私人 FM 需要登录网易云音乐账号。")
+            }
+            .alert("私人 FM 启动失败", isPresented: Binding(
+                get: { fmError != nil },
+                set: { if !$0 { fmError = nil } }
+            )) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text(fmError ?? "")
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -63,7 +107,88 @@ struct DiscoverView: View {
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal)
+            .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
+        }
+    }
+
+    private var quickEntriesRow: some View {
+        let neteaseMeta = credentials.meta(for: .netease)
+        let hasNeteaseLogin = neteaseMeta.enabled && neteaseMeta.length > 0
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                quickCard(title: "每日推荐", subtitle: hasNeteaseLogin ? "今日专属" : "需登录", icon: "calendar", color: .orange) {
+                    if hasNeteaseLogin {
+                        navigateToDaily = true
+                    } else {
+                        showLoginAlert = true
+                    }
+                }
+                quickCard(
+                    title: "私人FM",
+                    subtitle: isLoadingFM ? "加载中…" : (player.isPrivateFMActive ? "播放中" : (hasNeteaseLogin ? "连续播放" : "需登录")),
+                    icon: "radio",
+                    color: .pink
+                ) {
+                    if hasNeteaseLogin {
+                        Task { await startPrivateFM() }
+                    } else {
+                        showLoginAlert = true
+                    }
+                }
+                quickCard(title: "雷达歌单", subtitle: "私人雷达", icon: "dot.radiowaves.left.and.right", color: .blue) {
+                    navigateToRadar = true
+                }
+                quickCard(title: "新歌", subtitle: "推荐新歌", icon: "sparkles", color: .green) {
+                    navigateToNewSongs = true
+                }
+                quickCard(title: "榜单", subtitle: "热门排行", icon: "chart.bar.fill", color: .purple) {
+                    navigateToToplist = true
+                }
+            }
+            .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
+        }
+    }
+
+    private func quickCard(title: String, subtitle: String, icon: String, color: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 6) {
+                Image(systemName: icon)
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(color)
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(width: 92, alignment: .leading)
+            .padding(12)
+            .echoCardSurface(cornerRadius: 14, coverActive: theme.coverPalette != nil)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func startPrivateFM() async {
+        guard !isLoadingFM else { return }
+        guard let cookie = credentials.loadCredentialIfEnabled(for: .netease) else {
+            showLoginAlert = true
+            return
+        }
+        isLoadingFM = true
+        defer { isLoadingFM = false }
+        do {
+            let songs = try await SearchClient().fetchNeteasePrivateFM(cookie: cookie)
+            guard !songs.isEmpty else {
+                fmError = "未获取到私人 FM 歌曲，请确认网易云登录状态有效。"
+                return
+            }
+            player.startPrivateFM(initialSongs: songs) {
+                (try? await SearchClient().fetchNeteasePrivateFM(cookie: cookie)) ?? []
+            }
+            playSelection.expand()
+        } catch {
+            fmError = "拉取私人 FM 失败：\(error.localizedDescription)"
         }
     }
 
@@ -75,9 +200,17 @@ struct DiscoverView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Label("继续播放", systemImage: "play.circle.fill")
                         .font(.headline)
-                        .padding(.horizontal)
+                        .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
                     SongStrip(songs: library.recentlyPlayed)
                 }
+            }
+        case "dailyRecommend":
+            if credentials.loadCredentialIfEnabled(for: .netease) != nil {
+                NeteaseAuthHomeSection(title: "每日推荐", systemImage: "sparkles", isPersonalFm: false)
+            }
+        case "personalFm":
+            if credentials.loadCredentialIfEnabled(for: .netease) != nil {
+                NeteaseAuthHomeSection(title: "私人 FM", systemImage: "radio", isPersonalFm: true)
             }
         case "privateRadar":
             HomeSongs(title: "私人雷达", id: "3136952023")
@@ -141,12 +274,12 @@ private struct HomePlaylists: View {
         VStack(alignment: .leading, spacing: 10) {
             Label(title, systemImage: "music.note.list")
                 .font(.headline)
-                .padding(.horizontal)
+                .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
             if let lists {
                 if lists.isEmpty {
                     Button("重试") { retry += 1 }
-                        .buttonStyle(.bordered)
-                        .padding(.horizontal)
+                        .buttonStyle(.echoBorderlessCapsule)
+                        .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
                 }
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 12) {
@@ -166,11 +299,11 @@ private struct HomePlaylists: View {
                             .buttonStyle(.plain)
                         }
                     }
-                    .padding(.horizontal)
+                    .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
                 }
             } else {
                 ProgressView()
-                    .padding(.horizontal)
+                    .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
             }
         }
         .task(id: retry) {
@@ -187,10 +320,13 @@ private struct HomeSongs: View {
     let title: String
     let id: String
     var expanded = false
+    @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var theme: ThemeManager
     @State private var songs: [Song]?
     @State private var retry = 0
-    @State private var mirrorSaved = false
+    @State private var savingMirror = false
+    @State private var mirrorMessage = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -210,37 +346,34 @@ private struct HomeSongs: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(songs?.isEmpty != false)
+                .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
             }
             if let songs {
                 if songs.isEmpty {
                     Button("重试") { retry += 1 }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(.echoBorderlessCapsule)
+                        .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
                 } else if expanded {
                     allSongs
                 } else {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        LazyHStack(spacing: 12) {
-                            ForEach(Array(stride(from: 0, to: songs.count, by: 3)), id: \.self) { start in
-                                VStack(spacing: 10) {
-                                    ForEach(Array(songs.dropFirst(start).prefix(3))) { song in
-                                        row(song)
-                                    }
-                                }
-                                .padding(12)
-                                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                .containerRelativeFrame(.horizontal)
-                            }
+                    HomeSongCardStrip(
+                        songs: songs,
+                        currentSongId: player.currentSong?.id,
+                        coverActive: theme.coverPalette != nil,
+                        actionsForSong: { song in
+                            SongRowActions.playback(song, player: player, selection: playSelection)
+                        },
+                        onSelectSong: { song in
+                            playSelection(player, song: song, in: songs)
                         }
-                        .scrollTargetLayout()
-                    }
-                    .scrollTargetBehavior(.viewAligned)
+                    )
                 }
             } else {
                 ProgressView("正在加载…")
                     .font(.caption)
+                    .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
             }
         }
-        .padding(.horizontal, expanded ? 0 : 16)
         .navigationTitle(expanded ? title : "")
         .navigationBarTitleDisplayMode(.inline)
         .task(id: retry) {
@@ -252,41 +385,324 @@ private struct HomeSongs: View {
     }
 
     private var allSongs: some View {
-        List(songs ?? []) { song in
-            row(song)
-        }
-        .listStyle(.insetGrouped)
-        .navigationTitle(title)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            if let list = songs, !list.isEmpty {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        let platform = list.first?.platform ?? .netease
-                        RemotePlaylistMirrorStore.shared.saveMirror(
-                            sourceId: id,
-                            name: title,
-                            platform: platform,
-                            coverURL: list.first?.coverURL,
-                            songs: list
-                        )
-                        mirrorSaved = true
-                    } label: {
-                        Label("保存为本地镜像", systemImage: "square.stack.3d.down.right")
-                    }
+        let items = songs ?? []
+        return List {
+            if !items.isEmpty {
+                Section {
+                    PlaylistPlaybackActionBar(songs: items)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                }
+            }
+            Section {
+                ForEach(songRows(items)) { entry in
+                    let song = entry.item
+                    row(song)
                 }
             }
         }
-        .alert("已保存镜像", isPresented: $mirrorSaved) {
+        .playingSongLocator(in: items, currentID: player.currentSong?.id)
+        .listStyle(.insetGrouped)
+        .echoListBackground()
+        .navigationTitle(title)
+        .playlistActions(title, source: collectionID, load: completeSongs)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { savingMirror = true } label: {
+                    Label("保存为本地镜像", systemImage: "square.stack.3d.down.right")
+                }
+                .disabled(savingMirror || songs?.isEmpty != false)
+            }
+        }
+        .task(id: savingMirror) {
+            if savingMirror { await saveMirror() }
+        }
+        .alert(mirrorMessage, isPresented: Binding(
+            get: { !mirrorMessage.isEmpty }, set: { if !$0 { mirrorMessage = "" } }
+        )) {
             Button("好", role: .cancel) {}
-        } message: {
-            Text("「\(title)」已保存为本地远程歌单镜像，可在「我的 → 远程歌单镜像」中查看。")
+        }
+    }
+
+    private var collectionID: String {
+        let platform = songs?.first?.platform ?? .netease
+        return "\(platform.rawValue):\(id)"
+    }
+
+    private func completeSongs() async throws -> [Song] {
+        try await HomeFeed.completeSongs(id, preview: songs ?? [])
+    }
+
+    private func saveMirror() async {
+        defer { savingMirror = false }
+        do {
+            let tracks = try await completeSongs()
+            try Task.checkCancellation()
+            guard let first = tracks.first else { throw IncompletePlaylist() }
+            RemotePlaylistMirrorStore.shared.saveMirror(
+                sourceId: id, name: title, platform: first.platform, coverURL: first.coverURL, songs: tracks
+            )
+            mirrorMessage = "「\(title)」已保存为本地镜像，可在「我的 → 远程歌单镜像」中查看。"
+        } catch {
+            if !Task.isCancelled { mirrorMessage = error.localizedDescription }
         }
     }
 
     private func row(_ song: Song) -> some View {
-        SongRowView(song: song, isCurrent: player.currentSong?.id == song.id) {
-            player.play(song: song, in: songs)
+        SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions.playback(song, player: player, selection: playSelection)) {
+            playSelection(player, song: song, in: songs)
+        }
+        .echoRowBackground()
+    }
+}
+
+/// 007 每日推荐详情页（需网易云登录 Cookie）
+@MainActor
+private struct NeteaseDailyRecommendView: View {
+    @Environment(\.playSelection) private var playSelection
+    @EnvironmentObject private var player: AudioPlayerManager
+    @ObservedObject private var credentials = PlatformCredentialStore.shared
+    @State private var songs: [Song]?
+    @State private var errorMessage: String?
+    @State private var retry = 0
+
+    var body: some View {
+        List {
+            if let songs {
+                if songs.isEmpty {
+                    ContentUnavailableView("暂无每日推荐", systemImage: "calendar", description: Text("请确认网易云登录状态有效"))
+                } else {
+                    Section {
+                        PlaylistPlaybackActionBar(songs: songs)
+                            .listRowBackground(Color.clear)
+                            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                    }
+                    Section {
+                        ForEach(songRows(songs)) { entry in
+                            let song = entry.item
+                            SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions.playback(song, player: player, selection: playSelection)) {
+                                playSelection(player, song: song, in: songs)
+                            }
+                            .echoRowBackground()
+                        }
+                    }
+                }
+            } else if let errorMessage {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(errorMessage)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Button("重试") { retry += 1 }
+                        .buttonStyle(.echoBorderlessCapsule)
+                }
+            } else {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在加载每日推荐…")
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .playingSongLocator(in: songs ?? [], currentID: player.currentSong?.id)
+        .listStyle(.insetGrouped)
+        .echoListBackground()
+        .navigationTitle("每日推荐")
+        .playlistActions("每日推荐", visible: songs != nil) { songs ?? [] }
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id: retry) {
+            songs = nil
+            errorMessage = nil
+            guard let cookie = credentials.loadCredentialIfEnabled(for: .netease) else {
+                errorMessage = "未检测到网易云登录凭据，请先登录网易云音乐。"
+                return
+            }
+            do {
+                let fetched = try await SearchClient().fetchNeteaseDailyRecommend(cookie: cookie)
+                if !Task.isCancelled { songs = fetched }
+            } catch {
+                if !Task.isCancelled { errorMessage = "加载每日推荐失败：\(error.localizedDescription)" }
+            }
+        }
+    }
+}
+
+/// 007 网易云榜单页（匿名可访问 /api/toplist）
+@MainActor
+private struct NeteaseToplistView: View {
+    @State private var lists: [HomePlaylist]?
+    @State private var errorMessage: String?
+    @State private var retry = 0
+
+    var body: some View {
+        List {
+            if let lists {
+                if lists.isEmpty {
+                    ContentUnavailableView("暂无榜单", systemImage: "chart.bar", description: Text("未能获取到榜单列表"))
+                } else {
+                    ForEach(lists) { item in
+                        NavigationLink {
+                            RemotePlaylistSongsView(title: item.name, playlistId: item.id)
+                        } label: {
+                            HStack(spacing: 12) {
+                                SongArtworkView(url: item.cover, size: 48, cornerRadius: 8)
+                                Text(item.name)
+                                    .font(.body.weight(.medium))
+                                    .lineLimit(1)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                        .echoRowBackground()
+                    }
+                }
+            } else if let errorMessage {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(errorMessage)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Button("重试") { retry += 1 }
+                        .buttonStyle(.echoBorderlessCapsule)
+                }
+            } else {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在加载榜单…")
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .echoListBackground()
+        .navigationTitle("排行榜")
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id: retry) {
+            lists = nil
+            errorMessage = nil
+            do {
+                let fetched = try await SearchClient().fetchNeteaseToplists()
+                if !Task.isCancelled { lists = fetched }
+            } catch {
+                if !Task.isCancelled { errorMessage = "加载榜单失败：\(error.localizedDescription)" }
+            }
+        }
+    }
+}
+
+@MainActor
+private struct NeteaseAuthHomeSection: View {
+    let title: String
+    let systemImage: String
+    let isPersonalFm: Bool
+
+    @Environment(\.playSelection) private var playSelection
+    @EnvironmentObject private var player: AudioPlayerManager
+    @EnvironmentObject private var theme: ThemeManager
+    @ObservedObject private var credentials = PlatformCredentialStore.shared
+    @State private var songs: [Song] = []
+    @State private var isLoading = true
+    @State private var errorMessage: String?
+    @State private var retryToken = 0
+    @State private var loadedCredentialStamp: TimeInterval?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label(title, systemImage: systemImage)
+                    .font(.headline)
+                Spacer()
+                if isPersonalFm && !songs.isEmpty {
+                    Button(isLoading ? "加载中…" : "换一批") {
+                        retryToken += 1
+                    }
+                    .font(.caption.weight(.medium))
+                    .disabled(isLoading)
+                }
+            }
+            .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
+
+            if isLoading && songs.isEmpty {
+                ProgressView("正在加载…")
+                    .font(.caption)
+                    .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
+            } else if let errorMessage, songs.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                    Button("重试") {
+                        retryToken += 1
+                    }
+                    .buttonStyle(.echoBorderlessCapsule)
+                }
+                .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
+            } else if songs.isEmpty {
+                HStack(spacing: 10) {
+                    Text("暂无推荐歌曲")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button("重试") {
+                        retryToken += 1
+                    }
+                    .font(.caption.weight(.medium))
+                }
+                .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
+            } else {
+                if let errorMessage {
+                    HStack(spacing: 8) {
+                        Text(errorMessage)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .lineLimit(2)
+                        Spacer(minLength: 0)
+                        Button("重试") {
+                            retryToken += 1
+                        }
+                        .font(.caption.weight(.semibold))
+                    }
+                    .padding(.horizontal, HomeSongCardLayout.horizontalMargin)
+                }
+                HomeSongCardStrip(
+                    songs: songs,
+                    currentSongId: player.currentSong?.id,
+                    coverActive: theme.coverPalette != nil,
+                    actionsForSong: { song in
+                        SongRowActions.playback(song, player: player, selection: playSelection)
+                    },
+                    onSelectSong: { song in
+                        playSelection(player, song: song, in: songs)
+                    }
+                )
+            }
+        }
+        .task(id: "\(retryToken)-\(credentials.meta(for: .netease).savedAt?.timeIntervalSince1970 ?? 0)") {
+            await load()
+        }
+    }
+
+    private func load() async {
+        isLoading = true
+        defer { isLoading = false }
+        guard let cookie = credentials.loadCredentialIfEnabled(for: .netease) else {
+            songs = []
+            return
+        }
+        let stamp = credentials.meta(for: .netease).savedAt?.timeIntervalSince1970
+        if loadedCredentialStamp != stamp {
+            loadedCredentialStamp = stamp
+            songs = []
+        }
+        errorMessage = nil
+        do {
+            let fetched = isPersonalFm
+                ? try await NeteaseAccountAPI.fetchPersonalFmSongs(cookieHeader: cookie)
+                : try await NeteaseAccountAPI.fetchDailyRecommendedSongs(cookieHeader: cookie)
+            if !Task.isCancelled {
+                songs = fetched
+            }
+        } catch {
+            if !Task.isCancelled {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 }

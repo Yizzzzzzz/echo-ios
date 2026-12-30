@@ -130,9 +130,38 @@ enum EchoConfigTransferService {
         )
     }
 
+    /// 导入白名单：设置键仅限导出前缀（且排除凭据启用状态/开发者模式），
+    /// Keychain 账号仅限同步凭据，防止构造的配置包覆盖平台 Cookie 等其他凭据。
+    static let importableCredentialAccounts: Set<String> = ["github.pat", "webdav.password"]
+    private static let excludedImportKeys: Set<String> = [
+        "echo.platform.credentials.meta.v1", "echo.developerMode.enabled"
+    ]
+
+    static func isImportableSettingKey(_ key: String) -> Bool {
+        exportedPrefixes.contains(where: { key.hasPrefix($0) }) && !excludedImportKeys.contains(key)
+    }
+
     static func applyConfig(_ package: EchoConfigPackage) -> String {
         let defaults = UserDefaults.standard
-        for (key, encoded) in package.settings {
+        // 同步端点被导入配置改动、而包内未携带对应凭据时，清除本地旧凭据，
+        // 避免自动同步把原有密码/PAT 发往新服务器或新仓库。
+        let importedCreds = (package.includesCredentials ? package.credentials : nil) ?? [:]
+        func endpointChanged(_ keys: [String]) -> Bool {
+            keys.contains { key in
+                guard let encoded = package.settings[key], encoded.hasPrefix("s:") else { return false }
+                return String(encoded.dropFirst(2)) != (defaults.string(forKey: key) ?? "")
+            }
+        }
+        if endpointChanged(["echo.sync.dav.url", "echo.sync.dav.user"]),
+           (importedCreds["webdav.password"] ?? "").isEmpty {
+            KeychainStore.delete(account: "webdav.password")
+        }
+        if endpointChanged(["echo.sync.gh.owner", "echo.sync.gh.repo"]),
+           (importedCreds["github.pat"] ?? "").isEmpty {
+            KeychainStore.delete(account: "github.pat")
+        }
+        var appliedSettings = 0
+        for (key, encoded) in package.settings where isImportableSettingKey(key) {
             if encoded.hasPrefix("s:") {
                 defaults.set(String(encoded.dropFirst(2)), forKey: key)
             } else if encoded.hasPrefix("b:") {
@@ -141,18 +170,21 @@ enum EchoConfigTransferService {
                 defaults.set(v, forKey: key)
             } else if encoded.hasPrefix("d:"), let v = Double(encoded.dropFirst(2)) {
                 defaults.set(v, forKey: key)
+            } else {
+                continue
             }
+            appliedSettings += 1
         }
         var credCount = 0
         if package.includesCredentials, let creds = package.credentials {
-            for (account, value) in creds where !value.isEmpty {
+            for (account, value) in creds where !value.isEmpty && importableCredentialAccounts.contains(account) {
                 KeychainStore.save(value, account: account)
                 credCount += 1
             }
         }
         if credCount > 0 {
-            return "已恢复 \(package.settings.count) 项设置与 \(credCount) 项凭据，部分外观或启动项重启后完全生效。"
+            return "已恢复 \(appliedSettings) 项设置与 \(credCount) 项凭据，部分外观或启动项重启后完全生效。"
         }
-        return "已恢复 \(package.settings.count) 项设置（不含凭据），部分外观或启动项重启后完全生效。"
+        return "已恢复 \(appliedSettings) 项设置（不含凭据），部分外观或启动项重启后完全生效。"
     }
 }

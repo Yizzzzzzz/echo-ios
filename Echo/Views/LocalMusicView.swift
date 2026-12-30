@@ -45,11 +45,14 @@ struct LocalMusicView: View {
 
     @EnvironmentObject private var localMusic: LocalMusicStore
     @EnvironmentObject private var library: LibraryStore
+    @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
     @State private var importingFiles = false
     @State private var importingFolder = false
+    @State private var isImporting = false
     @State private var statusMessage = ""
     @State private var viewMode: ViewMode = .songs
+    @State private var deleteConfirmation = DestructiveConfirmationState<LocalTrack>()
 
     private var artistGroups: [ArtistGroup] {
         ArtistGroup.group(localMusic.songs, display: library.displaySong)
@@ -65,6 +68,17 @@ struct LocalMusicView: View {
 
     var body: some View {
         List {
+            Section {
+                PlaylistPlaybackActionBar(
+                    songs: localMusic.songs,
+                    isLoading: isImporting,
+                    isDisabled: isImporting,
+                    accessibilityLabelText: "播放全部本地歌曲"
+                )
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+            }
+
             Section {
                 Button {
                     importingFiles = true
@@ -113,13 +127,14 @@ struct LocalMusicView: View {
                         )
                     } else {
                         let songs = localMusic.songs
-                        ForEach(localMusic.tracks) { track in
-                            SongRowView(song: track.song, isCurrent: player.currentSong?.id == track.song.id) {
-                                player.play(song: track.song, in: songs)
+                        ForEach(songRows(localMusic.tracks, id: \.song.id)) { entry in
+                            let track = entry.item
+                            SongRowView(song: track.song, isCurrent: player.currentSong?.id == track.song.id, actions: SongRowActions.playback(track.song, player: player, selection: playSelection)) {
+                                playSelection(player, song: track.song, in: songs)
                             }
-                            .swipeActions {
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                 Button("删除", role: .destructive) {
-                                    localMusic.delete(trackId: track.id)
+                                    deleteConfirmation.request(track)
                                 }
                             }
                         }
@@ -170,13 +185,26 @@ struct LocalMusicView: View {
                 }
             }
         }
+        .playingSongLocator(in: viewMode == .songs ? localMusic.songs : [], currentID: player.currentSong?.id)
         .listStyle(.insetGrouped)
         .navigationTitle("本地音乐")
+        .playlistActions("本地音乐") { localMusic.songs }
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: albumGroups.isEmpty) { _, isEmpty in
             if isEmpty && viewMode == .albums {
                 viewMode = .songs
             }
+        }
+        .echoDestructiveConfirmation($deleteConfirmation) { track in
+            let display = library.displaySong(track.song)
+            let sizeText = ByteCountFormatter.string(fromByteCount: track.fileSize, countStyle: .file)
+            return DestructiveConfirmationSpec(
+                title: "删除本地歌曲「\(display.title)」？",
+                message: "将永久删除本地导入的音频文件（\(sizeText)）及相关封面缓存，无法恢复。",
+                confirmTitle: "永久删除文件"
+            )
+        } onConfirm: { track in
+            localMusic.delete(trackId: track.id)
         }
         .fileImporter(
             isPresented: $importingFiles,
@@ -186,6 +214,8 @@ struct LocalMusicView: View {
             switch result {
             case .success(let urls):
                 Task {
+                    isImporting = true
+                    defer { isImporting = false }
                     let report = await localMusic.importFiles(urls)
                     statusMessage = "已导入 \(report.imported) 首，跳过重复 \(report.duplicates) 首" + (report.failed > 0 ? "，失败 \(report.failed) 首" : "")
                 }
@@ -211,6 +241,8 @@ struct LocalMusicView: View {
     }
 
     private func importFolder(_ folderURL: URL) async {
+        isImporting = true
+        defer { isImporting = false }
         let scoped = folderURL.startAccessingSecurityScopedResource()
         defer { if scoped { folderURL.stopAccessingSecurityScopedResource() } }
 
@@ -259,22 +291,33 @@ struct LocalMusicView: View {
 @MainActor
 private struct LocalAlbumDetailView: View {
     let group: LocalAlbumGroup
+    @Environment(\.playSelection) private var playSelection
     @EnvironmentObject private var player: AudioPlayerManager
 
     var body: some View {
         List {
+            if !group.songs.isEmpty {
+                Section {
+                    PlaylistPlaybackActionBar(songs: group.songs)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                }
+            }
             Section {
-                ForEach(group.songs) { song in
-                    SongRowView(song: song, isCurrent: player.currentSong?.id == song.id) {
-                        player.play(song: song, in: group.songs)
+                ForEach(songRows(group.songs)) { entry in
+                    let song = entry.item
+                    SongRowView(song: song, isCurrent: player.currentSong?.id == song.id, actions: SongRowActions.playback(song, player: player, selection: playSelection)) {
+                        playSelection(player, song: song, in: group.songs)
                     }
                 }
             } header: {
                 Text("\(group.artist) · \(group.songs.count) 首")
             }
         }
+        .playingSongLocator(in: group.songs, currentID: player.currentSong?.id)
         .listStyle(.insetGrouped)
         .navigationTitle(group.name)
+        .playlistActions(group.name) { group.songs }
         .navigationBarTitleDisplayMode(.inline)
     }
 }

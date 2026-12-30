@@ -3,59 +3,36 @@ import SwiftUI
 @MainActor
 struct AudioSourcesView: View {
     @ObservedObject private var store = LxScriptStore.shared
+    @ObservedObject private var probeCoordinator = LxProbeCoordinator.shared
     @EnvironmentObject private var theme: ThemeManager
     @State private var gd = GdMusic.isEnabled
     @State private var mode: SourceImport?
     @State private var deleting: LxScript?
     @State private var inspecting: LxScript?
+    @State private var confirmingRestore = false
+    @State private var restoreNotice: String?
+    @State private var selecting = false
+    @State private var selected = Set<UUID>()
+    @State private var confirmingDelete = false
+
+    private var scriptIDs: Set<UUID> { Set(store.scripts.map(\.id)) }
 
     var body: some View {
-        List {
-            Section {
-                Text("已启用 \(store.scripts.filter(\.enabled).count) / 共 \(store.scripts.count) 个自定义音源")
-                    .font(.headline)
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())]) {
-                    Button("粘贴脚本") { mode = .paste }
-                    Button("链接导入") { mode = .url }
-                    Button("批量导入链接") { mode = .batch }
-                }.buttonStyle(.bordered)
+        Group {
+            if selecting { selectionList } else { sourceList }
+        }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button(selecting ? "完成" : "编辑") {
+                    selected.removeAll()
+                    selecting.toggle()
+                }.disabled(store.scripts.isEmpty && !selecting)
             }
-            Section {
-                Toggle(isOn: $gd) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("GD音乐台兜底源 · 内置").font(.headline)
-                        Text("由 GD音乐台（music.gdstudio.xyz）提供，竞速 3 秒无结果时自动兜底")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }.onChange(of: gd) { _, enabled in GdMusic.isEnabled = enabled }
-            }
-            Section {
-                if store.scripts.isEmpty {
-                    Text("还没有导入任何自定义音源").foregroundStyle(.secondary)
-                }
-                ForEach(store.scripts) { script in
-                    let index = store.scripts.firstIndex(where: { $0.id == script.id }) ?? 0
-                    HStack {
-                        Text("#\(index + 1)").font(.caption)
-                        Toggle(isOn: Binding(get: { script.enabled }, set: { store.setEnabled(id: script.id, enabled: $0) })) {
-                            VStack(alignment: .leading) {
-                                Text(script.name).lineLimit(1)
-                                if let version = script.version, !version.isEmpty {
-                                    Text(version).font(.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                        Menu {
-                            Button("查看详情") { inspecting = script }
-                            Divider()
-                            Button("置顶音源") { store.move(id: script.id, to: 0) }.disabled(index == 0)
-                            Button("前移") { store.move(id: script.id, to: index - 1) }.disabled(index == 0)
-                            Button("后移") { store.move(id: script.id, to: index + 1) }.disabled(index + 1 >= store.scripts.count)
-                            Button("删除音源", role: .destructive) { deleting = script }
-                        } label: { Image(systemName: "ellipsis").frame(width: 32, height: 44) }
-                    }
-                }
-            }
+        }
+        .onChange(of: scriptIDs) { _, ids in
+            selected.formIntersection(ids)
+            if selected.isEmpty { confirmingDelete = false }
+            if ids.isEmpty { selecting = false }
         }
         .listStyle(.insetGrouped)
         .navigationTitle("自定义音源").navigationBarTitleDisplayMode(.inline)
@@ -67,8 +44,220 @@ struct AudioSourcesView: View {
             Button("取消", role: .cancel) {}
             Button("删除", role: .destructive) { store.delete(id: source.id) }
         } message: { source in
-            Text("确定要删除「\(source.name)」吗？删除后将无法恢复，需要重新导入。")
+            if LxDefaultSources.isDefaultURL(source.sourceURL) {
+                Text("确定要删除「\(source.name)」吗？删除后不会自动添加，可通过“恢复默认音源”重新下载。")
+            } else {
+                Text("确定要删除「\(source.name)」吗？删除后将无法恢复，需要重新导入。")
+            }
         }
+        .alert(restoreNotice ?? "", isPresented: Binding(
+            get: { restoreNotice != nil }, set: { if !$0 { restoreNotice = nil } }
+        )) {
+            Button("好", role: .cancel) {}
+        }
+    }
+
+    private var selectionList: some View {
+        List {
+            Section {
+                HStack {
+                    Button(selected == scriptIDs ? "取消全选" : "全选") {
+                        selected = selected == scriptIDs ? [] : scriptIDs
+                    }
+                    Spacer()
+                    Button("删除（\(selected.count)）", role: .destructive) {
+                        confirmingDelete = true
+                    }
+                    .disabled(selected.isEmpty)
+                    .confirmationDialog("删除选中的 \(selected.count) 个音源？",
+                                        isPresented: $confirmingDelete, titleVisibility: .visible) {
+                        Button("删除 \(selected.count) 个音源", role: .destructive) {
+                            store.delete(ids: selected)
+                            selected.removeAll()
+                            selecting = false
+                        }
+                        Button("取消", role: .cancel) {}
+                    } message: {
+                        Text("默认音源可通过“恢复默认音源”重新下载，非默认音源删除后无法恢复，需要重新导入。")
+                    }
+                }.buttonStyle(.borderless)
+            }
+            Section {
+                ForEach(store.scripts) { script in
+                    Button {
+                        if !selected.insert(script.id).inserted { selected.remove(script.id) }
+                    } label: {
+                        HStack {
+                            Image(systemName: selected.contains(script.id) ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(theme.accentColor)
+                            Text(script.name)
+                            Spacer()
+                        }.contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityValue(selected.contains(script.id) ? "已选中" : "未选中")
+                }
+            }
+        }
+    }
+
+    private var sourceList: some View {
+        List {
+            defaultSourceStatus
+            Section {
+                Text("已启用 \(store.scripts.filter(\.enabled).count) / 共 \(store.scripts.count) 个自定义音源")
+                    .font(.headline)
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())]) {
+                    Button("粘贴脚本") { mode = .paste }
+                    Button("链接导入") { mode = .url }
+                    Button("批量导入链接") { mode = .batch }
+                    Button(probeCoordinator.isProbing ? "探活中…" : "一键探活") {
+                        Task { await probeCoordinator.probeManually() }
+                    }
+                    .disabled(probeCoordinator.isProbing || store.scripts.isEmpty)
+                }.buttonStyle(.echoBorderlessCapsule)
+                if !store.scripts.isEmpty {
+                    Button("恢复默认音源") { confirmingRestore = true }
+                    .disabled(store.defaultSeedState.isSeeding)
+                    .confirmationDialog("恢复默认音源", isPresented: $confirmingRestore, titleVisibility: .visible) {
+                        Button("恢复默认音源") { restoreDefaults() }
+                        Button("取消", role: .cancel) {}
+                    } message: {
+                        Text("仅补充缺失的默认音源，跳过同名音源，不会覆盖或删除现有音源。")
+                    }
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("一键探活检查全部音源的脚本初始化，按结果自动启用或禁用，并按延迟排序。手动关闭的音源不会自动开启，置顶顺序保留。")
+                    if !probeCoordinator.summary.isEmpty {
+                        Text(probeCoordinator.summary)
+                    }
+                }
+                .font(.caption).foregroundStyle(.secondary)
+            }
+            Section {
+                Toggle(isOn: $gd) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("GD音乐台兜底源 · 内置").font(.headline)
+                        Text("由 GD音乐台（music.gdstudio.xyz）提供，竞速 3 秒无结果时自动兜底")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }.onChange(of: gd) { _, enabled in GdMusic.isEnabled = enabled }
+            }
+            Section {
+                ForEach(store.scripts) { script in
+                    let index = store.scripts.firstIndex(where: { $0.id == script.id }) ?? 0
+                    HStack {
+                        Text("#\(index + 1)").font(.caption)
+                        Toggle(isOn: Binding(get: { script.enabled }, set: { store.setEnabled(id: script.id, enabled: $0) })) {
+                            VStack(alignment: .leading) {
+                                HStack(spacing: 4) {
+                                    if script.pinned {
+                                        Image(systemName: "pin.fill")
+                                            .font(.caption2)
+                                            .foregroundStyle(theme.accentColor)
+                                    }
+                                    Text(script.name).lineLimit(1)
+                                }
+                                if let version = script.version, !version.isEmpty {
+                                    Text(version).font(.caption).foregroundStyle(.secondary)
+                                }
+                                if let result = probeCoordinator.results[script.id] {
+                                    ProbeLine(result: result)
+                                }
+                            }
+                        }
+                        Menu {
+                            Button("查看详情") { inspecting = script }
+                            Divider()
+                            if script.pinned {
+                                Button("取消置顶") { store.setPinned(id: script.id, pinned: false) }
+                            } else {
+                                Button("置顶音源") { store.pinToTop(id: script.id) }
+                            }
+                            Button("前移") { store.move(id: script.id, to: index - 1) }.disabled(index == 0)
+                            Button("后移") { store.move(id: script.id, to: index + 1) }.disabled(index + 1 >= store.scripts.count)
+                            Button("删除音源", role: .destructive) { deleting = script }
+                        } label: { Image(systemName: "ellipsis").frame(width: 32, height: 44) }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var defaultSourceStatus: some View {
+        switch store.defaultSeedState {
+        case .idle:
+            EmptyView()
+        case .seeding(let completed, let total):
+            Section {
+                if total == 0 {
+                    ProgressView("正在获取默认音源目录…")
+                } else {
+                    ProgressView(value: Double(completed), total: Double(total)) {
+                        Text("正在加载默认音源（\(completed)/\(total)）…")
+                    }
+                }
+            }
+        case .failed(let failed, let reason):
+            retrySection("\(failed) 个默认音源加载失败，\(reason)")
+        case .partialFailure(let imported, let failed, let reason):
+            retrySection("已加载 \(imported) 个默认音源，\(failed) 个失败，\(reason)")
+        }
+        if store.scripts.isEmpty && !store.defaultSeedState.isSeeding {
+            Section {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("暂无自定义音源，可联网恢复默认音源，或自行导入脚本。")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                    Button("恢复默认音源") { restoreDefaults() }
+                        .buttonStyle(.borderedProminent)
+                }
+            }
+        }
+    }
+
+    private func retrySection(_ message: String) -> some View {
+        Section {
+            Text(message).font(.subheadline)
+            Button("重试加载") {
+                Task {
+                    await store.ensureDefaultSources(trigger: .manualRetry)
+                    await probeCoordinator.probeOnStartupIfNeeded()
+                }
+            }
+        }
+    }
+
+    private func restoreDefaults() {
+        Task {
+            let wasEmpty = store.scripts.isEmpty
+            await store.restoreDefaultSources()
+            restoreNotice = store.restoreNotice
+            // An initial probe can reorder scripts. Keep an existing list untouched on restore.
+            if wasEmpty { await probeCoordinator.probeOnStartupIfNeeded() }
+        }
+    }
+}
+
+private struct ProbeLine: View {
+    let result: LxProbeResult
+
+    var body: some View {
+        HStack(spacing: 4) {
+            switch result {
+            case .checking:
+                ProgressView().controlSize(.mini)
+                Text("探活中…").foregroundStyle(.secondary)
+            case .available(let ms, let platforms):
+                let suffix = platforms.isEmpty ? "" : " · " + platforms.joined(separator: "/")
+                Label("可用 · \(ms)ms\(suffix)", systemImage: "checkmark.circle").foregroundStyle(.tint)
+            case .unavailable(let ms, let reason):
+                Text("不可用 · \(ms)ms · \(reason)").foregroundStyle(.red)
+            case .timeout(let ms):
+                Text("超时（\(ms)ms）").foregroundStyle(.red)
+            }
+        }
+        .font(.caption)
     }
 }
 
@@ -87,6 +276,8 @@ private struct SourceImportSheet: View {
     @State private var busy = false
     @State private var message = ""
     @State private var finished = false
+    @State private var progressCompleted = 0
+    @State private var progressTotal = 0
 
     private var links: [URL] {
         let parts = input.components(separatedBy: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",，")))
@@ -118,6 +309,16 @@ private struct SourceImportSheet: View {
                     if mode != .paste { Text("已识别 \(links.count) 个去重链接") }
                 }
                 .textInputAutocapitalization(.never).autocorrectionDisabled().disabled(busy || finished)
+                if mode == .batch && busy && progressTotal > 0 {
+                    Section {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ProgressView(value: Double(progressCompleted), total: Double(max(1, progressTotal)))
+                            Text("已导入 \(progressCompleted)/\(progressTotal)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
                 if !message.isEmpty { Text(message) }
             }
             .navigationTitle(mode.rawValue).navigationBarTitleDisplayMode(.inline)
@@ -148,11 +349,13 @@ private struct SourceImportSheet: View {
                 try await store.importFromURL(url)
             } else {
                 let urls = links
-                var success = 0
-                for url in urls {
-                    if (try? await store.importFromURL(url)) != nil { success += 1 }
+                progressCompleted = 0
+                progressTotal = urls.count
+                let result = await store.importFromURLs(urls) { completed, total in
+                    progressCompleted = completed
+                    progressTotal = total
                 }
-                message = "成功 \(success) · 失败 \(urls.count - success)"
+                message = "成功 \(result.succeeded) · 失败 \(result.failed)"
                 finished = true
                 return
             }

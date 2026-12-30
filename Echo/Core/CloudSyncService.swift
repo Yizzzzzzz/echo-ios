@@ -23,6 +23,14 @@ struct GitHubSyncConfig: Equatable, Sendable {
             .joined(separator: "/")
         return URL(string: "https://api.github.com/repos/\(cleanOwner)/\(cleanRepo)/contents/\(encodedPath)")
     }
+
+    func gitBlobURL(sha: String) -> URL? {
+        let cleanOwner = owner.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanRepo = repo.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSha = sha.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanOwner.isEmpty, !cleanRepo.isEmpty, !cleanSha.isEmpty else { return nil }
+        return URL(string: "https://api.github.com/repos/\(cleanOwner)/\(cleanRepo)/git/blobs/\(cleanSha)")
+    }
 }
 
 struct WebDAVSyncConfig: Equatable, Sendable {
@@ -68,6 +76,15 @@ struct GitHubContentPayload: Codable, Equatable {
     let content: String?
 }
 
+struct WebDAVRemoteMeta: Equatable, Sendable {
+    let etag: String?
+    let lastModified: String?
+
+    var token: String {
+        [etag ?? "", lastModified ?? ""].joined(separator: "|")
+    }
+}
+
 struct CloudSyncService: Sendable {
     // MARK: - GitHub Contents API
 
@@ -106,8 +123,28 @@ struct CloudSyncService: Sendable {
         guard (200...299).contains(http.statusCode) else {
             throw CloudSyncError.httpError(http.statusCode, String(data: data.prefix(200), encoding: .utf8) ?? "")
         }
-        let parsed = try Self.parseGitHubContent(data)
-        return (parsed.data, parsed.sha)
+        let decoded = try JSONDecoder().decode(GitHubContentPayload.self, from: data)
+        if let encoded = decoded.content, !encoded.isEmpty {
+            let cleaned = encoded.replacingOccurrences(of: "\n", with: "").replacingOccurrences(of: "\r", with: "")
+            guard let raw = Data(base64Encoded: cleaned) else { throw CloudSyncError.invalidResponse }
+            return (raw, decoded.sha)
+        }
+        // GitHub Contents API 对超 1MB 文件省略内联 content，回退 Git Blobs API 拉取。
+        guard let sha = decoded.sha, !sha.isEmpty, let blobURL = config.gitBlobURL(sha: sha) else {
+            throw CloudSyncError.invalidResponse
+        }
+        var blobReq = URLRequest(url: blobURL, timeoutInterval: 30)
+        blobReq.httpMethod = "GET"
+        blobReq.setValue("Bearer \(config.token.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
+        blobReq.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        blobReq.setValue("Echo-iOS", forHTTPHeaderField: "User-Agent")
+        let (blobData, blobResp) = try await URLSession.shared.data(for: blobReq)
+        guard let blobHttp = blobResp as? HTTPURLResponse else { throw CloudSyncError.invalidResponse }
+        guard (200...299).contains(blobHttp.statusCode) else {
+            throw CloudSyncError.httpError(blobHttp.statusCode, String(data: blobData.prefix(200), encoding: .utf8) ?? "")
+        }
+        let parsedBlob = try Self.parseGitHubContent(blobData)
+        return (parsedBlob.data, sha)
     }
 
     func pushGitHub(_ config: GitHubSyncConfig, data: Data, sha: String?) async throws {
@@ -128,6 +165,28 @@ struct CloudSyncService: Sendable {
     }
 
     // MARK: - WebDAV
+
+    /// 144 上传前检查远端 ETag / Last-Modified 以提供并发冲突保护
+    func headWebDAV(_ config: WebDAVSyncConfig) async throws -> WebDAVRemoteMeta? {
+        guard config.isValid, let url = config.endpointURL else { throw CloudSyncError.invalidConfig }
+        var req = URLRequest(url: url, timeoutInterval: 15)
+        req.httpMethod = "HEAD"
+        if let auth = config.basicAuthHeader {
+            req.setValue(auth, forHTTPHeaderField: "Authorization")
+        }
+
+        let (_, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse else { throw CloudSyncError.invalidResponse }
+        if http.statusCode == 404 {
+            return nil
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw CloudSyncError.httpError(http.statusCode, "HEAD 请求失败")
+        }
+        let etag = http.value(forHTTPHeaderField: "ETag")
+        let lastMod = http.value(forHTTPHeaderField: "Last-Modified")
+        return WebDAVRemoteMeta(etag: etag, lastModified: lastMod)
+    }
 
     func pullWebDAV(_ config: WebDAVSyncConfig) async throws -> Data? {
         guard config.isValid, let url = config.endpointURL else { throw CloudSyncError.invalidConfig }
@@ -235,6 +294,9 @@ final class CloudSyncAutoSync {
                     }
                     let mergedData = try library.exportData()
                     try await service.pushWebDAV(dav, data: mergedData)
+                    if let meta = try? await service.headWebDAV(dav) {
+                        UserDefaults.standard.set(meta.token, forKey: "echo.sync.dav.lastRemoteMeta")
+                    }
                     LogStore.shared.log("自动同步 WebDAV 完成", level: .info, category: "CloudSync")
                 } catch {
                     LogStore.shared.log("自动同步 WebDAV 失败：\(error.localizedDescription)", level: .warning, category: "CloudSync")

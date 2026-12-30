@@ -29,6 +29,11 @@ final class CoverUrlMappingStore: ObservableObject {
         }
     }
 
+    func remove(for songId: String) {
+        guard mappings.removeValue(forKey: songId) != nil else { return }
+        save()
+    }
+
     func url(for songId: String) -> URL? {
         guard let str = mappings[songId] else { return nil }
         return URL(string: str)

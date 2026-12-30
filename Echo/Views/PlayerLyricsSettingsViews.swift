@@ -1,11 +1,19 @@
 import SwiftUI
 
+enum PlayerPageAutoSkipEntry: String, CaseIterable, Identifiable, Equatable, Sendable {
+    case skipFailed = "播放失败时自动跳过"
+    case skipDisliked = "播放时自动跳过不喜欢"
+
+    var id: String { rawValue }
+}
+
 // MARK: - 042 / 135 / 165 播放页设置
 
 @MainActor
 struct PlayerPageSettingsView: View {
     @EnvironmentObject private var player: AudioPlayerManager
     @EnvironmentObject private var library: LibraryStore
+    @ObservedObject private var store = BackgroundSettingsStore.shared
     @AppStorage(EchoPlayerStorageKeys.controlSize) private var controlSizeRaw = PlayerControlSize.medium.rawValue
     @AppStorage(EchoPlayerStorageKeys.toolbarPosition) private var toolbarPositionRaw = PlayerToolbarPosition.bottom.rawValue
     @AppStorage(EchoPlayerStorageKeys.keepScreenOn) private var keepScreenOn = false
@@ -13,6 +21,7 @@ struct PlayerPageSettingsView: View {
     @AppStorage(EchoPlayerStorageKeys.lyricsHapticsEnabled) private var hapticsEnabled = true
     @AppStorage(EchoPlayerStorageKeys.mixWithOthers) private var mixWithOthers = false
     @AppStorage(EchoPlayerStorageKeys.skipDisliked) private var skipDisliked = true
+    @AppStorage(EchoPlayerStorageKeys.skipFailed) private var skipFailed = true
     @State private var confirmClearDislikes = false
 
     var body: some View {
@@ -28,6 +37,36 @@ struct PlayerPageSettingsView: View {
                         Text(pos.displayName).tag(pos.rawValue)
                     }
                 }
+            }
+
+            Section {
+                if store.backdrop != .off {
+                    PlayerCoverBackgroundLayer(
+                        coverURL: player.currentSong.flatMap { library.displaySong($0).coverURL },
+                        fallbackColors: [.indigo, .orange]
+                    )
+                    .frame(height: 120)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+                Toggle("模糊封面", isOn: $store.backdrop.blurEnabled)
+                if store.backdrop.blurEnabled {
+                    VStack {
+                        LabeledContent("模糊强度", value: "\(Int(store.coverBlurAmount.rounded()))")
+                        Slider(value: $store.coverBlurAmount, in: 0...100, step: 1)
+                    }
+                }
+                if store.backdrop != .off {
+                    VStack {
+                        LabeledContent("压暗程度", value: "\(Int((store.coverBlurDarken * 100).rounded()))%")
+                        Slider(value: $store.coverBlurDarken, in: 0...0.8, step: 0.05)
+                    }
+                }
+                Toggle("动态背景", isOn: $store.backdrop.dynamicEnabled)
+                Toggle("音频律动", isOn: $store.backdrop.reactiveEnabled)
+            } header: {
+                Text("播放页与动效")
+            } footer: {
+                Text("音频律动会同时开启动态背景。开启「减弱动态效果」后暂停动效，低电量模式下降低帧率。")
             }
 
             Section {
@@ -58,16 +97,23 @@ struct PlayerPageSettingsView: View {
             }
 
             Section {
-                Toggle("播放时自动跳过不喜欢", isOn: $skipDisliked)
+                ForEach(PlayerPageAutoSkipEntry.allCases) { item in
+                    switch item {
+                    case .skipFailed:
+                        Toggle(item.rawValue, isOn: $skipFailed)
+                    case .skipDisliked:
+                        Toggle(item.rawValue, isOn: $skipDisliked)
+                    }
+                }
                 LabeledContent("不喜欢歌曲数", value: "\(library.dislikes.count) 首")
                 Button("清空不喜欢", role: .destructive) {
                     confirmClearDislikes = true
                 }
                 .disabled(library.dislikes.isEmpty)
             } header: {
-                Text("不喜欢")
+                Text("自动跳过")
             } footer: {
-                Text("开启后，切歌与自动连播将跳过已标记为不喜欢的歌曲。")
+                Text("所有音源均失败后尝试下一首，连续失败 5 首后停止。单曲循环、私人 FM 和 DLNA 投屏时不自动跳过失败歌曲。")
             }
         }
         .listStyle(.insetGrouped)
@@ -89,25 +135,104 @@ struct LyricsSettingsView: View {
 
     @AppStorage(EchoPlayerStorageKeys.lyricDisplayMode) private var displayModeRaw = LyricDisplayMode.bilingual.rawValue
     @AppStorage(EchoPlayerStorageKeys.filterLyricCredits) private var filterLyricCredits = false
+    @AppStorage(EchoPlayerStorageKeys.preferredLyricSource) private var preferredSourceRaw = LyricSourcePreference.qq.rawValue
+    @AppStorage(EchoPlayerStorageKeys.biliSubtitleAsLyrics) private var biliSubtitleAsLyrics = true
+    @AppStorage(EchoPlayerStorageKeys.biliSubtitleLanguage) private var subtitleLanguage = ""
+    @AppStorage(EchoPlayerStorageKeys.biliSubtitleAiOnly) private var subtitleAI = true
     @AppStorage(EchoPlayerStorageKeys.coverLyricFontSize) private var coverFontSize: Double = 16
-    @AppStorage(EchoPlayerStorageKeys.pageLyricFontSize) private var pageFontSize: Double = 20
-    @AppStorage(EchoPlayerStorageKeys.translationFontSize) private var translationFontSize: Double = 14
-    @AppStorage(EchoPlayerStorageKeys.inactiveLyricBlurEnabled) private var inactiveBlurEnabled = true
+    @AppStorage(EchoPlayerStorageKeys.pageLyricFontSize) private var pageFontSize: Double = 24
+    @AppStorage(EchoPlayerStorageKeys.translationFontSize) private var translationFontSize: Double = 15
+    @AppStorage(EchoPlayerStorageKeys.inactiveLyricBlurEnabled) private var inactiveBlurEnabled = false
     @AppStorage(EchoPlayerStorageKeys.inactiveLyricBlurRadius) private var inactiveBlurRadius: Double = 1.6
+    @State private var defaultOffsets: [LyricOffsetSourceKey: Double] = {
+        var map: [LyricOffsetSourceKey: Double] = [:]
+        for key in LyricOffsetSourceKey.allCases {
+            map[key] = LyricDefaultOffsetStore.offset(for: key)
+        }
+        return map
+    }()
 
     var body: some View {
         List {
-            Section("歌词来源与语言") {
+            Section {
+                Picker("优先歌词来源", selection: $preferredSourceRaw) {
+                    ForEach(LyricSourcePreference.allCases) { source in
+                        Text(source.displayName).tag(source.rawValue)
+                    }
+                }
+                .onChange(of: preferredSourceRaw) { _, _ in
+                    player.reloadLyrics(forceRefresh: false)
+                }
                 Toggle("优先逐字歌词", isOn: $player.preferWordLyrics)
                 Toggle("过滤作词 / 作曲等制作人员行", isOn: $filterLyricCredits)
                     .onChange(of: filterLyricCredits) { _, _ in
-                        player.reloadLyrics()
+                        player.reloadLyrics(forceRefresh: false)
                     }
                 Picker("默认显示模式", selection: $displayModeRaw) {
                     ForEach(LyricDisplayMode.allCases) { mode in
                         Text(mode.displayName).tag(mode.rawValue)
                     }
                 }
+            } header: {
+                Text("歌词来源与语言")
+            } footer: {
+                Text("普通歌曲优先使用 QQ 音乐 QRC 等逐字歌词。B站歌曲优先使用当前分 P 的 CC 字幕，未命中时再查找其他歌词。手动歌词优先，除非在本曲重新选择字幕。")
+            }
+
+            NlaSettingsSection(nla: player.nla)
+
+            Section {
+                Toggle("B站字幕作歌词", isOn: $biliSubtitleAsLyrics)
+                Picker("默认轨道", selection: $subtitleLanguage) {
+                    Text("自动（中文优先）").tag("")
+                    Text("简体中文").tag("zh-Hans")
+                    Text("繁體中文").tag("zh-Hant")
+                    Text("自动生成中文").tag("ai-zh")
+                    Text("英文").tag("en-US")
+                    Text("日文").tag("ja")
+                    Text("韩文").tag("ko")
+                }
+                .disabled(!biliSubtitleAsLyrics)
+                Toggle("AI 字幕后备", isOn: $subtitleAI)
+                    .disabled(!biliSubtitleAsLyrics)
+            } header: {
+                Text("哔哩哔哩 CC 字幕")
+            } footer: {
+                Text("需要登录哔哩哔哩。自动选择依次尝试中文人工、中文 AI、其他语言人工和其他语言 AI 字幕。关闭后备后只自动选择人工字幕，仍可指定 AI 轨道。")
+            }
+            .onChange(of: biliSubtitleAsLyrics) { _, _ in player.refreshBiliSubtitles() }
+            .onChange(of: subtitleLanguage) { _, _ in player.refreshBiliSubtitles() }
+            .onChange(of: subtitleAI) { _, _ in player.refreshBiliSubtitles() }
+
+            Section {
+                ForEach(LyricOffsetSourceKey.allCases) { source in
+                    let value = defaultOffsets[source] ?? 0
+                    Stepper(
+                        value: Binding(
+                            get: { defaultOffsets[source] ?? 0 },
+                            set: { newVal in
+                                let rounded = (newVal * 2).rounded() / 2
+                                defaultOffsets[source] = rounded
+                                LyricDefaultOffsetStore.setOffset(rounded, for: source)
+                                player.refreshLyricOffset()
+                            }
+                        ),
+                        in: -10.0...10.0,
+                        step: 0.5
+                    ) {
+                        HStack {
+                            Text(source.displayName)
+                            Spacer()
+                            Text(String(format: "%+.1f 秒", value))
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                    }
+                }
+            } header: {
+                Text("各来源默认歌词偏移")
+            } footer: {
+                Text("步进 0.5 秒，正值延后歌词显示，负值提前歌词显示；与播放页单曲微调叠加生效。")
             }
 
             Section("字号设置") {
@@ -124,18 +249,18 @@ struct LyricsSettingsView: View {
                     HStack {
                         Text("歌词页字号")
                         Spacer()
-                        Text("\(Int(pageFontSize)) pt").foregroundStyle(.secondary).monospacedDigit()
+                        Text("\(Int(LyricsTypography.clamp(pageFontSize, LyricsTypography.primaryRange))) pt").foregroundStyle(.secondary).monospacedDigit()
                     }
-                    Slider(value: $pageFontSize, in: 14...32, step: 1)
+                    Slider(value: $pageFontSize.lyricSize(in: LyricsTypography.primaryRange), in: LyricsTypography.primaryRange, step: 1)
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text("翻译 / 音译字号")
                         Spacer()
-                        Text("\(Int(translationFontSize)) pt").foregroundStyle(.secondary).monospacedDigit()
+                        Text("\(Int(LyricsTypography.clamp(translationFontSize, LyricsTypography.secondaryRange))) pt").foregroundStyle(.secondary).monospacedDigit()
                     }
-                    Slider(value: $translationFontSize, in: 11...22, step: 1)
+                    Slider(value: $translationFontSize.lyricSize(in: LyricsTypography.secondaryRange), in: LyricsTypography.secondaryRange, step: 1)
                 }
             }
 
@@ -158,6 +283,9 @@ struct LyricsSettingsView: View {
         .listStyle(.insetGrouped)
         .navigationTitle("歌词")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            LyricSourcePreference.migrateDefaultToQQIfNeeded()
+        }
     }
 }
 
@@ -197,16 +325,12 @@ struct FloatingLyricsSettingsView: View {
 
                     Text("这是应用内浮词实时预览效果")
                         .font(.system(size: fontSize, weight: .semibold))
-                        .foregroundStyle(colorPreset.resolvedColor(accent: theme.current.accentColor))
+                        .foregroundStyle(colorPreset.resolvedColor(accent: theme.accentColor))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
                         .background(
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .fill(Color(.systemBackground).opacity(bgOpacity))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
                         )
                 }
                 .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))

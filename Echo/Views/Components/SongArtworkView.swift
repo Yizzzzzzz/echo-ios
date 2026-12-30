@@ -3,38 +3,36 @@ import UIKit
 
 struct SongArtworkView: View {
     let url: URL?
-    let size: CGFloat
+    var size: CGFloat? = nil
     var cornerRadius: CGFloat = 10
 
     var body: some View {
         Group {
-            if let url, url.isFileURL, let uiImage = UIImage(contentsOfFile: url.path) {
-                Image(uiImage: uiImage)
-                    .resizable()
-                    .scaledToFill()
+            if let size {
+                artwork(side: size)
+                    .frame(width: size, height: size)
             } else {
-                AsyncImage(url: url) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image
-                            .resizable()
-                            .scaledToFill()
-                    default:
-                        placeholder
-                    }
+                GeometryReader { proxy in
+                    artwork(side: min(proxy.size.width, proxy.size.height))
+                        .frame(width: proxy.size.width, height: proxy.size.height)
                 }
             }
         }
-        .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
     }
 
-    private var placeholder: some View {
-        ZStack {
-            Color.secondary.opacity(0.18)
-            Image(systemName: "music.note")
-                .font(.system(size: size * 0.38))
-                .foregroundStyle(.secondary)
+    private func artwork(side: CGFloat) -> some View {
+        CachedImage(url: url) { image in
+            image
+                .resizable()
+                .scaledToFill()
+        } placeholder: {
+            ZStack {
+                Color.secondary.opacity(0.18)
+                Image(systemName: "music.note")
+                    .font(.system(size: side * 0.38))
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 }
