@@ -156,7 +156,11 @@ enum AudioDurationProbe {
     ) async -> AudioProbeOutcome {
         guard !url.isFileURL else { return .indefinite }
         let resolvedHeaders = BiliStreamPolicy.resolvedHeaders(for: url, baseHeaders: headers, biliCookie: nil)
-        var options: [String: Any] = [AVURLAssetPreferPreciseDurationAndTimingKey: false]
+        let allowsCellular = PrefetchNetworkPolicy.allowsCellularAccess
+        var options: [String: Any] = [
+            AVURLAssetPreferPreciseDurationAndTimingKey: false,
+            AVURLAssetAllowsCellularAccessKey: allowsCellular
+        ]
         if !resolvedHeaders.isEmpty {
             options["AVURLAssetHTTPHeaderFieldsKey"] = resolvedHeaders
         }
@@ -345,10 +349,26 @@ struct PlaybackAttempts: Sendable {
         urls.insert(audio.url)
     }
 
+    /// 仅排除已失效/报错的直链本身，不封禁原音源，便于过期预取直链回退完整竞速时重新获取新直链。
+    mutating func recordURLOnly(_ url: URL) {
+        urls.insert(url)
+    }
+
     func accept(_ audio: ResolvedAudio?, id: String) -> ResolvedAudio? {
-        guard !exhausted, var audio, !candidates.contains(id), !urls.contains(audio.url) else { return nil }
-        audio.candidateID = id
-        return audio
+        guard !exhausted, let audio, !candidates.contains(id) else { return nil }
+        var selected: ResolvedAudio
+        if !urls.contains(audio.url) {
+            let filteredBackups = audio.backupURLs.filter { !urls.contains($0) }
+            selected = filteredBackups.count == audio.backupURLs.count
+                ? audio
+                : audio.replacingURL(audio.url, backups: filteredBackups)
+        } else {
+            let availableBackups = audio.backupURLs.filter { !urls.contains($0) }
+            guard let promoted = availableBackups.first else { return nil }
+            selected = audio.replacingURL(promoted, backups: Array(availableBackups.dropFirst()))
+        }
+        selected.candidateID = id
+        return selected
     }
 }
 
@@ -438,7 +458,12 @@ enum ScriptLane {
 enum ResolveMode: Sendable, Equatable {
     case normal
     case prefetch
+    case prefetchFull
     case download
+
+    var isCompactPrefetch: Bool { self == .prefetch }
+    var isPrefetch: Bool { self == .prefetch || self == .prefetchFull }
+    var allowsGdFallback: Bool { self != .prefetch }
 }
 
 struct PlaybackRaceLane: Sendable {
@@ -851,7 +876,7 @@ struct Resolver: Sendable {
             return resolved
         } catch {
             if !(error is CancellationError) && (error as? ResolverError) != .staleRequest && mode == .normal {
-                let desc = error.localizedDescription
+                let desc = LogSanitizer.errorSummary(error)
                 Task { @MainActor in
                     LogStore.shared.log("音源解析失败: \(song.title) (\(song.platform.displayName)) - \(desc)", level: .warning, category: "Resolver")
                 }
@@ -1107,7 +1132,7 @@ struct Resolver: Sendable {
         isEpochCurrent: @escaping @Sendable () -> Bool
     ) async -> ResolvedAudio? {
         let scripts = await engine.scripts.filter(\.enabled)
-        let scriptLimit = mode == .prefetch ? 1 : 4
+        let scriptLimit = mode.isCompactPrefetch ? 1 : 4
         let candidateScripts = isManual ? scripts : Array(scripts.prefix(3))
 
         switch source.kind {
@@ -1294,8 +1319,8 @@ struct Resolver: Sendable {
             return nil
         }
 
-        let matchLimit = mode == .prefetch ? 1 : 4
-        let scriptLimit = mode == .prefetch ? 1 : 4
+        let matchLimit = mode.isCompactPrefetch ? 1 : 4
+        let scriptLimit = mode.isCompactPrefetch ? 1 : 4
         let expected = song.duration
 
         let winner = await firstSuccess(matches, limit: matchLimit) { match -> (PlaybackPriority, ResolvedAudio)? in
@@ -1346,7 +1371,7 @@ struct Resolver: Sendable {
     ) async -> ResolvedAudio? {
         let scripts = await engine.scripts.filter(\.enabled)
         let expected = song.duration
-        let importLimit = mode == .prefetch ? 1 : 3
+        let importLimit = mode.isCompactPrefetch ? 1 : 3
 
         var lanes: [PlaybackRaceLane] = []
 
@@ -1385,9 +1410,9 @@ struct Resolver: Sendable {
             )
         })
 
-        // Prefetch skips GD fallback to preserve rate limits and avoid noisy background calls.
+        // 快速预取跳过 GD 兜底；完整竞速预取重试（prefetchFull）与起播一致，启用 GD 兜底。
         let gdFallback: (@Sendable () async -> ResolvedAudio?)?
-        if mode != .prefetch && GdMusic.isEnabled {
+        if mode.allowsGdFallback && GdMusic.isEnabled {
             gdFallback = {
                 await gd.resolve(song, excluding: ledger.snapshot) { candidate in
                     await validateCandidate(

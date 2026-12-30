@@ -48,7 +48,7 @@ final class ListenTogetherManager: ObservableObject {
     @Published var statusMessage: String?
     @Published var errorMessage: String?
 
-    private(set) var enteringRoom = false
+    @Published private(set) var enteringRoom = false
     private var wsUrl: String?
     private var reconnect: Task<Void, Never>?
     private var delay = 1

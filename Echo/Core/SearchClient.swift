@@ -35,9 +35,14 @@ struct SearchClient: Sendable {
         try Task.checkCancellation()
         guard let url = URL(string: path) else { throw URLError(.badURL) }
         var request = URLRequest(url: url, timeoutInterval: timeout)
+        let allowsCellular = PrefetchNetworkPolicy.allowsCellularAccess
+        request.allowsCellularAccess = allowsCellular
         request.allHTTPHeaderFields = headers
         if headers["User-Agent"] == nil { request.setValue(Self.mobile, forHTTPHeaderField: "User-Agent") }
-        let (data, response) = try await session.data(for: request)
+        let activeSession = (!allowsCellular && session === URLSession.shared)
+            ? PrefetchNetworkPolicy.wifiOnlySession
+            : session
+        let (data, response) = try await activeSession.data(for: request)
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
             throw URLError(.badServerResponse)
         }

@@ -3,10 +3,24 @@ import UIKit
 
 struct SettingsEntrySpec: Identifiable, Equatable {
     static let autoSkipKeywords = ["自动跳过", "播放失败时自动跳过", "播放时自动跳过不喜欢"]
+    static let prefetchKeywords = [
+        "预取", "预加载", "下一首", "后台预取", "后台预取下一首",
+        "仅在 Wi-Fi 下预取下一首", "仅Wi-Fi预取", "预取与缓存策略", "边播边存"
+    ]
     static let playerPage = SettingsEntrySpec(
         "播放页", icon: "play.square",
         keywords: ["常亮", "工具栏", "按钮大小", "模糊封面", "模糊强度", "压暗程度", "动态背景", "音频律动"] + autoSkipKeywords
     )
+    static let storageAndCache = SettingsEntrySpec(
+        "存储与缓存", icon: "internaldrive",
+        keywords: ["缓存", "清理", "LRU", "空间"] + prefetchKeywords
+    )
+
+    static func matchesPrefetchQuery(_ query: String) -> Bool {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return false }
+        return prefetchKeywords.contains { $0.localizedCaseInsensitiveContains(term) }
+    }
 
     let id: String
     let title: String
@@ -69,7 +83,7 @@ struct SettingsView: View {
             ]),
             SettingsSectionSpec(id: "storage", title: "存储与数据", items: [
                 SettingsEntrySpec("下载管理", icon: "arrow.down.to.line", keywords: ["下载", "队列", "命名模板"]),
-                SettingsEntrySpec("存储与缓存", icon: "internaldrive", keywords: ["缓存", "清理", "LRU", "空间"]),
+                .storageAndCache,
                 SettingsEntrySpec("备份与恢复", icon: "arrow.triangle.2.circlepath", keywords: ["同步", "GitHub", "WebDAV", "加密", "密码", "echo-config", "封面映射"])
             ]),
             SettingsSectionSpec(id: "social", title: "互动", items: [
@@ -165,7 +179,7 @@ struct SettingsView: View {
         case "下载管理":
             NavigationLink { DownloadsView() } label: { label }
         case "存储与缓存":
-            NavigationLink { StorageSettingsView() } label: { label }
+            storageAndCacheEntry(item)
         case "备份与恢复":
             NavigationLink { CloudSyncView() } label: { label }
         case "第三方平台登录":
@@ -182,6 +196,20 @@ struct SettingsView: View {
             NavigationLink { SafeModeView() } label: { label }
         default:
             EmptyView()
+        }
+    }
+
+    @ViewBuilder
+    private func storageAndCacheEntry(_ item: SettingsEntrySpec) -> some View {
+        let focusPrefetch = SettingsEntrySpec.matchesPrefetchQuery(query)
+        NavigationLink {
+            StorageSettingsView(initialFocus: focusPrefetch ? .prefetchSection : nil)
+        } label: {
+            if focusPrefetch {
+                Label("存储与缓存 · 预取与缓存策略", systemImage: item.icon)
+            } else {
+                Label(item.title, systemImage: item.icon)
+            }
         }
     }
 }

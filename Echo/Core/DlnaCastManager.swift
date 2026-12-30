@@ -174,8 +174,8 @@ final class DlnaCastManager: ObservableObject {
     private var wasPlaying = false
     private var maxPositionSeen: TimeInterval = 0
     private var trackEndedFired = false
-    private var isTransitioning = false
-    private var stoppingCast = false
+    @Published private var isTransitioning = false
+    @Published private var stoppingCast = false
     var occupiesPlayback: Bool { isCasting || isTransitioning || stoppingCast }
     private var pollTick = 0
     private var transportRevision = 0

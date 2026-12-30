@@ -101,8 +101,14 @@ struct StorageClearConfirmationState: Equatable, Sendable {
     }
 }
 
+enum StorageSettingsFocusSection: String, Hashable, Sendable {
+    case prefetchSection
+}
+
 @MainActor
 struct StorageSettingsView: View {
+    let initialFocus: StorageSettingsFocusSection?
+
     @EnvironmentObject private var downloads: DownloadStore
     @EnvironmentObject private var localMusic: LocalMusicStore
     @EnvironmentObject private var theme: ThemeManager
@@ -113,11 +119,55 @@ struct StorageSettingsView: View {
     @State private var capBytes: Int64 = CacheSizeCap.current.rawValue
     @State private var message = ""
     @State private var clearConfirmation = StorageClearConfirmationState()
+    @State private var didApplyInitialFocus = false
     @AppStorage(CacheBehaviorSettings.streamCacheEnabledKey) private var streamCacheEnabled = true
     @AppStorage(CacheBehaviorSettings.prefetchNextEnabledKey) private var prefetchNextEnabled = true
     @AppStorage(CacheBehaviorSettings.prefetchWifiOnlyKey) private var prefetchWifiOnly = false
 
+    init(initialFocus: StorageSettingsFocusSection? = nil) {
+        self.initialFocus = initialFocus
+    }
+
     var body: some View {
+        ScrollViewReader { proxy in
+            storageForm
+                .onAppear {
+                    guard !didApplyInitialFocus, let focus = initialFocus else { return }
+                    didApplyInitialFocus = true
+                    DispatchQueue.main.async {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            proxy.scrollTo(focus, anchor: .center)
+                        }
+                    }
+                }
+        }
+        .navigationTitle("存储与缓存")
+        .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog(
+            clearConfirmation.pendingTarget?.dialogTitle ?? "",
+            isPresented: Binding(
+                get: { clearConfirmation.isPresented },
+                set: { presented in
+                    if !presented { clearConfirmation.cancel() }
+                }
+            ),
+            titleVisibility: .visible,
+            presenting: clearConfirmation.pendingTarget
+        ) { target in
+            Button(target.confirmButtonTitle, role: target.isDestructive ? .destructive : nil) {
+                guard let confirmed = clearConfirmation.confirm() else { return }
+                Task { await executeClear(confirmed) }
+            }
+            Button("取消", role: .cancel) {
+                clearConfirmation.cancel()
+            }
+        } message: { target in
+            Text(target.confirmationMessage)
+        }
+        .task { await refresh() }
+    }
+
+    private var storageForm: some View {
         Form {
             Section("占用空间") {
                 LabeledContent("播放缓存", value: formatBytes(cacheSize))
@@ -127,17 +177,7 @@ struct StorageSettingsView: View {
                 LabeledContent("歌词缓存", value: formatBytes(lyricsCacheSize))
             }
 
-            Section {
-                Toggle("边播边存", isOn: $streamCacheEnabled)
-                Toggle("后台预取下一首", isOn: $prefetchNextEnabled)
-                if prefetchNextEnabled {
-                    Toggle("仅在 Wi-Fi 下预取下一首", isOn: $prefetchWifiOnly)
-                }
-            } header: {
-                Text("预取与缓存策略")
-            } footer: {
-                Text("开启「边播边存」后，在线流式播放的音频会自动写入本地缓存，下次同歌优先播放缓存；开启「后台预取下一首」会在播放当前歌曲时提前解析并缓存队列下一首。")
-            }
+            prefetchStrategySection
 
             Section {
                 Picker("播放缓存上限", selection: $capBytes) {
@@ -196,36 +236,34 @@ struct StorageSettingsView: View {
                 }
             }
         }
-        .navigationTitle("存储与缓存")
-        .navigationBarTitleDisplayMode(.inline)
-        .confirmationDialog(
-            clearConfirmation.pendingTarget?.dialogTitle ?? "",
-            isPresented: Binding(
-                get: { clearConfirmation.isPresented },
-                set: { presented in
-                    if !presented { clearConfirmation.cancel() }
+    }
+
+    private var prefetchStrategySection: some View {
+        Section {
+            Toggle("边播边存", isOn: $streamCacheEnabled)
+            Toggle("后台预取下一首", isOn: $prefetchNextEnabled)
+                .onChange(of: prefetchNextEnabled) { _, _ in
+                    NotificationCenter.default.post(name: CacheBehaviorSettings.settingsChangedNotification, object: nil)
                 }
-            ),
-            titleVisibility: .visible,
-            presenting: clearConfirmation.pendingTarget
-        ) { target in
-            Button(target.confirmButtonTitle, role: target.isDestructive ? .destructive : nil) {
-                guard let confirmed = clearConfirmation.confirm() else { return }
-                Task { await executeClear(confirmed) }
+            if prefetchNextEnabled {
+                Toggle("仅在 Wi-Fi 下预取下一首", isOn: $prefetchWifiOnly)
+                    .onChange(of: prefetchWifiOnly) { _, _ in
+                        NotificationCenter.default.post(name: CacheBehaviorSettings.settingsChangedNotification, object: nil)
+                    }
             }
-            Button("取消", role: .cancel) {
-                clearConfirmation.cancel()
-            }
-        } message: { target in
-            Text(target.confirmationMessage)
+        } header: {
+            Text("预取与缓存策略")
+        } footer: {
+            Text("开启「边播边存」后，在线流式播放的音频会自动写入本地缓存，下次同歌优先播放缓存；开启「后台预取下一首」会在播放当前歌曲时提前解析并缓存队列下一首。")
         }
-        .task { await refresh() }
+        .id(StorageSettingsFocusSection.prefetchSection)
     }
 
     private func executeClear(_ target: StorageClearTarget) async {
         switch target {
         case .playbackCache:
             await CacheStore.shared.clearAll()
+            await PrefetchedAudioStore.shared.clearAll()
             message = "已清理播放缓存"
         case .coverCache:
             await Task.detached(priority: .utility) { CoverImageCache.shared.clearAll() }.value
@@ -235,6 +273,7 @@ struct StorageSettingsView: View {
             message = "已清理歌词缓存"
         case .allCaches:
             await CacheStore.shared.clearAll()
+            await PrefetchedAudioStore.shared.clearAll()
             await Task.detached(priority: .utility) { CoverImageCache.shared.clearAll() }.value
             clearLyricsCache()
             message = "已清理全部缓存"
