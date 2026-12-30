@@ -1515,44 +1515,49 @@ struct FullPlayerView: View {
     private func moreOptionsActions(
         boundSong: Song, isXimalaya: Bool, landscape: Bool
     ) -> PlayerMoreOptionsActions {
-        return PlayerMoreOptionsActions(
-            onToggleFavorite: { library.toggleFavorite(boundSong) },
-            onToggleDislike: { library.toggleDislike(boundSong) },
-            onShowArtist: { artistDetailSong = boundSong },
-            onEditSong: { editing = boundSong },
-            onAddToPlaylist: { addingToPlaylist = boundSong },
-            onExportDownloaded: isXimalaya ? nil : { exportingAudioFile = ExportedAudioFileItem(url: $0) },
-            onSelectDisplayMode: isXimalaya ? nil : { lyricDisplayModeRaw = $0.rawValue },
-            onSelectLyricSource: isXimalaya ? nil : {
+        var actions = PlayerMoreOptionsActions()
+        actions.onToggleFavorite = { library.toggleFavorite(boundSong) }
+        actions.onToggleDislike = { library.toggleDislike(boundSong) }
+        actions.onShowArtist = { artistDetailSong = boundSong }
+        actions.onEditSong = { editing = boundSong }
+        actions.onAddToPlaylist = { addingToPlaylist = boundSong }
+        if boundSong.isBiliSubtitleEligible {
+            actions.onShowBiliSubtitles = { subtitleSong = boundSong }
+        }
+        actions.onStartSelectingLines = {
+            if isXimalaya {
+                let fullText = player.lyrics.map(\.text).joined(separator: "\n\n")
+                if !fullText.isEmpty {
+                    UIPasteboard.general.string = fullText
+                    player.showPlayerToast("已复制声音文稿")
+                }
+                return
+            }
+            if player.lyrics.isEmpty { showLyricsEditor = true }
+            else { selectLinesRequest += 1 }
+        }
+        actions.onShowQuality = { showQualitySheet = true }
+        actions.onShowArtwork = { showArtworkPreview = true }
+        actions.onImmersive = {
+            enterImmersion(landscape: landscape)
+        }
+
+        if !isXimalaya {
+            actions.onExportDownloaded = { exportingAudioFile = ExportedAudioFileItem(url: $0) }
+            actions.onSelectDisplayMode = { lyricDisplayModeRaw = $0.rawValue }
+            actions.onSelectLyricSource = {
                 player.reloadLyrics(
                     sourceOverride: $0,
                     forSongID: boundSong.id,
                     userInitiated: true
                 )
-            },
-            onShowBiliSubtitles: boundSong.isBiliSubtitleEligible ? { subtitleSong = boundSong } : nil,
-            onShowLyricPreferences: isXimalaya ? nil : openPreferences,
-            onStartSelectingLines: {
-                if isXimalaya {
-                    let fullText = player.lyrics.map(\.text).joined(separator: "\n\n")
-                    if !fullText.isEmpty {
-                        UIPasteboard.general.string = fullText
-                        player.showPlayerToast("已复制声音文稿")
-                    }
-                    return
-                }
-                if player.lyrics.isEmpty { showLyricsEditor = true }
-                else { selectLinesRequest += 1 }
-            },
-            onEditLyrics: isXimalaya ? nil : { showLyricsEditor = true },
-            onSwitchSource: isXimalaya ? nil : { showSourceSwitchSheet = true },
-            onShowQuality: { showQualitySheet = true },
-            onShowArtwork: { showArtworkPreview = true },
-            onImmersive: {
-                enterImmersion(landscape: landscape)
-            },
-            onShowSongWiki: isXimalaya ? nil : { songWikiTarget = boundSong }
-        )
+            }
+            actions.onShowLyricPreferences = openPreferences
+            actions.onEditLyrics = { showLyricsEditor = true }
+            actions.onSwitchSource = { showSourceSwitchSheet = true }
+            actions.onShowSongWiki = { songWikiTarget = boundSong }
+        }
+        return actions
     }
 
     @ViewBuilder

@@ -641,49 +641,53 @@ struct LyricsView: View {
         let showArtistAction: (() -> Void)? = song.flatMap { s in onShowArtist.map { handler in { handler(s) } } }
         let editSongAction: (() -> Void)? = song.flatMap { s in onEditSong.map { handler in { handler(s) } } }
         let addToPlaylistAction: (() -> Void)? = song.map { s in { openAddToPlaylist(for: s) } }
-        let showSongWikiAction: (() -> Void)? = isXimalaya ? nil : song.flatMap { s in onShowSongWiki.map { handler in { handler(s) } } }
-        return PlayerMoreOptionsActions(
-            onToggleFavorite: toggleFavoriteAction,
-            onToggleDislike: toggleDislikeAction,
-            onShowArtist: showArtistAction,
-            onEditSong: editSongAction,
-            onAddToPlaylist: addToPlaylistAction,
-            onExportDownloaded: isXimalaya ? nil : { exportingAudioFile = ExportedAudioFileItem(url: $0) },
-            onSelectDisplayMode: isXimalaya ? nil : { displayModeRaw = $0.rawValue },
-            onSelectLyricSource: isXimalaya ? nil : { source in
+        var actions = PlayerMoreOptionsActions()
+        actions.onToggleFavorite = toggleFavoriteAction
+        actions.onToggleDislike = toggleDislikeAction
+        actions.onShowArtist = showArtistAction
+        actions.onEditSong = editSongAction
+        actions.onAddToPlaylist = addToPlaylistAction
+        if song?.isBiliSubtitleEligible == true {
+            actions.onShowBiliSubtitles = { subtitleSong = song }
+        }
+        actions.onStartSelectingLines = {
+            if isXimalaya {
+                let fullText = player.lyrics.map(\.text).joined(separator: "\n\n")
+                if !fullText.isEmpty {
+                    UIPasteboard.general.string = fullText
+                    player.showPlayerToast("已复制声音文稿")
+                }
+                return
+            }
+            guard !player.lyrics.isEmpty else {
+                showEditorSheet = true
+                return
+            }
+            isSelectingLines = true
+            if let idx = player.currentLyricIndex {
+                selectedLineIds = [idx]
+            }
+        }
+        actions.onShowQuality = onShowQuality
+        actions.onShowArtwork = onShowArtwork
+        actions.onImmersive = onImmersive
+
+        if !isXimalaya {
+            actions.onExportDownloaded = { exportingAudioFile = ExportedAudioFileItem(url: $0) }
+            actions.onSelectDisplayMode = { displayModeRaw = $0.rawValue }
+            actions.onSelectLyricSource = { source in
                 player.reloadLyrics(
                     sourceOverride: source,
                     forSongID: song?.id,
                     userInitiated: true
                 )
-            },
-            onShowBiliSubtitles: song?.isBiliSubtitleEligible == true ? { subtitleSong = song } : nil,
-            onShowLyricPreferences: isXimalaya ? nil : openLyricPreferences,
-            onStartSelectingLines: {
-                if isXimalaya {
-                    let fullText = player.lyrics.map(\.text).joined(separator: "\n\n")
-                    if !fullText.isEmpty {
-                        UIPasteboard.general.string = fullText
-                        player.showPlayerToast("已复制声音文稿")
-                    }
-                    return
-                }
-                guard !player.lyrics.isEmpty else {
-                    showEditorSheet = true
-                    return
-                }
-                isSelectingLines = true
-                if let idx = player.currentLyricIndex {
-                    selectedLineIds = [idx]
-                }
-            },
-            onEditLyrics: isXimalaya ? nil : { showEditorSheet = true },
-            onSwitchSource: isXimalaya ? nil : onShowSourceSwitch,
-            onShowQuality: onShowQuality,
-            onShowArtwork: onShowArtwork,
-            onImmersive: onImmersive,
-            onShowSongWiki: showSongWikiAction
-        )
+            }
+            actions.onShowLyricPreferences = openLyricPreferences
+            actions.onEditLyrics = { showEditorSheet = true }
+            actions.onSwitchSource = onShowSourceSwitch
+            actions.onShowSongWiki = song.flatMap { s in onShowSongWiki.map { handler in { handler(s) } } }
+        }
+        return actions
     }
 
     // MARK: - Static Transcript View (喜马拉雅静态文稿，不假装同步滚动)
