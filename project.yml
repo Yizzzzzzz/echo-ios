@@ -23,7 +23,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.kangkang.echo
         MARKETING_VERSION: "1.0.7"
-        CURRENT_PROJECT_VERSION: "20261234"
+        CURRENT_PROJECT_VERSION: "20261235"
         # ExecuTorch 后端和算子核依赖静态注册。
         OTHER_LDFLAGS: "$(inherited) -all_load"
         SWIFT_VERSION: "5.0"
