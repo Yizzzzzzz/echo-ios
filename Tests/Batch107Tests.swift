@@ -143,7 +143,7 @@ final class Batch107Tests: XCTestCase {
 
     // MARK: - Task 2: Update Check (Gitee Primary, Sanfeng Fallback, HTTP Status Codes)
 
-    private static func makeHTTPResponse(url: URL, statusCode: Int) throws -> HTTPURLResponse {
+    private static func makeHTTPResponse(url: URL, statusCode: Int) throws -> URLResponse {
         try XCTUnwrap(HTTPURLResponse(
             url: url,
             statusCode: statusCode,

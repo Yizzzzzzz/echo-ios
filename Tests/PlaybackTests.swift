@@ -120,7 +120,7 @@ final class PlaybackTests: XCTestCase {
             hasCustomSources: true
         )
         XCTAssertFalse(withSource.shouldPromptImportSource)
-        XCTAssertEqual(withSource.errorMessage, AudioPlayerManager.genericPlaybackFailureMessage)
+        XCTAssertEqual(withSource.errorMessage, AudioPlayerManager.allSourcesFailedMessage)
 
         let rawEnglishErr = NSError(
             domain: NSURLErrorDomain,

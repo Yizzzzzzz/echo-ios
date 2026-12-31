@@ -104,6 +104,7 @@ final class AudioPlayerManager: ObservableObject {
 
     static let noCustomSourcePrompt = "这首歌暂时无法播放。你还没有导入自定义音源，导入后可播放更多歌曲（设置/音源页导入）。"
     static let genericPlaybackFailureMessage = "这首歌暂时无法播放，请稍后再试或换一首。"
+    static let allSourcesFailedMessage = "所有可用音源均加载失败，请稍后重试或手动切换音源。"
     static let previewOnlyFailureMessage = "这首歌目前仅获取到试听片段，暂无完整版可播放。"
 
     static func playbackFailureMessage(
@@ -135,7 +136,7 @@ final class AudioPlayerManager: ObservableObject {
             return (noCustomSourcePrompt, true)
         }
         if isResolutionFailure {
-            return ("所有可用音源均加载失败，请稍后重试或手动切换音源。", false)
+            return (allSourcesFailedMessage, false)
         }
         return (genericPlaybackFailureMessage, false)
     }
