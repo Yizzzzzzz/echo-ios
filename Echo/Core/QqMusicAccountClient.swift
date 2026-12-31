@@ -1043,8 +1043,8 @@ enum QqMusicAccountAPI {
                     candidates.append(nested)
                 }
             }
-            let id = candidates.compactMap { PlatformCookieUtils.readInt64($0, keys: ["tid", "disstid", "id", "dissid"]) }.first(where: { $0 > 0 }) ?? 0
-            let dirId = candidates.compactMap { PlatformCookieUtils.readInt64($0, keys: ["dirid", "dir_id"]) }.first(where: { $0 >= 0 }) ?? 0
+            let id: Int64 = candidates.compactMap { PlatformCookieUtils.readInt64($0, keys: ["tid", "disstid", "id", "dissid"]) }.first(where: { $0 > 0 }) ?? 0
+            let dirId: Int64 = candidates.compactMap { PlatformCookieUtils.readInt64($0, keys: ["dirid", "dir_id"]) }.first(where: { $0 >= 0 }) ?? 0
             let name = candidates.map { PlatformCookieUtils.readString($0, keys: ["name", "title", "diss_name", "dissname", "dirName", "dir_name"]) }.first(where: { !$0.isEmpty }) ?? ""
             guard (id > 0 || dirId > 0), !name.isEmpty else { continue }
 
