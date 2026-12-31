@@ -118,7 +118,8 @@ final class CoverImageCache: @unchecked Sendable {
     }
 
     private func cacheInMemory(_ image: UIImage, for url: URL) {
-        let cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
+        let rawCost = image.size.width * image.size.height * image.scale * image.scale * 4
+        let cost = (rawCost.isFinite && rawCost > 0) ? (Int(exactly: rawCost.rounded(.towardZero)) ?? (64 * 1024 * 1024)) : 1
         memory.setObject(image, forKey: url.absoluteString as NSString, cost: max(1, cost))
         NotificationCenter.default.post(name: Self.didLoad, object: url)
     }

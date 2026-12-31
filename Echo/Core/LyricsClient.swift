@@ -1320,7 +1320,9 @@ extension LyricsClient {
             let input = line as NSString
             let range = NSRange(location: 0, length: input.length)
             func milliseconds(_ match: NSTextCheckingResult, _ group: Int) -> Double? {
-                guard let n = Double(input.substring(with: match.range(at: group))),
+                let r = match.range(at: group)
+                guard r.location != NSNotFound,
+                      let n = Double(input.substring(with: r)),
                       n.isFinite, n <= Double(Int64.max) else { return nil }
                 return max(0, n)
             }
@@ -1407,7 +1409,9 @@ extension LyricsClient {
             let input = line as NSString
             let range = NSRange(location: 0, length: input.length)
             func milliseconds(_ match: NSTextCheckingResult, _ group: Int) -> Double? {
-                guard let n = Double(input.substring(with: match.range(at: group))),
+                let r = match.range(at: group)
+                guard r.location != NSNotFound,
+                      let n = Double(input.substring(with: r)),
                       n.isFinite, n <= Double(Int64.max) else { return nil }
                 return max(0, n)
             }
@@ -1447,7 +1451,7 @@ extension LyricsClient {
         let key: [UInt8] = [0x40, 0x47, 0x61, 0x77, 0x5e, 0x32, 0x74, 0x47,
                             0x51, 0x36, 0x31, 0x2d, 0xce, 0xd2, 0x6e, 0x69]
         let bytes = data.dropFirst(4).enumerated().map { $0.element ^ key[$0.offset % key.count] }
-        guard bytes[0] & 0x0f == 8 else { return nil }
+        guard bytes.count >= 7, bytes[0] & 0x0f == 8 else { return nil }
         // Compression 接受原始 DEFLATE，跳过 zlib 头和 Adler-32 尾。
         var capacity = min(cap, max(65536, bytes.count * 4))
         while capacity <= cap {

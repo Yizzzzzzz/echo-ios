@@ -202,9 +202,13 @@ final class NlaTests: XCTestCase {
     func testManifestAndDownloadSources() throws {
         XCTAssertEqual(NlaArtifact.required.map(\.size), [2_427_000, 4_249_485])
         XCTAssertEqual(try NlaArtifact.model.url(base: NlaArtifact.primary).absoluteString,
-                       "https://gitee.com/a269180/echo-public/releases/download/v0.4.1/nla-t-v1.pte")
+                       "https://gitee.com/a269180/echo-public/raw/master/models/nla-v1/nla-t-v1.pte")
         XCTAssertEqual(try NlaArtifact.pronunciation.url(base: NlaArtifact.mirror).absoluteString,
                        "http://43.226.36.54:18080/models/nla-v1/nla-pron-v1.bin")
+        XCTAssertEqual(NlaArtifact.migratedBase(NlaArtifact.legacyPrimary), NlaArtifact.primary)
+        XCTAssertEqual(NlaArtifact.migratedBase(NlaArtifact.legacyPrimary + "/"), NlaArtifact.primary)
+        XCTAssertEqual(NlaArtifact.migratedBase(NlaArtifact.mirror), NlaArtifact.mirror)
+        XCTAssertEqual(NlaArtifact.migratedBase("https://example.com/models"), "https://example.com/models")
         XCTAssertEqual(try NlaArtifact.model.url(base: "https://example.com/{file}").lastPathComponent, "nla-t-v1.pte")
         XCTAssertThrowsError(try NlaArtifact.model.url(base: "file:///tmp"))
     }

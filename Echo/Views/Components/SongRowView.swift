@@ -297,7 +297,7 @@ struct PlaylistInsertPreviewSheet: View {
                 } else {
                     Section("目标歌单") {
                         Picker("选择歌单", selection: Binding(
-                            get: { selectedPlaylist?.id ?? library.playlists[0].id },
+                            get: { selectedPlaylist?.id ?? library.playlists.first?.id ?? UUID() },
                             set: { selectedPlaylistId = $0 }
                         )) {
                             ForEach(library.playlists) { list in

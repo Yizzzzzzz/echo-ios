@@ -1228,9 +1228,9 @@ private struct LyricLineRow: View, Equatable {
         case .original, .bilingual:
             primaryString = line.text
         case .translation:
-            primaryString = (line.translation?.isEmpty == false) ? line.translation! : line.text
+            primaryString = line.translation.flatMap { $0.isEmpty ? nil : $0 } ?? line.text
         case .romanization:
-            primaryString = (line.romanization?.isEmpty == false) ? line.romanization! : line.text
+            primaryString = line.romanization.flatMap { $0.isEmpty ? nil : $0 } ?? line.text
         }
         return Text(primaryString).foregroundColor(Color.white.opacity(0.55))
     }

@@ -92,13 +92,14 @@ enum NlaDownload {
     }
 
     static func models(base: String, storage: NlaStorage, progress: @escaping NlaProgress) async throws {
+        let resolvedBase = NlaArtifact.migratedBase(base)
         for (index, spec) in NlaArtifact.required.enumerated() {
             try Task.checkCancellation()
             if (try? spec.verify(storage.file(spec))) != nil { continue }
             let label = "正在下载（\(index + 1)/\(NlaArtifact.required.count)）\(spec.file)"
             progress(label)
-            var request = URLRequest(url: try spec.url(base: base))
-            request.setValue("Echo/0.4.1 (iOS; NlaModelStore)", forHTTPHeaderField: "User-Agent")
+            var request = URLRequest(url: try spec.url(base: resolvedBase))
+            request.setValue("Echo/\(UpdateCheckService.currentAppVersion) (iOS; NlaModelStore)", forHTTPHeaderField: "User-Agent")
             let (temp, _) = try await fetch(request, limit: Int64(spec.size)) { progress(label + " " + $0) }
             defer { try? FileManager.default.removeItem(at: temp) }
             progress("正在校验 \(spec.file)…")

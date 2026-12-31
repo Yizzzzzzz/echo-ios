@@ -87,7 +87,8 @@ enum NlaCTC {
         for i in stride(from: 0, to: values.count, by: width) {
             if i % (width * 256) == 0 { try Task.checkCancellation() }
             let row = i..<(i + width)
-            let peak = Double(values[row].max()!)
+            guard let maxVal = values[row].max() else { continue }
+            let peak = Double(maxVal)
             var sum = 0.0
             for j in row { sum += exp(Double(values[j]) - peak) }
             let norm = log(sum)

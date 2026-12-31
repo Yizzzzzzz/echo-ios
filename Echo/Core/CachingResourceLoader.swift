@@ -16,6 +16,35 @@ final class CachingResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
         return overflow ? nil : total
     }
 
+    /// 计算本次从 `.part` 文件安全读取的字节范围，防护负偏移、Int64 溢出与超出已下载长度。
+    static func safeReadSlice(
+        requestedOffset: Int64,
+        currentOffset: Int64,
+        requestedLength: Int,
+        requestsAllDataToEndOfResource: Bool,
+        downloadedBytes: Int64,
+        expectedLength: Int64
+    ) -> (startOffset: Int64, bytesToRead: Int, requestedEnd: Int64)? {
+        guard requestedOffset >= 0, currentOffset >= 0, requestedLength >= 0,
+              downloadedBytes >= 0, expectedLength >= 0 else {
+            return nil
+        }
+        let startOffset = max(requestedOffset, currentOffset)
+        let (end, overflow) = requestedOffset.addingReportingOverflow(Int64(requestedLength))
+        let requestedEnd = requestsAllDataToEndOfResource || overflow
+            ? expectedLength : min(expectedLength, end)
+        let available = downloadedBytes - startOffset
+        let remainingRequested = requestedEnd - startOffset
+        guard available > 0, remainingRequested > 0 else {
+            return (startOffset, 0, requestedEnd)
+        }
+        let clamped = min(available, remainingRequested)
+        guard let count = Int(exactly: clamped), count > 0 else {
+            return (startOffset, min(Int.max, Int(clamping: clamped)), requestedEnd)
+        }
+        return (startOffset, count, requestedEnd)
+    }
+
     static func customURL(from originalURL: URL) -> URL? {
         guard let scheme = originalURL.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
             return nil
@@ -43,6 +72,9 @@ final class CachingResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
     private let cacheStore: CacheStore
     private let sessionConfiguration: URLSessionConfiguration?
     private let queue = DispatchQueue(label: "echo.audio.resourceLoader")
+
+    /// 与 AVAssetResourceLoader 共享同一串行回调队列，消除 didCancel 与 respond/finishLoading 跨队列竞态。
+    var callbackQueue: DispatchQueue { queue }
 
     private var session: URLSession?
     private var dataTask: URLSessionDataTask?
@@ -93,6 +125,8 @@ final class CachingResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
     }
 
     deinit {
+        dataTask?.cancel()
+        session?.invalidateAndCancel()
         try? writeHandle?.close()
         try? readHandle?.close()
         if let lease = partLease, !leaseReleased {
@@ -165,6 +199,7 @@ final class CachingResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
         shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest
     ) -> Bool {
         queue.async { [weak self] in
+            guard !loadingRequest.isCancelled, !loadingRequest.isFinished else { return }
             guard let self, !self.isCancelled else {
                 loadingRequest.finishLoading(with: URLError(.cancelled))
                 return
@@ -487,9 +522,11 @@ final class CachingResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
                 info.isByteRangeAccessSupported = true
             }
             do {
-                if let data = request.dataRequest, try !respond(to: data) {
-                    remaining.append(request)
-                } else {
+                if let data = request.dataRequest, try !respond(to: data, request: request) {
+                    if !request.isCancelled && !request.isFinished {
+                        remaining.append(request)
+                    }
+                } else if !request.isCancelled && !request.isFinished {
                     request.finishLoading()
                 }
             } catch {
@@ -500,32 +537,34 @@ final class CachingResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelega
         pendingRequests = remaining
     }
 
-    private func respond(to dataRequest: AVAssetResourceLoadingDataRequest) throws -> Bool {
-        let startOffset = max(dataRequest.requestedOffset, dataRequest.currentOffset)
-        guard startOffset >= 0 else { throw URLError(.badServerResponse) }
-        let available = downloadedBytes - startOffset
-        guard available > 0 else {
-            return isCompleted
-        }
-
-        guard dataRequest.requestedOffset >= 0, dataRequest.requestedLength >= 0 else {
+    private func respond(
+        to dataRequest: AVAssetResourceLoadingDataRequest,
+        request: AVAssetResourceLoadingRequest
+    ) throws -> Bool {
+        guard let slice = Self.safeReadSlice(
+            requestedOffset: dataRequest.requestedOffset,
+            currentOffset: dataRequest.currentOffset,
+            requestedLength: dataRequest.requestedLength,
+            requestsAllDataToEndOfResource: dataRequest.requestsAllDataToEndOfResource,
+            downloadedBytes: downloadedBytes,
+            expectedLength: expectedLength
+        ) else {
             throw URLError(.badServerResponse)
         }
-        let (end, overflow) = dataRequest.requestedOffset.addingReportingOverflow(Int64(dataRequest.requestedLength))
-        let requestedEnd = dataRequest.requestsAllDataToEndOfResource || overflow
-            ? expectedLength : min(expectedLength, end)
-        let bytesToRead = Int(min(available, requestedEnd - startOffset))
-        guard bytesToRead > 0 else { return true }
+        guard slice.bytesToRead > 0 else {
+            return isCompleted || slice.startOffset >= slice.requestedEnd
+        }
         guard let readHandle else { throw URLError(.cannotOpenFile) }
-        try readHandle.seek(toOffset: UInt64(startOffset))
-        var remaining = bytesToRead
+        try readHandle.seek(toOffset: UInt64(slice.startOffset))
+        var remaining = slice.bytesToRead
         while remaining > 0 {
+            guard !isCancelled, !request.isCancelled, !request.isFinished else { return true }
             guard let chunk = try readHandle.read(upToCount: min(remaining, 256 * 1024)),
                   !chunk.isEmpty else { throw URLError(.cannotDecodeContentData) }
             dataRequest.respond(with: chunk)
             remaining -= chunk.count
         }
-        return dataRequest.currentOffset >= requestedEnd
+        return dataRequest.currentOffset >= slice.requestedEnd
     }
 
     private func failAllRequests(with error: Error) {

@@ -46,7 +46,7 @@ final class LibraryStore: ObservableObject {
     init(directory: URL? = nil) {
         Self.writes.sync {}
         let manager = FileManager.default
-        let documents = manager.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let documents = manager.urls(for: .documentDirectory, in: .userDomainMask).first ?? manager.temporaryDirectory
         let support = manager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? documents
         let dir = directory ?? support.appendingPathComponent("Echo", isDirectory: true)
         covers = (directory ?? documents).appendingPathComponent("PlaylistCovers", isDirectory: true)
@@ -233,16 +233,39 @@ final class LibraryStore: ObservableObject {
         playedAt = Dictionary(uniqueKeysWithValues: items.map { ($0.song.id, $0.playedAt) })
     }
 
-    func recordPlayed(_ song: Song) {
+    /// 仅更新最近播放列表（起播时调用，不再提前虚增播放次数或写入估算时长）。
+    func recordRecentlyPlayed(_ song: Song) {
         let sanitized = song.strippingXimalayaIntro()
-        playCounts[sanitized.id, default: 0] += 1
-        PlayEventStore.shared.record(song: sanitized)
         // A clock change or future-dated import must not hide a new local play.
         let now = Date()
         let previous = recents.filter { $0.song.id != sanitized.id }.map {
             RecentPlay(song: $0.song, playedAt: min(now, $0.playedAt))
         }
         setRecents(RecentPlay.merged([RecentPlay(song: sanitized, playedAt: now)] + previous))
+        persistAsync()
+    }
+
+    /// 单次听满 30 秒或自然播完后由 PlaybackStatsTracker 回调记次。
+    func incrementPlayCount(for song: Song, by delta: Int = 1) {
+        guard delta > 0 else { return }
+        let sanitized = song.strippingXimalayaIntro()
+        playCounts[sanitized.id, default: 0] += delta
+        persistAsync()
+    }
+
+    func recordPlayed(_ song: Song) {
+        let sanitized = song.strippingXimalayaIntro()
+        playCounts[sanitized.id, default: 0] += 1
+        // A clock change or future-dated import must not hide a new local play.
+        let now = Date()
+        let previous = recents.filter { $0.song.id != sanitized.id }.map {
+            RecentPlay(song: $0.song, playedAt: min(now, $0.playedAt))
+        }
+        setRecents(RecentPlay.merged([RecentPlay(song: sanitized, playedAt: now)] + previous))
+        persistAsync()
+    }
+
+    private func persistAsync() {
         guard loadFailure == nil else { return }
         Self.writes.async { [weak self, payload, fileURL] in
             do { try JSONEncoder().encode(payload).write(to: fileURL, options: .atomic) }

@@ -117,10 +117,33 @@ final class AudioPlayerManager: ObservableObject {
         if let xmError = error as? XimalayaError {
             return (xmError.localizedDescription, false)
         }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed:
+                return ("网络连接不可用，无法加载音频，请检查网络后重试。", false)
+            case .timedOut:
+                return ("音频加载超时，请稍后再试或切换音源。", false)
+            case .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
+                return ("无法连接音频服务器，请稍后再试或切换音源。", false)
+            case .cannotDecodeContentData, .cannotDecodeRawData, .cannotParseResponse:
+                return ("音频格式或响应异常，暂时无法播放，请切换音源重试。", false)
+            default:
+                break
+            }
+        }
         if isResolutionFailure && !hasCustomSources {
             return (noCustomSourcePrompt, true)
         }
+        if isResolutionFailure {
+            return ("所有可用音源均加载失败，请稍后重试或手动切换音源。", false)
+        }
         return (genericPlaybackFailureMessage, false)
+    }
+
+    /// 安全将非负秒数转换为 Int，避免 NaN / Infinity 触发 Swift 运行时陷阱。
+    nonisolated static func safeNonNegativeRoundedSeconds(_ value: TimeInterval) -> Int {
+        guard value.isFinite, value > 0 else { return 0 }
+        return Int(exactly: value.rounded()) ?? Int.max
     }
 
     static func assetOptions(
@@ -500,9 +523,15 @@ final class AudioPlayerManager: ObservableObject {
     private var lyricsTask: Task<Void, Never>?
     private var artworkTask: Task<Void, Never>?
     private var cachedArtwork: MPMediaItemArtwork?
-    private var playSessionStartedAt: Date?
-    private var playSessionSongId: String?
-    private var statsClearEpochSeen = 0
+    /// 真实出声分段统计追踪器（对齐安卓 PlaybackStatsTracker / PlaybackStatsOwner）
+    private let statsTracker = PlaybackStatsTracker(
+        readClearEpoch: {
+            MainActor.assumeIsolated { PlayEventStore.shared.clearEpoch }
+        }
+    )
+    /// 仅用于 1 秒起播确认后重置失败跳歌/探活计数，不参与统计时长。
+    private var localPlayingSince: Date?
+    private var statsProgressConfirmed = false
 
     private var metadataObservation: AnyCancellable?
     private var dislikesObservation: AnyCancellable?
@@ -513,7 +542,7 @@ final class AudioPlayerManager: ObservableObject {
     private let lyricsClient = LyricsClient()
 
     init() {
-        statsClearEpochSeen = PlayEventStore.shared.clearEpoch
+        statsTracker.observeClearEpoch()
         player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
         observeSession()
         configureRemoteCommands()
@@ -653,7 +682,7 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     private func checkpoint(recordResume: Bool = true) {
-        flushPlaySessionDuration()
+        persistStatsSnapshot(statsTracker.flushPeriodic())
         checkpointTime = currentTime
         if recordResume && !suppressResumeSaveForCurrentTrack {
             recordXimalayaResumePositionIfNeeded(for: currentSong, time: currentTime, duration: duration)
@@ -662,32 +691,17 @@ final class AudioPlayerManager: ObservableObject {
         store.saveCursor(currentSong.map { PlaybackCursor(songID: $0.id, seconds: currentTime) })
     }
 
-    /// 统计清空时重置当前播放会话起点，避免将清空前的累计时长再次写回
+    /// 统计清空时同步清空代次，丢弃跨清空边界的混合分段，避免旧时长/次数回流。
     func resetPlaySessionAfterStatsClear() {
-        statsClearEpochSeen = PlayEventStore.shared.clearEpoch
-        playSessionStartedAt = isPlaying ? Date() : nil
-        if isPlaying {
-            playSessionSongId = currentSong?.id
-        }
+        statsTracker.observeClearEpoch()
     }
 
-    private func flushPlaySessionDuration() {
-        let currentEpoch = PlayEventStore.shared.clearEpoch
-        if currentEpoch != statsClearEpochSeen {
-            statsClearEpochSeen = currentEpoch
-            playSessionStartedAt = isPlaying ? Date() : nil
-            if isPlaying {
-                playSessionSongId = currentSong?.id
-            }
-            return
+    private func persistStatsSnapshot(_ snapshot: PlaybackStatsSnapshot?) {
+        guard let snapshot else { return }
+        PlayEventStore.shared.recordSegment(snapshot)
+        if snapshot.playCountIncrement > 0 {
+            libraryStore?.incrementPlayCount(for: snapshot.song, by: snapshot.playCountIncrement)
         }
-        guard let started = playSessionStartedAt, let songId = playSessionSongId else { return }
-        let now = Date()
-        let delta = now.timeIntervalSince(started)
-        if delta >= 1 && delta < 86400 {
-            PlayEventStore.shared.addListeningSeconds(delta, for: songId)
-        }
-        playSessionStartedAt = isPlaying ? now : nil
     }
 
     func setSleepTimer(_ timer: SleepTimer?) {
@@ -1245,6 +1259,7 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     func advanceAfterCastTrackEnd() -> CastAdvanceOutcome {
+        persistStatsSnapshot(statsTracker.onTrackEnded())
         if checkDeadline() { return .finished }
         if let timer = sleepTimer {
             switch timer {
@@ -1319,7 +1334,11 @@ final class AudioPlayerManager: ObservableObject {
         rebuildLyricObservers()
         if !recorded, let song = currentSong {
             recorded = true
-            libraryStore?.recordPlayed(song)
+            libraryStore?.recordRecentlyPlayed(song)
+        }
+        if let song = currentSong {
+            persistStatsSnapshot(statsTracker.onSongChanged(song))
+            persistStatsSnapshot(statsTracker.onEnginePlayingChanged(isPlaying: playing, progressConfirmed: true))
         }
         // DLNA 投屏期间不预取下一首，取消任何遗留预取任务。
         cancelActivePrefetch(reason: .trackAdvanced)
@@ -1340,6 +1359,10 @@ final class AudioPlayerManager: ObservableObject {
             if abs(position - checkpointTime) >= 30 { checkpoint() }
         }
         setCastDisplayPlaying(playing)
+        persistStatsSnapshot(statsTracker.onPlaybackProgress(position: position, duration: self.duration > 0 ? self.duration : nil))
+        if statsTracker.shouldFlushPeriodically() {
+            persistStatsSnapshot(statsTracker.flushPeriodic())
+        }
         lyricClock.anchorRenderer(position, playing: playing)
         if changed { rebuildLyricObservers() } else { sampleLyrics() }
         updateNowPlayingPlaybackState()
@@ -1347,12 +1370,7 @@ final class AudioPlayerManager: ObservableObject {
 
     private func setCastDisplayPlaying(_ playing: Bool) {
         if isPlaying != playing { isPlaying = playing }
-        if playing, playSessionStartedAt == nil {
-            playSessionStartedAt = Date()
-            playSessionSongId = currentSong?.id
-        } else if !playing {
-            flushPlaySessionDuration()
-        }
+        persistStatsSnapshot(statsTracker.onEnginePlayingChanged(isPlaying: playing, progressConfirmed: true))
     }
 
     func endCastDisplay() {
@@ -1394,6 +1412,7 @@ final class AudioPlayerManager: ObservableObject {
         guard ListenTogetherCoordinator.shared.permitLocalAction() else { return }
         if DlnaCastManager.shared.isCasting {
             guard time.isFinite else { return }
+            statsTracker.onManualSeek(to: max(0, time))
             Task { await DlnaCastManager.shared.seek(to: time) }
             return
         }
@@ -1418,15 +1437,19 @@ final class AudioPlayerManager: ObservableObject {
     // The item alone cannot distinguish two seeks on the same track.
     private func seekReadyItem(_ item: AVPlayerItem, to target: Double, restoring: Double? = nil,
                                repeatTrack: Bool = false) {
+        let safeTarget = target.isFinite ? max(0, target) : 0
+        if !repeatTrack {
+            statsTracker.onManualSeek(to: safeTarget)
+        }
         itemInitialObservedTime = nil
         let seekID = UUID()
         lyricSeekID = seekID
         if !isCastDisplayActive {
-            currentTime = target
-            lyricClock.anchor(target, rate: 0)
-            updateCurrentLyricIndex(for: target)
+            currentTime = safeTarget
+            lyricClock.anchor(safeTarget, rate: 0)
+            updateCurrentLyricIndex(for: safeTarget)
         }
-        let time = CMTime(seconds: target, preferredTimescale: LyricTimeline.timescale)
+        let time = CMTime(seconds: safeTarget, preferredTimescale: LyricTimeline.timescale)
         item.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak item] finished in
             Task { @MainActor in
                 guard let self, self.lyricSeekID == seekID, let item, self.player.currentItem === item else { return }
@@ -1502,9 +1525,9 @@ final class AudioPlayerManager: ObservableObject {
         moodTask?.cancel()
         moodChorusData = nil
         deferPlayUntilReadyForTap = false
-        flushPlaySessionDuration()
-        playSessionStartedAt = nil
-        playSessionSongId = nil
+        persistStatsSnapshot(statsTracker.onEnginePlayingChanged(isPlaying: false, progressConfirmed: false))
+        localPlayingSince = nil
+        statsProgressConfirmed = false
         pendingPosition = nil
         pendingSourceSwitch = nil
         probeRetry.reset()
@@ -1562,6 +1585,7 @@ final class AudioPlayerManager: ObservableObject {
         playerToastTask = nil
         playerToast = nil
         resetItem()
+        persistStatsSnapshot(statsTracker.onSongChanged(nil))
         wantsPlayback = false
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         currentIndex = nil
@@ -1650,6 +1674,7 @@ final class AudioPlayerManager: ObservableObject {
             skipNotice = nil
         }
         resetItem()
+        persistStatsSnapshot(statsTracker.onSongChanged(song))
         lastLoadedSong = song
         if let previousArtwork {
             cachedArtwork = previousArtwork
@@ -1799,14 +1824,14 @@ final class AudioPlayerManager: ObservableObject {
                                 switchHitToLog = .directURL(
                                     sourceName: record.audio.sourceName,
                                     layer: record.resolvedLayer,
-                                    ageSeconds: max(0, Int(ageSeconds.rounded())),
+                                    ageSeconds: Self.safeNonNegativeRoundedSeconds(ageSeconds),
                                     host: PrefetchLogFormatter.safeHost(for: record.audio.url)
                                 )
                             }
                         case .expired(let record, let ageSeconds):
                             await CacheStore.shared.discardPartialAudio(for: record.cacheKey, remoteURL: record.audio.url)
                             if logSwitchHit {
-                                switchHitToLog = .miss(reason: "expired_\(max(0, Int(ageSeconds.rounded())))s")
+                                switchHitToLog = .miss(reason: "expired_\(Self.safeNonNegativeRoundedSeconds(ageSeconds))s")
                             }
                         case .qualityChanged(let record):
                             await CacheStore.shared.discardPartialAudio(for: record.cacheKey, remoteURL: record.audio.url)
@@ -1851,14 +1876,20 @@ final class AudioPlayerManager: ObservableObject {
                 let key = !bypassLoader && song.platform != .ximalaya && CacheBehaviorSettings.streamCacheEnabled && !audio.url.isFileURL && !audio.url.isAudioPlaylist
                     ? AudioCacheKey.identityKey(for: song) : nil
                 let requireConfirmation = !audio.url.isFileURL && song.platform != .bilibili
-                guard let item = await self.makePlayerItem(
+                let maybeItem = await self.makePlayerItem(
                     for: audio.url,
                     headers: audio.headers,
                     cacheKey: key,
                     requireCacheConfirmation: requireConfirmation,
                     expectedGeneration: token,
                     expectedEpoch: epoch
-                ), !Task.isCancelled, self.generation == token, self.requestEpoch.isCurrent(epoch) else { return }
+                )
+                guard !Task.isCancelled, self.generation == token, self.requestEpoch.isCurrent(epoch) else { return }
+                guard let item = maybeItem else {
+                    self.loadTask = nil
+                    self.fail(URLError(.cannotOpenFile), stage: .item)
+                    return
+                }
                 self.loadTask = nil
                 self.playingAudio = audio
                 self.currentItemUsedPrefetchedDirectURL = usedPrefetchedDirect
@@ -2356,29 +2387,33 @@ final class AudioPlayerManager: ObservableObject {
 
         if let cacheKey, !url.isFileURL, let customURL = CachingResourceLoaderDelegate.customURL(from: url) {
             let effectiveHeaders = CacheStore.effectiveDownloadHeaders(for: url, baseHeaders: headers, biliCookie: biliCookie)
-            guard let leaseBundle = await CacheStore.shared.acquirePlaybackPartLease(for: cacheKey, remoteURL: url) else {
-                return nil
+            if let leaseBundle = await CacheStore.shared.acquirePlaybackPartLease(for: cacheKey, remoteURL: url) {
+                let stillCurrent = !Task.isCancelled
+                    && (expectedGeneration == nil || generation == expectedGeneration)
+                    && (expectedEpoch.map { requestEpoch.isCurrent($0) } ?? true)
+                guard stillCurrent else {
+                    await CacheStore.shared.releasePlaybackLease(leaseBundle.lease, deleteFile: true)
+                    return nil
+                }
+                let loader = CachingResourceLoaderDelegate(
+                    originalURL: url,
+                    cacheKey: cacheKey,
+                    headers: effectiveHeaders,
+                    partFileURL: leaseBundle.lease.workingURL,
+                    requireCacheConfirmation: requireCacheConfirmation,
+                    verifiedPartial: leaseBundle.verifiedPartial,
+                    partLease: leaseBundle.lease
+                )
+                let asset = AVURLAsset(url: customURL)
+                // 与 loader 内部串行队列共用同一队列，消除 didCancel 与 respond/finishLoading 跨队列竞态。
+                asset.resourceLoader.setDelegate(loader, queue: loader.callbackQueue)
+                activeResourceLoader = loader
+                return AVPlayerItem(asset: asset)
             }
             let stillCurrent = !Task.isCancelled
                 && (expectedGeneration == nil || generation == expectedGeneration)
                 && (expectedEpoch.map { requestEpoch.isCurrent($0) } ?? true)
-            guard stillCurrent else {
-                await CacheStore.shared.releasePlaybackLease(leaseBundle.lease, deleteFile: true)
-                return nil
-            }
-            let loader = CachingResourceLoaderDelegate(
-                originalURL: url,
-                cacheKey: cacheKey,
-                headers: effectiveHeaders,
-                partFileURL: leaseBundle.lease.workingURL,
-                requireCacheConfirmation: requireCacheConfirmation,
-                verifiedPartial: leaseBundle.verifiedPartial,
-                partLease: leaseBundle.lease
-            )
-            let asset = AVURLAsset(url: customURL)
-            asset.resourceLoader.setDelegate(loader, queue: DispatchQueue(label: "echo.audio.resourceLoader.cb"))
-            activeResourceLoader = loader
-            return AVPlayerItem(asset: asset)
+            guard stillCurrent else { return nil }
         }
 
         if let options = Self.assetOptions(for: url, headers: headers, biliCookie: biliCookie) {
@@ -2507,6 +2542,7 @@ final class AudioPlayerManager: ObservableObject {
     private func probeAndRetry(_ song: Song) {
         let token = generation
         let epoch = requestEpoch.current
+        loadTask?.cancel()
         skipNoticeTask?.cancel()
         skipNoticeTask = nil
         skipNotice = "播放失败，正在探活音源并重试…"
@@ -2611,6 +2647,7 @@ final class AudioPlayerManager: ObservableObject {
         let effectiveError: Error? = (sawPreviewRejection || (error as? ResolverError) == .previewOnly)
             ? ResolverError.previewOnly
             : error
+        var didShowSourceSwitchToast = false
         if let pending = pendingSourceSwitch,
            pending.generation == generation,
            let song = currentSong,
@@ -2622,6 +2659,7 @@ final class AudioPlayerManager: ObservableObject {
                 songPlatform: song.platform
             )
             showPlayerToast(outcome.toastMessage)
+            didShowSourceSwitchToast = true
         }
         let hasCustomSources = !LxScriptStore.shared.scripts.isEmpty
         let decision = Self.playbackFailureMessage(
@@ -2638,6 +2676,9 @@ final class AudioPlayerManager: ObservableObject {
             let isXimalayaError = effectiveError is XimalayaError
             if (decision.shouldPromptImportSource || isPreviewOnly || isXimalayaError) && initiatedByUser {
                 playbackAlertMessage = decision.errorMessage
+            } else if !didShowSourceSwitchToast {
+                // 加载失败绝不静默：即使未展开播放页，也要通过顶部提示清晰告知失败原因。
+                showPlayerToast(decision.errorMessage, duration: .seconds(3.2))
             }
         }
         if !isCastDisplayActive {
@@ -2844,9 +2885,15 @@ final class AudioPlayerManager: ObservableObject {
 
     private func fetchArtwork(for song: Song) {
         guard let url = song.coverURL else { return }
+        let token = generation
+        let songId = song.id
+        artworkTask?.cancel()
         artworkTask = Task { [weak self] in
             guard let image = await CoverImageCache.shared.image(for: url),
-                  !Task.isCancelled, let self else { return }
+                  image.size.width > 0, image.size.height > 0,
+                  !Task.isCancelled, let self,
+                  self.generation == token,
+                  self.currentSong?.id == songId else { return }
             let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
             self.cachedArtwork = artwork
             self.updateNowPlayingPlaybackState()
@@ -2919,8 +2966,11 @@ final class AudioPlayerManager: ObservableObject {
         startTapWatchdogIfNeeded()
         if isPlaying {
             if !wasPlaying {
-                playSessionStartedAt = Date()
-                playSessionSongId = currentSong?.id
+                localPlayingSince = Date()
+            }
+            if let song = currentSong {
+                persistStatsSnapshot(statsTracker.onSongChanged(song))
+                persistStatsSnapshot(statsTracker.onEnginePlayingChanged(isPlaying: true, progressConfirmed: statsProgressConfirmed))
             }
             if itemReadyPreviewChecked && !backgroundMotionReady {
                 backgroundMotionReady = true
@@ -2931,13 +2981,14 @@ final class AudioPlayerManager: ObservableObject {
             endBackgroundTime()
             if !lanManaged, !recorded, let song = currentSong {
                 recorded = true
-                libraryStore?.recordPlayed(song)
+                libraryStore?.recordRecentlyPlayed(song)
                 realignPrefetchIfNeeded(reason: .currentPlaybackStarted)
             } else if !lanManaged, !wasPlaying {
                 realignPrefetchIfNeeded(reason: .currentPlaybackStarted)
             }
         } else if wasPlaying {
-            flushPlaySessionDuration()
+            localPlayingSince = nil
+            persistStatsSnapshot(statsTracker.onEnginePlayingChanged(isPlaying: false, progressConfirmed: false))
         }
         readTime()
         updateNowPlayingPlaybackState()
@@ -2966,11 +3017,28 @@ final class AudioPlayerManager: ObservableObject {
                 if !backgroundMotionReady { backgroundMotionReady = true }
                 startTapWatchdogIfNeeded()
             }
+            // 真实出声且进度推进后才启动本曲分段计时，避免起播缓冲/加载卡顿计入收听时长。
+            if isPlaying, player.timeControlStatus == .playing, elapsed > 0.05 {
+                if !statsProgressConfirmed {
+                    statsProgressConfirmed = true
+                    if let song = currentSong {
+                        persistStatsSnapshot(statsTracker.onSongChanged(song))
+                    }
+                    persistStatsSnapshot(statsTracker.onEnginePlayingChanged(isPlaying: true, progressConfirmed: true))
+                }
+            }
             // A ready item or a momentary .playing before failure isn't proof of playback.
-            if isPlaying, seconds > currentTime, let start = playSessionStartedAt, Date().timeIntervalSince(start) >= 1 {
+            if isPlaying, seconds > currentTime, let start = localPlayingSince, Date().timeIntervalSince(start) >= 1 {
                 failureRun.reset()
                 probeRetry.reset()
                 currentItemUsedPrefetchedDirectURL = false
+            }
+            let effectiveDuration = item.duration.seconds.isFinite && item.duration.seconds > 0
+                ? item.duration.seconds
+                : (duration > 0 ? duration : nil)
+            persistStatsSnapshot(statsTracker.onPlaybackProgress(position: seconds, duration: effectiveDuration))
+            if statsTracker.shouldFlushPeriodically() {
+                persistStatsSnapshot(statsTracker.flushPeriodic())
             }
             if !itemPlaybackConfirmed,
                isPlaying,
@@ -3101,6 +3169,7 @@ final class AudioPlayerManager: ObservableObject {
             .sink { [weak self, weak item] _ in
                 guard let self, let item, self.player.currentItem === item,
                       self.wantsPlayback, !self.interrupted else { return }
+                self.persistStatsSnapshot(self.statsTracker.onTrackEnded())
                 if let finishedSong = self.currentSong, finishedSong.platform == .ximalaya {
                     XimalayaResumePositionStore.shared.clear(trackId: finishedSong.platformId)
                     self.suppressResumeSaveForCurrentTrack = true
@@ -3179,8 +3248,10 @@ final class AudioPlayerManager: ObservableObject {
             return
         }
         guard player.currentItem != nil else { return }
-        let times = LyricTimeline.boundaries(lyrics, offset: observedLyricOffset).map {
-            NSValue(time: CMTime(seconds: $0, preferredTimescale: LyricTimeline.timescale))
+        let times = LyricTimeline.boundaries(lyrics, offset: observedLyricOffset).compactMap { seconds -> NSValue? in
+            let cm = CMTime(seconds: seconds, preferredTimescale: LyricTimeline.timescale)
+            guard cm.isValid, cm.isNumeric else { return nil }
+            return NSValue(time: cm)
         }
         if !times.isEmpty {
             let observer = player.addBoundaryTimeObserver(forTimes: times, queue: .main) {
@@ -3283,6 +3354,7 @@ extension AudioPlayerManager {
         wantsPlayback = false
         prefetchPlanner.invalidateShufflePlan()
         resetItem()
+        persistStatsSnapshot(statsTracker.onSongChanged(nil))
         player.automaticallyWaitsToMinimizeStalling = false
         setLANGain(1)
     }

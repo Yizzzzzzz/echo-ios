@@ -5,7 +5,8 @@ import Foundation
 /// Only external matches go here. Manual lyrics, CC, filtering and playback offsets stay outside.
 final class FinalLyricsCache: @unchecked Sendable {
     static let schemaVersion = 1
-    static let defaultDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    static let defaultDirectory = (FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        ?? FileManager.default.temporaryDirectory)
         .appendingPathComponent("EchoFinalLyrics", isDirectory: true)
     static let shared = FinalLyricsCache(directory: defaultDirectory)
 
