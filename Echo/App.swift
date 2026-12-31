@@ -174,20 +174,19 @@ struct EchoApp: App {
         }
     }
 
-    /// 158 启动时按配置自动检查更新（仅在开启开关且已配置更新源 URL 时执行）
+    /// 158 启动时按配置自动检查更新（默认优先 Gitee Releases 主源，失败切三丰云备用源）
     private func runAutoUpdateCheckIfNeeded() {
         guard !didRunAutoUpdateCheck else { return }
         didRunAutoUpdateCheck = true
         guard UserDefaults.standard.bool(forKey: UpdateCheckService.autoCheckKey) else { return }
         let feedURL = (UserDefaults.standard.string(forKey: UpdateCheckService.feedURLKey) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !feedURL.isEmpty else { return }
         Task {
             do {
-                let info = try await UpdateCheckService().fetchRelease(from: feedURL)
+                let info = try await UpdateCheckService().checkForUpdate(customFeedURL: feedURL)
                 if SemanticVersion.isUpdateAvailable(current: UpdateCheckService.currentAppVersion, latest: info.version) {
                     availableUpdate = info
-                    LogStore.shared.log("启动自动检查发现新版本：v\(info.version)", level: .info, category: "Update")
+                    LogStore.shared.log("启动自动检查发现新版本：v\(info.version)（来源：\(info.sourceName ?? "默认源")）", level: .info, category: "Update")
                 }
             } catch {
                 LogStore.shared.log("启动自动检查更新失败：\(error.localizedDescription)", level: .warning, category: "Update")

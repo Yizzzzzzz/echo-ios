@@ -127,16 +127,28 @@ struct PlayStatsView: View {
     private static let weekdayShortLabels = ["一", "二", "三", "四", "五", "六", "日"]
     private static let weekdayFullLabels = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
 
+    /// 是否使用实测时长绘制节律图：只要当前区间存在真实出声记录就只用实测时长，不混入旧估算值。
+    private var rhythmUsesActualDuration: Bool {
+        rhythmBuckets.contains { $0.actualSeconds > 0 }
+    }
+
+    private func rhythmDisplaySeconds(for bucket: RhythmBucket) -> TimeInterval {
+        rhythmUsesActualDuration ? bucket.actualSeconds : bucket.estimatedSeconds
+    }
+
     private func peakBucketIndex(in buckets: [RhythmBucket]) -> Int? {
+        let useActual = buckets.contains { $0.actualSeconds > 0 }
         guard let peak = buckets.max(by: {
-            if $0.estimatedSeconds != $1.estimatedSeconds {
-                return $0.estimatedSeconds < $1.estimatedSeconds
+            let lhsSeconds = useActual ? $0.actualSeconds : $0.estimatedSeconds
+            let rhsSeconds = useActual ? $1.actualSeconds : $1.estimatedSeconds
+            if lhsSeconds != rhsSeconds {
+                return lhsSeconds < rhsSeconds
             }
             if $0.count != $1.count {
                 return $0.count < $1.count
             }
             return $0.index > $1.index
-        }), peak.estimatedSeconds > 0 || peak.count > 0 else {
+        }), (useActual ? peak.actualSeconds : peak.estimatedSeconds) > 0 || peak.count > 0 else {
             return buckets.first?.index
         }
         return peak.index
@@ -163,12 +175,15 @@ struct PlayStatsView: View {
         let allEvents = eventStore.events
         let allTotalPlays = PlayStatsAggregator.totalPlays(events: allEvents, legacyPlayCounts: library.playCounts)
         let eventCount = allEvents.count
-        let estimatedMinutes = PlayStatsAggregator.roundedMinutes(allEvents.reduce(0.0) { $0 + max(0, $1.estimatedDuration) })
-        let actualMinutes = PlayStatsAggregator.roundedMinutes(eventStore.totalActualListeningSeconds)
-        if eventStore.totalActualListeningSeconds > 0 && actualMinutes > 0 {
-            return "将删除 \(allTotalPlays) 次播放记录（\(eventCount) 条详细记录，估算收听 \(estimatedMinutes) 分钟，实测收听 \(actualMinutes) 分钟）。"
+        let actualMinutes = PlayStatsAggregator.roundedMinutes(max(
+            eventStore.totalActualListeningSeconds,
+            allEvents.reduce(0.0) { $0 + $1.measuredSeconds }
+        ))
+        let legacyEstimatedMinutes = PlayStatsAggregator.roundedMinutes(allEvents.reduce(0.0) { $0 + $1.legacyEstimatedSeconds })
+        if legacyEstimatedMinutes > 0 {
+            return "将删除 \(allTotalPlays) 次播放记录（\(eventCount) 条明细，实测收听 \(actualMinutes) 分钟，旧版估算 \(legacyEstimatedMinutes) 分钟）。"
         }
-        return "将删除 \(allTotalPlays) 次播放记录（\(eventCount) 条详细记录，估算收听 \(estimatedMinutes) 分钟）。"
+        return "将删除 \(allTotalPlays) 次播放记录（\(eventCount) 条明细，实测收听 \(actualMinutes) 分钟）。"
     }
 
     private func advanceClearStep(to next: ClearConfirmStep) {
@@ -348,9 +363,12 @@ struct PlayStatsView: View {
             .padding(.vertical, 4)
         } footer: {
             if let since = insights.trackingSince {
-                Text("详细时段与日历统计自 \(since.formatted(date: .abbreviated, time: .omitted)) 起记录，总次数已合并历史播放计数。")
+                let legacyNote = insights.hasLegacyEstimatedData
+                    ? " 更早版本记录的时长为旧版估算值，已与实测时长分开标注。"
+                    : ""
+                Text("自 \(since.formatted(date: .abbreviated, time: .omitted)) 起记录。1.0.7 起采用真实出声分段计时（暂停/缓冲/拖动跳过不计，单次听满 30 秒或播完记 1 次）。\(legacyNote)")
             } else {
-                Text("开始播放歌曲后，将自动记录时段节律与每日热力图。")
+                Text("开始播放歌曲后，将按真实出声分段计时记录时段节律与每日热力图（单次听满 30 秒或播完记 1 次）。")
             }
         }
     }
@@ -392,8 +410,15 @@ struct PlayStatsView: View {
         }
     }
 
+    private var displayedActualSeconds: TimeInterval {
+        if dateRange == .all {
+            return max(eventStore.totalActualListeningSeconds, insights.totalActualSeconds)
+        }
+        return insights.totalActualSeconds
+    }
+
     private var insightsSection: some View {
-        Section("听歌洞察") {
+        Section {
             LabeledContent("最爱歌手") {
                 if let artist = insights.favoriteArtist {
                     Text("\(artist)（\(insights.favoriteArtistCount) 次）")
@@ -411,14 +436,20 @@ struct PlayStatsView: View {
             LabeledContent("连续听歌") {
                 Text("\(insights.streakDays) 天")
             }
-            if dateRange == .all && eventStore.totalActualListeningSeconds >= 60 {
-                LabeledContent("实测累计播放时长") {
-                    Text("\(PlayStatsAggregator.roundedMinutes(eventStore.totalActualListeningSeconds)) 分钟")
+            LabeledContent("实测累计时长") {
+                Text(Self.formatDuration(displayedActualSeconds))
+            }
+            if insights.hasLegacyEstimatedData && insights.totalEstimatedMinutes > 0 {
+                LabeledContent("历史估算时长（旧版）") {
+                    Text("约 \(insights.totalEstimatedMinutes) 分钟")
+                        .foregroundStyle(.secondary)
                 }
-            } else {
-                LabeledContent("估算累计时长") {
-                    Text("\(insights.totalEstimatedMinutes) 分钟")
-                }
+            }
+        } header: {
+            Text("听歌洞察")
+        } footer: {
+            if insights.hasLegacyEstimatedData {
+                Text("旧版（1.0.6 及以前）按整首歌曲长度估算的历史记录已完整保留，并单独标注为「历史估算时长（旧版）」，不与 1.0.7 起的真实分段计时混淆。")
             }
         }
     }
@@ -446,8 +477,13 @@ struct PlayStatsView: View {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(rhythmBucketLabel(for: activeBucket, mode: mode))
                             .font(.subheadline.weight(.semibold))
+                        if !rhythmUsesActualDuration && activeBucket.estimatedSeconds > 0 {
+                            Text("旧版估算")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
                         Spacer()
-                        Text(Self.formatEstimatedDuration(activeBucket.estimatedSeconds))
+                        Text(Self.formatDuration(rhythmDisplaySeconds(for: activeBucket)))
                             .font(.subheadline.weight(.medium).monospacedDigit())
                             .foregroundStyle(theme.accentColor)
                     }
@@ -457,7 +493,7 @@ struct PlayStatsView: View {
                 Chart(buckets) { item in
                     BarMark(
                         x: .value(mode == .weekday ? "星期" : "时段", item.index),
-                        y: .value("估算分钟", item.estimatedSeconds / 60.0)
+                        y: .value(rhythmUsesActualDuration ? "实测分钟" : "旧版估算分钟", rhythmDisplaySeconds(for: item) / 60.0)
                     )
                     .foregroundStyle(
                         activeBucket?.index == item.index
@@ -498,7 +534,14 @@ struct PlayStatsView: View {
         } header: {
             Text("收听节律")
         } footer: {
-            Text("柱高为按歌曲时长估算的收听时长")
+            if rhythmUsesActualDuration {
+                let extra = insights.hasLegacyEstimatedData ? "（旧版估算数据不计入柱高）" : ""
+                Text("柱高为真实出声分段计时时长，不含暂停、缓冲与拖动跳过\(extra)")
+            } else if insights.hasLegacyEstimatedData {
+                Text("当前区间尚无 1.0.7 实测记录，暂展示旧版本按歌曲长度估算的历史节律")
+            } else {
+                Text("柱高为真实出声分段计时时长")
+            }
         }
     }
 
@@ -514,8 +557,8 @@ struct PlayStatsView: View {
         }
     }
 
-    private static func formatEstimatedDuration(_ seconds: TimeInterval) -> String {
-        let clamped = max(0, seconds)
+    private static func formatDuration(_ seconds: TimeInterval) -> String {
+        let clamped = seconds.isFinite ? max(0, seconds) : 0
         let totalSeconds = Int(exactly: clamped.rounded()) ?? 0
         if totalSeconds == 0 { return "0 分钟" }
         if totalSeconds < 60 { return "\(totalSeconds) 秒" }
@@ -529,23 +572,38 @@ struct PlayStatsView: View {
     }
 
     private var heatmapSection: some View {
-        Section {
-            let maxCount = max(heatmap.map(\.count).max() ?? 0, 1)
+        let usesActual = heatmap.contains { $0.actualSeconds > 0 }
+        let maxActual = max(heatmap.map(\.actualSeconds).max() ?? 0, 1)
+        let maxCount = max(heatmap.map(\.count).max() ?? 0, 1)
+        return Section {
             let columns = Array(repeating: GridItem(.flexible(), spacing: 4), count: 12)
             LazyVGrid(columns: columns, spacing: 4) {
                 ForEach(heatmap) { day in
+                    let fill: Color = usesActual
+                        ? heatmapColor(seconds: day.actualSeconds, maxSeconds: maxActual)
+                        : heatmapColor(count: day.count, maxCount: maxCount)
+                    let label = usesActual
+                        ? "\(day.date.formatted(date: .abbreviated, time: .omitted)) 实测收听 \(Self.formatDuration(day.actualSeconds))（\(day.count) 次）"
+                        : "\(day.date.formatted(date: .abbreviated, time: .omitted)) 播放 \(day.count) 次"
                     RoundedRectangle(cornerRadius: 3, style: .continuous)
-                        .fill(heatmapColor(count: day.count, maxCount: maxCount))
+                        .fill(fill)
                         .frame(height: 16)
-                        .accessibilityLabel("\(day.date.formatted(date: .abbreviated, time: .omitted)) 播放 \(day.count) 次")
+                        .accessibilityLabel(label)
                 }
             }
             .padding(.vertical, 6)
         } header: {
             Text(heatmapTitle)
         } footer: {
-            Text("颜色越深表示当日播放次数越多。")
+            Text(usesActual ? "颜色越深表示当日真实出声收听时长越长。" : "颜色越深表示当日播放次数越多。")
         }
+    }
+
+    private func heatmapColor(seconds: TimeInterval, maxSeconds: TimeInterval) -> Color {
+        guard seconds > 0 else { return Color.secondary.opacity(0.14) }
+        let ratio = seconds / max(1, maxSeconds)
+        let opacity = 0.25 + 0.75 * min(1, ratio)
+        return theme.accentColor.opacity(opacity)
     }
 
     private var heatmapTitle: String {
@@ -598,9 +656,20 @@ struct PlayStatsView: View {
                                         .lineLimit(1)
                                 }
                                 Spacer()
-                                Text("\(item.count) 次")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
+                                VStack(alignment: .trailing, spacing: 2) {
+                                    Text("\(item.count) 次")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                    if item.actualSeconds > 0 {
+                                        Text(Self.formatDuration(item.actualSeconds))
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.tertiary)
+                                    } else if item.estimatedSeconds > 0 {
+                                        Text("旧估算 \(Self.formatDuration(item.estimatedSeconds))")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                }
                             }
                         }
                         .buttonStyle(.plain)
@@ -629,9 +698,20 @@ struct PlayStatsView: View {
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
                                 Spacer()
-                                Text("\(item.count) 次")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
+                                VStack(alignment: .trailing, spacing: 2) {
+                                    Text("\(item.count) 次")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                    if item.actualSeconds > 0 {
+                                        Text(Self.formatDuration(item.actualSeconds))
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.tertiary)
+                                    } else if item.estimatedSeconds > 0 {
+                                        Text("旧估算 \(Self.formatDuration(item.estimatedSeconds))")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                }
                             }
                         }
                         .buttonStyle(.plain)
@@ -760,7 +840,16 @@ private struct ReportShareCardView: View {
             HStack(spacing: 12) {
                 metric("播放次数", "\(report.totalPlays)")
                 metric("活跃天数", "\(report.activeDays)")
-                metric("估算分钟", "\(report.estimatedMinutes)")
+                if report.actualSeconds > 0 || !report.hasLegacyEstimatedData {
+                    metric("实测分钟", "\(report.actualMinutes)")
+                } else {
+                    metric("旧版估算分钟", "\(report.estimatedMinutes)")
+                }
+            }
+            if report.hasLegacyEstimatedData && report.actualSeconds > 0 && report.estimatedMinutes > 0 {
+                Text("另含旧版估算历史时长约 \(report.estimatedMinutes) 分钟（已与实测分开统计）")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
 
             if let hour = report.peakHour {

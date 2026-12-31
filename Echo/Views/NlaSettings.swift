@@ -74,7 +74,10 @@ private struct NlaModelManagement: View {
                     Button("三丰云备用源") { base = NlaArtifact.mirror }.disabled(base == NlaArtifact.mirror)
                 }
                 .buttonStyle(.borderless)
-                Button("下载并校验") { nla.download(base: base) }
+                Button("下载并校验") {
+                    base = NlaArtifact.migratedBase(base)
+                    nla.download(base: base)
+                }
             } header: {
                 Text("模型下载地址（默认 Gitee）")
             } footer: {
@@ -103,7 +106,11 @@ private struct NlaModelManagement: View {
         }
         .navigationTitle("逐字歌词对齐模型管理")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { nla.refreshUsage() }
+        .onAppear {
+            let migrated = NlaArtifact.migratedBase(base)
+            if migrated != base { base = migrated }
+            nla.refreshUsage()
+        }
     }
 
     private var notice: String {

@@ -611,7 +611,7 @@ enum XimalayaQrDiagnosticLog {
             .sorted()
             .joined(separator: ",")
         let keysStr = safeKeys.isEmpty ? "none" : safeKeys
-        let transportStr = (transportError?.isEmpty == false) ? transportError! : "none"
+        let transportStr = transportError.flatMap { $0.isEmpty ? nil : $0 } ?? "none"
         return "[platform=ximalaya][stage=\(stage)] qrId=\(prefix) elapsed=\(elapsed) wasBackgrounded=\(wasBackgrounded) backgroundDuration=\(bgDuration) httpStatus=\(httpStr) ret=\(retStr) msg=\(safeMsg) setCookieKeys=\(keysStr) transportError=\(transportStr) foregroundPollSeq=\(foregroundPollSeq)"
     }
 
@@ -1034,7 +1034,7 @@ final class XimalayaResumePositionStore: ObservableObject {
             guard XimalayaResumePolicy.usableResumePosition(saved: entry.position, duration: effectiveDuration) != nil else {
                 continue
             }
-            if best == nil || entry.updatedAt > best!.entry.updatedAt {
+            if best.map({ entry.updatedAt > $0.entry.updatedAt }) ?? true {
                 best = XimalayaAlbumResumeCandidate(trackId: trackId, entry: entry, loadedSong: loadedSong)
             }
         }

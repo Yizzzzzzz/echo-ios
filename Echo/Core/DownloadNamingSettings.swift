@@ -10,8 +10,11 @@ enum DownloadNamingSettings {
 
     static var filenameTemplate: String {
         get {
-            let value = UserDefaults.standard.string(forKey: templateKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            return (value?.isEmpty == false) ? value! : defaultTemplate
+            if let value = UserDefaults.standard.string(forKey: templateKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !value.isEmpty {
+                return value
+            }
+            return defaultTemplate
         }
         set {
             let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)

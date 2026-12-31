@@ -21,7 +21,7 @@ enum LyricTimeline {
                 times.insert(boundary(end, offset: offset))
             }
         }
-        return times.filter { $0 > 0 && $0 * Double(timescale) < Double(Int64.max) }.sorted()
+        return times.filter { $0.isFinite && $0 > 0 && $0 < 86_400 * 30 }.sorted()
     }
 
     // Upper bound selects the last of simultaneous starts. Subtitle cues may

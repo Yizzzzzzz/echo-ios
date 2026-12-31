@@ -10,8 +10,19 @@ struct NlaArtifact: Sendable {
     let size: Int
     let sha256: String
 
-    static let primary = "https://gitee.com/a269180/echo-public/releases/download/v0.4.1"
+    static let legacyPrimary = "https://gitee.com/a269180/echo-public/releases/download/v0.4.1"
+    static let primary = "https://gitee.com/a269180/echo-public/raw/master/models/nla-v1"
     static let mirror = "http://43.226.36.54:18080/models/nla-v1"
+
+    /// 自动将已失效的旧 v0.4.1 默认地址迁移至新 Gitee raw 主地址；备用源与自定义地址保持不变。
+    static func migratedBase(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if normalized.isEmpty || normalized == legacyPrimary {
+            return primary
+        }
+        return trimmed
+    }
     static let modelID = "nla-t-v1"
     static let model = NlaArtifact(file: "nla-t-v1.pte", size: 2_427_000,
         sha256: "3bcd668f11c152dd4aa02f4e1d1ef9a4cb164f80f189987c200a10d389106418")
@@ -124,7 +135,8 @@ struct NlaUsage {
 
 struct NlaStorage: Sendable {
     let root: URL
-    init(root: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    init(root: URL = (FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        ?? FileManager.default.temporaryDirectory)
         .appendingPathComponent("nla-v1", isDirectory: true)) {
         self.root = root
     }

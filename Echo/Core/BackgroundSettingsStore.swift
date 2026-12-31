@@ -116,7 +116,8 @@ final class BackgroundSettingsStore: ObservableObject {
         self.coverBlurAmount = Self.strength(defaults)
         self.coverBlurDarken = min(0.8, max(0, defaults.object(forKey: Keys.darken) as? Double ?? 0.2))
 
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
         let dir = directory ?? docs.appendingPathComponent("EchoBackground", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.imageURL = dir.appendingPathComponent("custom_background.jpg")
@@ -252,7 +253,8 @@ final class PlayerBackdropImageCache: @unchecked Sendable {
                     }
                 }
                 if let rendered {
-                    let cost = Int(rendered.size.width * rendered.size.height * rendered.scale * rendered.scale * 4)
+                    let rawCost = rendered.size.width * rendered.size.height * rendered.scale * rendered.scale * 4
+                    let cost = (rawCost.isFinite && rawCost > 0) ? (Int(exactly: rawCost.rounded(.towardZero)) ?? (24 * 1024 * 1024)) : 1
                     self.memory.setObject(rendered, forKey: key as NSString, cost: max(1, cost))
                 }
                 return rendered

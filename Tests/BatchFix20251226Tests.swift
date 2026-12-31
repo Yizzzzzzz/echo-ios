@@ -47,7 +47,7 @@ final class BatchFix20251226Tests: XCTestCase {
     }
 
     func testAppVersionFallbackMatchesMarketingVersion() {
-        XCTAssertEqual(AppVersionInfo.fallbackVersion, "1.0.5")
+        XCTAssertEqual(AppVersionInfo.fallbackVersion, "1.0.7")
     }
 
     // MARK: - Item 6: UIKit Menu Open Freeze, Pending Cache & Open-Time Song Binding

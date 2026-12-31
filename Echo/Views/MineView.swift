@@ -203,14 +203,28 @@ struct MineView: View {
         PlayStatsAggregator.uniqueSongCount(events: eventStore.events, legacyPlayCounts: library.playCounts)
     }
 
-    private var totalEstimatedMinutes: Int {
-        let totalSeconds = eventStore.events.reduce(0.0) { $0 + max(0, $1.estimatedDuration) }
-        return PlayStatsAggregator.roundedMinutes(totalSeconds)
+    private var totalActualMinutes: Int {
+        let measured = max(
+            eventStore.totalActualListeningSeconds,
+            eventStore.events.reduce(0.0) { $0 + $1.measuredSeconds }
+        )
+        return PlayStatsAggregator.roundedMinutes(measured)
+    }
+
+    private var totalLegacyEstimatedMinutes: Int {
+        let legacy = eventStore.events.reduce(0.0) { $0 + $1.legacyEstimatedSeconds }
+        return PlayStatsAggregator.roundedMinutes(legacy)
     }
 
     private func profileSubtitle(for profile: ResolvedProfile) -> String {
-        if uniquePlayedSongs > 0 || totalEstimatedMinutes > 0 || profile.platform != nil {
-            return "听过 \(uniquePlayedSongs) 首 · \(totalEstimatedMinutes) 分钟"
+        if totalActualMinutes > 0 {
+            return "听过 \(uniquePlayedSongs) 首 · \(totalActualMinutes) 分钟"
+        }
+        if totalLegacyEstimatedMinutes > 0 {
+            return "听过 \(uniquePlayedSongs) 首 · 约 \(totalLegacyEstimatedMinutes) 分钟（旧估算）"
+        }
+        if uniquePlayedSongs > 0 || profile.platform != nil {
+            return "听过 \(uniquePlayedSongs) 首 · 0 分钟"
         }
         return "登录平台账号以同步歌单"
     }

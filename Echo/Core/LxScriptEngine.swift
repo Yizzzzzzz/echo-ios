@@ -1048,6 +1048,31 @@ struct LxScriptEngine: Sendable {
         guard !Task.isCancelled, let url = playableURL(value) else { return nil }
         return ResolvedAudio(url: url, sourceName: script.name)
     }
+
+    /// 安全编码脚本 HTTP 请求体，避免非合法顶层对象触发 NSJSONSerialization Objective-C 异常崩溃。
+    static func encodeRequestBody(_ body: Any) -> Data? {
+        if let text = body as? String {
+            return Data(text.utf8)
+        }
+        if let raw = body as? Data {
+            return raw
+        }
+        if body is NSNull {
+            return Data("null".utf8)
+        }
+        if let number = body as? NSNumber {
+            if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                return Data((number.boolValue ? "true" : "false").utf8)
+            }
+            let doubleVal = number.doubleValue
+            guard doubleVal.isFinite else { return nil }
+            return Data(number.stringValue.utf8)
+        }
+        guard JSONSerialization.isValidJSONObject(body) else {
+            return nil
+        }
+        return try? JSONSerialization.data(withJSONObject: body)
+    }
 }
 
 extension Song {
@@ -1135,6 +1160,24 @@ private func jsString(_ value: JSValue?) -> String {
 private final class ScriptRuntime: @unchecked Sendable {
     private static let maxResponseBytes = 2 * 1024 * 1024
 
+    // 复用无状态共享会话，仅在脚本结束/超时/取消时取消对应 dataTask，
+    // 避免高频并发竞速中反复创建与 invalidateAndCancel 销毁 URLSession 触发 CFNetwork 崩溃。
+    private static let sharedSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.allowsCellularAccess = true
+        config.timeoutIntervalForRequest = 6
+        config.timeoutIntervalForResource = 8
+        return URLSession(configuration: config)
+    }()
+
+    private static let wifiOnlySession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.allowsCellularAccess = false
+        config.timeoutIntervalForRequest = 6
+        config.timeoutIntervalForResource = 8
+        return URLSession(configuration: config)
+    }()
+
     private let queue = DispatchQueue(label: "echo.lx.javascript")
     private var context: JSContext?
     private let lock = NSLock()
@@ -1142,8 +1185,8 @@ private final class ScriptRuntime: @unchecked Sendable {
     private var stopped = false
     private var evaluating = false
     private var scriptID: UUID?
-    // Owned exclusively by this one-shot runtime. Only access under lock.
-    private var session: URLSession?
+    // 仅追踪本次运行的在途 dataTask，避免销毁共享 URLSession。Only access under lock.
+    private var activeTasks: [UUID: URLSessionDataTask] = [:]
 
     private let probing: Bool
     private let allowsCellularAccess: Bool
@@ -1155,6 +1198,17 @@ private final class ScriptRuntime: @unchecked Sendable {
         self.probing = probing
         self.allowsCellularAccess = allowsCellularAccess
         executionGuard = probing ? .probes : .shared
+    }
+
+    deinit {
+        let tasks = lock.withLock {
+            let values = Array(activeTasks.values)
+            activeTasks.removeAll()
+            return values
+        }
+        for task in tasks {
+            task.cancel()
+        }
     }
 
     func start(_ script: LxScript, _ song: Song?, _ quality: String, _ reply: CheckedContinuation<String, Never>) {
@@ -1178,11 +1232,19 @@ private final class ScriptRuntime: @unchecked Sendable {
         if timedOut && wasEvaluating, let id {
             executionGuard.markStuck(id)
         }
-        let retiringSession = session
-        session = nil
+        let tasksToCancel = Array(activeTasks.values)
+        activeTasks.removeAll()
         lock.unlock()
-        retiringSession?.invalidateAndCancel()
-        queue.async { [self] in context = nil }
+        for task in tasksToCancel {
+            task.cancel()
+        }
+        queue.async { [self] in
+            if let js = context {
+                _ = js.objectForKeyedSubscript("__lxClearAllTimers")?.call(withArguments: [])
+                js.exceptionHandler = nil
+            }
+            context = nil
+        }
         reply?.resume(returning: probing && timedOut ? "timeout" : value)
     }
 
@@ -1312,12 +1374,17 @@ private final class ScriptRuntime: @unchecked Sendable {
                 if request.value(forHTTPHeaderField: "Content-Type") == nil {
                     request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
                 }
-                if let text = body as? String { request.httpBody = Data(text.utf8) }
-                else { request.httpBody = try? JSONSerialization.data(withJSONObject: body, options: .fragmentsAllowed) }
+                request.httpBody = LxScriptEngine.encodeRequestBody(body)
             }
         }
+        let taskID = UUID()
         let completion: @Sendable (Data?, URLResponse?, Error?) -> Void = { [weak self] data, response, error in
-            guard let self, !self.lock.withLock({ self.stopped }) else { return }
+            guard let self else { return }
+            let isStopped = self.lock.withLock {
+                self.activeTasks.removeValue(forKey: taskID)
+                return self.stopped
+            }
+            guard !isStopped else { return }
             var message = error?.localizedDescription ?? "HTTP failure"
             var ok = false
             if let http = response as? HTTPURLResponse, let data {
@@ -1337,20 +1404,15 @@ private final class ScriptRuntime: @unchecked Sendable {
             self.queue.async { [weak self, message, ok] in self?.deliver(id, message, ok) }
         }
         // finish() can run during JSON parsing or header construction. Check again
-        // and submit atomically with respect to detaching the session in finish().
-        lock.withLock {
-            guard !stopped else { return }
-            let active: URLSession
-            if let existing = session {
-                active = existing
-            } else {
-                let config = URLSessionConfiguration.ephemeral
-                config.allowsCellularAccess = allowsCellularAccess
-                active = URLSession(configuration: config)
-                session = active
-            }
-            active.dataTask(with: request, completionHandler: completion).resume()
+        // and register the task atomically with respect to finish() cancellation.
+        let activeSession = allowsCellularAccess ? Self.sharedSession : Self.wifiOnlySession
+        let taskToStart: URLSessionDataTask? = lock.withLock {
+            guard !stopped else { return nil }
+            let task = activeSession.dataTask(with: request, completionHandler: completion)
+            activeTasks[taskID] = task
+            return task
         }
+        taskToStart?.resume()
     }
 
     // Adapted from Echo Android LxShim.kt (GPL-3.0).

@@ -248,8 +248,9 @@ extension NlaWorker {
                 throw NlaError("PCM 数据长度异常")
             }
             var floats = [Float](repeating: 0, count: size / 4)
-            let status = floats.withUnsafeMutableBytes {
-                CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: size, destination: $0.baseAddress!)
+            let status: OSStatus = floats.withUnsafeMutableBytes { buf in
+                guard let base = buf.baseAddress else { return kCMBlockBufferBadLengthParameterErr }
+                return CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: size, destination: base)
             }
             guard status == noErr else { throw NlaError("读取 PCM 失败") }
             for start in stride(from: 0, to: floats.count, by: channels) {

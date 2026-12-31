@@ -1221,7 +1221,7 @@ struct XimalayaClient: Sendable {
         }
 
         let dataObj = root["data"] as? JSONObject
-        let payload: JSONObject = (dataObj != nil && !(dataObj?.isEmpty ?? true)) ? dataObj! : root
+        let payload: JSONObject = (dataObj.flatMap { $0.isEmpty ? nil : $0 }) ?? root
 
         let isPaid = readBool(payload, keys: ["isPaid", "is_paid"])
             ?? readBool(root, keys: ["isPaid", "is_paid"])
